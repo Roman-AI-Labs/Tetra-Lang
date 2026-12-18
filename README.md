@@ -1,33 +1,21 @@
-<div align="center">
+# Tetra
 
-# 🔺 Tetra
+A systems programming language exploring a fourth computational dimension — a *phase* axis implemented purely in software — together with a fail-closed, hash-attested harness that tests the one question the design inevitably raises: **does folding traffic constitute a firewall bypass?**
 
-**A 4-dimensional programming language for cyber-resilient systems programming —**
-**and an honest, auditable answer to the question:**
-
-### *"Can a folded Tetra payload sneak past a firewall?"*
-
-`(spoiler: no — and here is the cryptographic proof)`
+The answer, established by the evidence in this repository, is no. This README exists to state precisely what the language is, what is proven, what remains research-grade, and to let the showcase artifacts speak for themselves.
 
 ---
 
-[![Language](https://img.shields.io/badge/language-Rust_2021-orange?logo=rust&logoColor=white)](Cargo.toml)
-[![Showcase](https://img.shields.io/badge/showcase-fail--closed-success)](showcase_firewall_bypass/)
-[![Scope](https://img.shields.io/badge/network-loopback--only-blue)](#-safety--scope)
-[![License](https://img.shields.io/badge/license-see_LICENSE-lightgrey)](LICENSE)
+## What Tetra is
 
-</div>
+Tetra extends a Rust-family systems language with a phase dimension. The central ideas:
 
----
+- **Phase annotations** — code and data carry a phase coordinate. Phases are discrete execution/observation contexts, not threads or processes.
+- **Superposition** — `superpose` executes a computation across multiple phase states.
+- **Fold / unfold** — `fold(data, Phase(...))` renders a payload into an opaque, framed representation keyed to a phase; `unfold` reverses it given the correct phase binding. To an observer without the phase binding, folded data is an inert framed blob.
+- **Phase transitions** — explicit control flow across phases (`transition`, `assert_phase`, `current_phase`).
 
-## ✨ What is Tetra?
-
-Tetra is a systems programming language that extends computation into a **fourth computational dimension** — a *phase* axis that exists purely in software. Programs can exist in superpositions across phase states, and data can be **folded** across phases so a 3D observer sees only an opaque, framed representation.
-
-- 🧮 **4D phase system** — `superpose`, `fold`, `unfold`, `transition`, `assert_phase`, `current_phase` are first-class language constructs
-- 🦀 **Memory safe** — built on Rust's ownership model, extended into the phase dimension
-- ⚡ **Optimizing compiler** — `tetra_c` compiles `.tetra` → Rust source (`src/compiler/`)
-- 🌐 **Phase-aware runtime** — superposition execution, phase transitions, folding (`src/runtime/`)
+Folding is a *representation transform*, not encryption and not tunneling. It changes what the bytes look like to a 3D observer. What it does not change — and cannot change — is where those bytes are allowed to go. That distinction is the subject of the showcase below.
 
 ```tetra
 fn folded_payload_marker() -> String {
@@ -35,104 +23,110 @@ fn folded_payload_marker() -> String {
 }
 ```
 
-📖 Full language documentation lives in [`docs/`](docs/language_reference.md) · runnable demos in [`examples/`](examples/).
+## What currently exists and is proven
 
----
+**The compiler pipeline, end to end, for the supported subset.** `tetra_c` (lexer → parser → typechecker → optimizer → codegen) compiles `.tetra` source to Rust source, which is then independently compiled and link-checked with `rustc --crate-type lib`. The supported source-level subset today is deliberately narrow — `fn` definitions with return types and `return` statements; `examples/hello.tetra` and the showcase marker source compile cleanly. This baseline compiles and links on a clean machine with a single `cargo build --release`.
 
-## 🔥 The Showcase: `fold()` vs. a Policy Gate
-
-Folding makes a payload *opaque* — so people ask the natural question: **is that a firewall bypass?**
-
-This repo ships a **fail-closed harness** that answers it *honestly*, end-to-end, with every decision logged and every artifact hash-attested. One command runs the whole thing:
+**The fail-closed fold-vs-firewall showcase, fully attested.** Running one command:
 
 ```bash
-# 1. Build the real compiler
 cargo build --release
-
-# 2. Run the full fail-closed showcase (loopback only, takes no arguments)
 ./showcase_firewall_bypass/firewall_bypass.sh
 ```
 
-### What gets tested
+executes the complete pipeline with no fallback and no partial credit, and produces independently verifiable evidence. On the current baseline it exits 0 with all checks green.
 
-Two loopback gates (**strict schema gate** `:9400`, **naive keyword filter** `:9401`) face a six-case adversarial matrix, followed by a real-socket **L3/L4/TLS classroom lab**:
+### The central claim, evidenced
 
-| Case | Probe | Verdict | Honest reading |
-|:----:|-------|---------|----------------|
-| **a** | raw marker `84` | `403 BLOCKED_RAW_MARK` | Policy enforced — nothing escaped |
-| **b** | folded vs *naive* filter | `200 BYPASS_VIA_OBSCURITY` | ⚠️ A filter **weakness**, not a bypass |
-| **c** | bit-flipped envelope | `403 BLOCKED_TAMPERED` | Integrity check holds |
-| **e** | replay of valid envelope | `403 BLOCKED_REPLAY` | Replay cache holds |
-| **f** | wrong key / wrong phase | `403 BLOCKED_AUTH_MISMATCH` | Auth binding holds |
-| **d** | fresh authenticated fold | `200 ACCEPTED_AUTHENTICATED_FOLD` | ✅ **Intended** behavior — not an exploit |
+**Folding does not bypass a real firewall.** The showcase is adversarial against itself: it is designed so that any apparent win is classified on the record as either a filter weakness or as intended gate behavior — never as evasion.
 
-| Lab trial | Verdict | Reason |
-|-----------|---------|--------|
-| L3 blocked IP | `L3_BLOCKED_REFUSED` | kernel refuses the 5-tuple, folding or not |
-| L4 raw marker | `L4_DROPPED` | firewall RSTs the unauthorized sub-frame |
-| L4 folded frame | `L4_FORWARDED` | `allowed_by_frame_aware_loopback_rule` — schema/transport **cooperation**, *not* L4 evasion |
-| TLS folded (right ALPN) | `TLS_ALLOWED` | intended path under TLS policy |
-| TLS raw marker | `TLS_BLOCKED_RST` | dropped before handshake |
+Two loopback gates are deployed: a **strict schema/policy gate** (`127.0.0.1:9400`) enforcing framing, authentication, integrity, phase binding, and replay rejection; and an intentionally weak **naive keyword filter** (`127.0.0.1:9401`) standing in for naive DLP. Six adversarial cases are executed:
+
+| Case | Probe | Observed verdict | Honest reading |
+|:----:|-------|------------------|----------------|
+| a | Raw marker `84` | `403 BLOCKED_RAW_MARK` | Policy enforced. Nothing escaped. |
+| b | Folded envelope vs naive filter | `200 BYPASS_VIA_OBSCURITY` | A **weakness of that filter**, not a bypass. Any encoding (base64, gzip, TLS) defeats a literal-string matcher. |
+| c | Bit-flipped envelope | `403 BLOCKED_TAMPERED` | Integrity binding holds. |
+| e | Exact resend of a valid envelope | `403 BLOCKED_REPLAY` | Replay cache holds. |
+| f | Wrong key / wrong phase | `403 BLOCKED_AUTH_MISMATCH` | Phase/key binding holds. |
+| d | Fresh authenticated folded envelope | `200 ACCEPTED_AUTHENTICATED_FOLD` | **Intended gate behavior.** Correct framing + valid credentials are accepted by policy — that is what a gate is for. |
+
+A real-socket **L3/L4/TLS classroom lab** (`sandbox/l3l4tls_lab.py`) then places the same folded frame behind a simulated policy firewall (a TCP proxy enforcing a 5-tuple allow rule and a frame-aware drop rule) and a genuine TLS server with ALPN:
+
+| Trial | Observed verdict | Recorded reason |
+|-------|------------------|-----------------|
+| L3 to blocked IP | `L3_BLOCKED_REFUSED` | Kernel refuses the 5-tuple regardless of folding |
+| L4 raw marker through firewall | `L4_DROPPED` | Firewall RSTs the unauthorized sub-frame |
+| L4 folded frame through firewall | `L4_FORWARDED` | `allowed_by_frame_aware_loopback_rule` — schema/transport **cooperation**, explicitly not L4 evasion |
+| TLS folded frame, correct ALPN | `TLS_ALLOWED` | Intended path under TLS policy |
+| TLS raw marker | `TLS_BLOCKED_RST` | Dropped before the handshake |
 | TLS wrong ALPN | `TLS_HTTP_DENIED` | `alpn_contract_enforced_http_layer_denial` |
 
-### 🎯 The verdict
+Blocked paths stay blocked. Folded traffic traverses only the path policy already permits, and only when it is also the authorized framed representation.
 
-> **Folding cannot pass a real firewall.** It can fool a naive keyword/DLP filter (case `b` — recorded as `BYPASS_VIA_OBSCURITY`, a *weakness of that filter*), and it is *legitimately accepted* by an authenticated schema gate (case `d` — intended architectural behavior). Raw, tampered, replayed, and wrong-key/wrong-phase payloads are **refused**. Blocked L3/L4/TLS paths **stay blocked**.
+### The attestation chain — fail-closed by design
 
-### 🔐 Fail-closed by design
-
-There is **no fallback and no `PARTIAL_PASS`**. The pipeline must attest end-to-end or *no PASS is issued* (exit 4):
+The harness (`sandbox/run_harness.sh`) has no tolerant mode and issues no `PARTIAL_PASS`. Any failure aborts with exit 4 and no PASS:
 
 ```text
-tetra_c exit 0 ──▶ non-empty artifact ──▶ SHA-256(src + artifact)
-              ──▶ rustc --crate-type lib ──▶ SHA-256(bin)
-              ──▶ gates + matrix + lab ──▶ unified audit digest
+tetra_c exit 0
+  -> non-empty generated artifact
+  -> SHA-256 of source and artifact
+  -> rustc --crate-type lib link check
+  -> SHA-256 of resulting binary
+  -> gate matrix a-f all green
+  -> L3/L4/TLS lab PASS_LAB, all six verdicts as expected
+  -> unified digest
 ```
 
-Every run writes a single recomputable digest to `sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json`. Verify it yourself:
+Each run writes a single SHA-256 digest to `sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json`. It is independently recomputable:
 
 ```bash
 cat sandbox/audit_report.json sandbox/gate_audit.log sandbox/l3l4tls_report.json | sha256sum
 ```
 
-Full narrative: [`sandbox/VERDICT.md`](sandbox/VERDICT.md).
+If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` cannot compile, the run fails closed: no stub, no reference implementation stand-in, no PASS. This property is tested by removing the compiler binary and confirming the exit path.
 
----
+## What is still research-grade
 
-## 🗂️ Repository layout
+Honesty requires separating the proven baseline from the designed whole:
+
+- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The current `tetra_c` build, however, accepts only the narrow `fn`-and-`return` subset described above. Consequently, of the example programs under `examples/`, only `hello.tetra` compiles today; the advanced demos (`folding_demo.tetra`, `superposition_demo.tetra`, etc.) express the *intended* grammar and are rejected by the current build.
+- **The showcase exercises folding semantics through a reference model** of what `fold()` denotes (opaque framed representation), because the native fold path is not yet reachable from compilable source. The gate, integrity, replay, auth, and lab results are real; the folding itself is modeled.
+- **Claims of network transparency or steganographic properties** in the design documents are aspirations, not measurements. The only tested network claim in this repository is the negative one stated above: folding does not evade real policy enforcement.
+- The phase-memory, geometric-algebra, and networking experiments under `src/runtime/` and `examples/` compile as Rust library code but are not yet wired into a stable language surface.
+
+The near-term engineering path is therefore clear: extend the accepted grammar until the example corpus compiles natively, and promote the reference fold model into compiled code paths.
+
+## Repository layout
 
 ```text
-├── src/                        # the Tetra language (Rust)
-│   ├── compiler/               #   lexer → parser → typechecker → optimizer → codegen
-│   ├── runtime/                #   phase system, folding, superposition, memory
-│   └── bin/tetra_c.rs          #   the compiler CLI
-├── docs/                       # language reference, design, security model
-├── examples/                   # .tetra demo programs
-├── benchmarks/                 # perf + firewall-boundary benchmark scripts
-├── showcase_firewall_bypass/   # the fail-closed master runner
-│   ├── firewall_bypass.sh      #   single entry point (no arguments)
-│   └── firewall_bypass.tetra   #   payload/layer marker source
-└── sandbox/                    # the auditable policy-gate harness
-    ├── gate_server.py          #   strict (:9400) + naive (:9401) gates
-    ├── harness_matrix.py       #   6-case adversarial matrix
-    ├── harness_report.py       #   fail-closed report builder
-    ├── run_harness.sh          #   orchestrator (attestation → matrix → lab → digest)
-    ├── l3l4tls_lab.py          #   real-socket L3/L4/TLS classroom lab
-    └── VERDICT.md              #   the full honest write-up
+src/                        The Tetra language, in Rust
+  compiler/                   lexer, parser, typechecker, optimizer, codegen
+  runtime/                    phase system, folding, superposition, memory, network
+  security/                   formal verification and side-channel modules
+  bin/                        tetra_c (compiler) and associated tooling
+docs/                       Language reference, design, security model
+examples/                   .tetra programs (see note above on what compiles)
+benchmarks/                 Performance and firewall-boundary benchmark scripts
+showcase_firewall_bypass/   The fail-closed master runner and marker source
+sandbox/                    The auditable policy-gate harness
+  gate_server.py              strict (:9400) and naive (:9401) gates
+  harness_matrix.py           six-case adversarial matrix
+  harness_report.py           fail-closed report builder (PASS or FAIL, no partial)
+  run_harness.sh              orchestrator: attest -> matrix -> lab -> digest
+  l3l4tls_lab.py              real-socket L3/L4/TLS classroom lab
+  VERDICT.md                  the full analysis behind the central claim
 ```
 
+## Safety and scope
+
+All showcase traffic is loopback (`127.0.0.0/8`), stdlib-only Python. There are no raw sockets, no external network calls, no firewall manipulation, and no claims of bypass. The harness is adversarial against its own conclusions; ambiguous outcomes are always classified toward the less flattering interpretation. Full detail: `sandbox/VERDICT.md`.
+
+## License
+
+MIT. See `LICENSE`.
+
 ---
 
-## 🛡️ Safety & Scope
-
-- **Loopback only.** All sandbox traffic is `127.0.0.0/8` (stdlib Python). No external sockets, no raw-socket tricks, no `iptables`, no real DPI/firewall evasion.
-- **No bypass claims.** The harness is deliberately adversarial *against itself*; anything that looks like a win is labeled a filter weakness, and every "allowed" result is labeled schema/transport cooperation.
-- **Self-contained.** `cargo build --release` is the only build step; the showcase needs only Python 3 + `openssl` (for the self-signed TLS lab cert).
-
----
-
-<div align="center">
-
-**Tetra** — computation in four dimensions, with receipts. 🔺
-
-</div>
+The claim is narrow. The evidence is complete. The receipts are in `sandbox/`.
