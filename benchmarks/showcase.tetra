@@ -1,0 +1,36 @@
+// showcase.tetra
+// Tetra Unified Showcase — 5 Signature Demos (single main_fn only)
+
+fn main_fn() -> f64 {
+    // Demo 1: Phase Collapse
+    let key1: u64 = 42;
+    let v0 = fold_scalar(100.0, key1);
+    let v1 = fold_scalar(200.0, key1);
+    let r1 = unfold_scalar(v1, key1);
+
+    // Demo 2: Ghost Relay
+    let key2: u64 = 777;
+    let hidden = fold_scalar(424242.0, key2);
+    let r2 = unfold_scalar(hidden, key2);
+
+    // Demo 3: Living 4D Geometry
+    let mv = multivector(1.0, 2.0, 3.0, 4.0, 1.0);
+    let folded = fold_mv(mv, 13.0);
+    let restored = unfold_mv(folded, 13.0);
+    let r3 = mv_project_scalar(restored);
+
+    // Demo 4: Temporal Rewind
+    phase_transition(1);
+    phase_write(9, 9999);
+    let saved = phase_read(9);
+    phase_transition(0);
+    let r4 = unfold_scalar(fold_scalar(0.0, saved), saved);
+
+    // Demo 5: Multiverse Compute
+    let a = fold_scalar(64.0 * 64.0, 1);
+    let b = fold_scalar(128.0 * 128.0, 2);
+    let c = fold_scalar(256.0 * 256.0, 3);
+    let r5 = unfold_scalar(c, 3);
+    return r1 + r2 + r3 + r4 + r5;
+}
+

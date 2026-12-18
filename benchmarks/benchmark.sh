@@ -1,0 +1,625 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Tetra Benchmark Suite - Unified Visual Terminal Runner
+# =======================================================
+# Builds and runs C, Rust, and Tetra benchmarks with live side-by-side comparison.
+# Outputs colorized terminal dashboard with performance metrics and bar charts.
+#
+# Usage: ./benchmarks/benchmark.sh [--quick] [--no-color] [--out-dir DIR]
+# Options:
+#   --quick     Run fewer iterations (forwarded to binaries)
+#   --no-color  Disable ANSI colors (respects NO_COLOR env var)
+#   --out-dir   Output directory (default: benchmarks/results_live)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Default configuration
+QUICK=false
+COLOR=true
+OUT_DIR="$SCRIPT_DIR/results_live"
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --quick) QUICK=true; shift ;;
+        --no-color) COLOR=false; shift ;;
+        --out-dir) OUT_DIR="$2"; shift 2 ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
+    esac
+done
+
+# Respect NO_COLOR environment variable
+if [[ -n "${NO_COLOR:-}" ]]; then
+    COLOR=false
+fi
+
+# ANSI color codes (if colors enabled)
+if [[ "$COLOR" == "true" ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    MAGENTA='\033[0;35m'
+    CYAN='\033[0;36m'
+    BOLD='\033[1m'
+    RESET='\033[0m'
+    DIM='\033[2m'
+else
+    RED=''; GREEN=''; YELLOW=''; BLUE=''; MAGENTA=''; CYAN=''; BOLD=''; RESET=''; DIM=''
+fi
+
+# Terminal box drawing characters
+BOX_HORIZ='─'
+BOX_VERT='│'
+BOX_CORNER_TL='┌'
+BOX_CORNER_TR='┐'
+BOX_CORNER_BL='└'
+BOX_CORNER_BR='┘'
+BOX_TEE_LEFT='├'
+BOX_TEE_RIGHT='┤'
+BOX_TEE_TOP='┬'
+BOX_TEE_BOTTOM='┴'
+BOX_CROSS='┼'
+
+# Unicode bar characters
+BAR_FULL='█'
+BAR_MID='▓'
+BAR_LOW='▒'
+BAR_EMPTY='░'
+
+mkdir -p "$OUT_DIR"
+echo -e "${BOLD}=== Tetra Benchmark Suite (Visual Terminal Runner) ===${RESET}"
+echo -e "Output directory: ${CYAN}$OUT_DIR${RESET}"
+echo -e "Quick mode: ${GREEN}$QUICK${RESET}"
+echo -e "Colors: ${GREEN}$COLOR${RESET}"
+echo ""
+
+# ============================================================================
+# Phase 1: Automated Build Phase ([1/3])
+# ============================================================================
+
+echo -e "${BOLD}[1/3]${RESET} Building benchmarks..."
+echo -e "${BOX_CORNER_TL}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_TOP}"
+
+BUILD_STATUS=()
+
+# Build C benchmarks
+echo -ne "${BOX_VERT} C Benchmarks: "
+if make -C "$SCRIPT_DIR/c" all >/dev/null 2>&1; then
+    echo -e "${GREEN}[OK]${RESET}     ${BOX_VERT}"
+    BUILD_STATUS+=("C:OK")
+else
+    echo -e "${RED}[FAIL]${RESET}   ${BOX_VERT}"
+    BUILD_STATUS+=("C:FAIL")
+fi
+
+# Build Rust benchmarks  
+echo -ne "${BOX_VERT} Rust Benchmarks: "
+if cargo build --release --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" >/dev/null 2>&1; then
+    echo -e "${GREEN}[OK]${RESET}     ${BOX_VERT}"
+    BUILD_STATUS+=("Rust:OK")
+else
+    echo -e "${RED}[FAIL]${RESET}   ${BOX_VERT}"
+    BUILD_STATUS+=("Rust:FAIL")
+fi
+
+# Build tetra-c compiler (always)
+echo -ne "${BOX_VERT} Tetra Compiler: "
+TETRA_CLI="$PROJECT_DIR/target/release/tetra_c"
+echo -ne "${YELLOW}[BUILDING]${RESET} ${BOX_VERT}"
+if cargo build --release --bin tetra_c >/dev/null 2>&1 && [[ -f "$TETRA_CLI" ]]; then
+    echo -e "\r${BOX_VERT} Tetra Compiler: ${GREEN}[OK]${RESET}       ${BOX_VERT}"
+    BUILD_STATUS+=("tetra-c:OK")
+else
+    echo -e "\r${BOX_VERT} Tetra Compiler: ${RED}[FAIL]${RESET}     ${BOX_VERT}"
+    BUILD_STATUS+=("tetra-c:FAIL")
+fi
+
+echo -e "${BOX_TEE_LEFT}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_BOTTOM}"
+
+# ============================================================================
+# Phase 2: Synchronized Execution Phase ([2/3])
+# ============================================================================
+
+echo ""
+echo -e "${BOLD}[2/3]${RESET} Running benchmarks..."
+echo -e "${BOX_CORNER_TL}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_TOP}"
+
+# Benchmarks to run (in order)
+BENCHMARKS=(
+    "4d_math:bench_4d_math"
+    "compute:bench_compute" 
+    "serialization:bench_serialization"
+    "relay:bench_relay"
+    "phase:bench_phase"
+)
+
+ALL_JSON="[]"
+RUN_STATUS=()
+
+# Helper: extract JSON from benchmark output (works with/without jq)
+extract_json_from_output() {
+    local output="$1"
+    local json
+    json=$(echo "$output" | awk '/---JSON-START---/{flag=1; next} /---JSON-END---/{flag=0} flag')
+    echo "$json"
+}
+
+# Helper: append JSON array to ALL_JSON aggregate
+append_json() {
+    local new_json="$1"
+    if [[ -n "$new_json" ]] && [[ "$new_json" != "[]" ]]; then
+        if command -v jq &>/dev/null; then
+            ALL_JSON=$(echo "$ALL_JSON" | jq --argjson new "$new_json" '. + $new' 2>/dev/null || echo "$ALL_JSON")
+        else
+            # Pure bash: strip outer brackets and concatenate
+            local clean_old="${ALL_JSON#[}" ; clean_old="${clean_old%]}"
+            local clean_new="${new_json#[}" ; clean_new="${clean_new%]}"
+            if [[ -n "$clean_old" ]] && [[ -n "$clean_new" ]]; then
+                ALL_JSON="[${clean_old},${clean_new}]"
+            elif [[ -n "$clean_new" ]]; then
+                ALL_JSON="[${clean_new}]"
+            fi
+        fi
+    fi
+}
+
+for bench_pair in "${BENCHMARKS[@]}"; do
+    IFS=':' read -r category binary <<< "$bench_pair"
+    
+    echo -e "${BOX_VERT} ${BOLD}$category${RESET}"
+    echo -e "${BOX_VERT} ${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ} ${BOX_VERT}"
+    
+    # ── Run C benchmark ──
+    echo -ne "${BOX_VERT}   C: "
+    C_BIN="$SCRIPT_DIR/c/$binary"
+    if [[ -f "$C_BIN" ]]; then
+        QUICK_FLAG=""
+        [[ "$QUICK" == "true" ]] && QUICK_FLAG="--quick"
+        if output=$("$C_BIN" $QUICK_FLAG 2>&1); then
+            echo -ne "${GREEN}[RUN]${RESET}"
+            json=$(extract_json_from_output "$output")
+            append_json "$json"
+            RUN_STATUS+=("$category-C:RUN")
+        else
+            echo -ne "${RED}[FAIL]${RESET}"
+            RUN_STATUS+=("$category-C:FAIL")
+        fi
+    else
+        echo -ne "${YELLOW}[N/A]${RESET}"
+        RUN_STATUS+=("$category-C:N/A")
+    fi
+    echo -e "        ${BOX_VERT}"
+    
+    # ── Run Rust benchmark ──
+    echo -ne "${BOX_VERT}   Rust: "
+    RUST_BIN="$SCRIPT_DIR/rust/target/release/$binary"
+    if [[ -f "$RUST_BIN" ]]; then
+        QUICK_FLAG=""
+        [[ "$QUICK" == "true" ]] && QUICK_FLAG="--quick"
+        if output=$("$RUST_BIN" $QUICK_FLAG 2>&1); then
+            echo -ne "${GREEN}[RUN]${RESET}"
+            json=$(extract_json_from_output "$output")
+            append_json "$json"
+            RUN_STATUS+=("$category-Rust:RUN")
+        else
+            echo -ne "${RED}[FAIL]${RESET}"
+            RUN_STATUS+=("$category-Rust:FAIL")
+        fi
+    else
+        echo -ne "${YELLOW}[N/A]${RESET}"
+        RUN_STATUS+=("$category-Rust:N/A")
+    fi
+    echo -e "      ${BOX_VERT}"
+    
+    # ── Run Tetra benchmark ──
+    echo -ne "${BOX_VERT}   Tetra: "
+    TETRA_SRC="$SCRIPT_DIR/tetra/$binary.tetra"
+    TETRA_GEN="$OUT_DIR/${binary}_generated.rs"
+    
+    if [[ -f "$TETRA_CLI" ]] && [[ -f "$TETRA_SRC" ]]; then
+        if "$TETRA_CLI" "$TETRA_SRC" "$TETRA_GEN" >/dev/null 2>&1; then
+            TMP_CRATE="$OUT_DIR/tetra_${binary}_crate"
+            mkdir -p "$TMP_CRATE/src"
+            
+            cat > "$TMP_CRATE/Cargo.toml" <<TOML
+[package]
+name = "tetra_bench_${binary}"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = "1.3"
+rand = "0.8"
+sha2 = "0.10"
+TOML
+            
+            # Wrap with JSON timing harness
+            cp "$TETRA_GEN" "$TMP_CRATE/src/main.rs"
+            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "${binary#bench_}"
+            
+            if (cd "$TMP_CRATE" && cargo build --release >/dev/null 2>&1); then
+                TETRA_BIN="$TMP_CRATE/target/release/tetra_bench_${binary}"
+                if [[ "$QUICK" == "true" ]]; then
+                    cmd_out=$(QUICK=1 "$TETRA_BIN" 2>&1) ; rc=$?
+                else
+                    cmd_out=$("$TETRA_BIN" 2>&1) ; rc=$?
+                fi
+                output="$cmd_out"
+                if [[ $rc -eq 0 ]]; then
+                    echo -ne "${GREEN}[RUN]${RESET}"
+                    json=$(extract_json_from_output "$output")
+                    append_json "$json"
+                    RUN_STATUS+=("$category-Tetra:RUN")
+                else
+                    echo -ne "${YELLOW}[NO-EXEC]${RESET}"
+                    RUN_STATUS+=("$category-Tetra:NO-EXEC")
+                fi
+            else
+                echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
+                RUN_STATUS+=("$category-Tetra:NO-COMPILE")
+            fi
+        else
+            echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
+            RUN_STATUS+=("$category-Tetra:NO-COMPILE")
+        fi
+    else
+        echo -ne "${YELLOW}[N/A]${RESET}"
+        RUN_STATUS+=("$category-Tetra:N/A")
+    fi
+    echo -e "    ${BOX_VERT}"
+    
+    echo -e "${BOX_VERT}                                                           ${BOX_VERT}"
+done
+
+echo -e "${BOX_TEE_LEFT}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_BOTTOM}"
+
+# Save combined JSON results
+echo "$ALL_JSON" > "$OUT_DIR/summary.json"
+
+# ============================================================================
+# Phase 3: Visual Side-by-Side Comparison Display ([3/3])
+# ============================================================================
+
+echo ""
+echo -e "${BOLD}[3/3]${RESET} Visual comparison..."
+echo ""
+
+# Check if jq is available for JSON parsing
+if command -v jq >/dev/null 2>&1; then
+    USE_JQ=true
+else
+    USE_JQ=false
+    echo -e "${YELLOW}Note: jq not found, using simpler display${RESET}"
+fi
+
+# Function to format numbers with K/M/G suffixes
+format_number() {
+    local num=$1
+    if command -v bc &>/dev/null; then
+        if [[ "$(echo "$num >= 1000000000" | bc -l)" == "1" ]]; then
+            printf "%.2f G/s" "$(echo "$num / 1000000000" | bc -l)"
+        elif [[ "$(echo "$num >= 1000000" | bc -l)" == "1" ]]; then
+            printf "%.2f M/s" "$(echo "$num / 1000000" | bc -l)"
+        elif [[ "$(echo "$num >= 1000" | bc -l)" == "1" ]]; then
+            printf "%.2f K/s" "$(echo "$num / 1000" | bc -l)"
+        else
+            printf "%.0f /s" "$num"
+        fi
+    else
+        # No bc: raw integer display
+        if [[ "$num" -ge 1000000000 ]]; then
+            printf "%d G/s" $(( num / 1000000000 ))
+        elif [[ "$num" -ge 1000000 ]]; then
+            printf "%d M/s" $(( num / 1000000 ))
+        elif [[ "$num" -ge 1000 ]]; then
+            printf "%d K/s" $(( num / 1000 ))
+        else
+            printf "%d /s" "$num"
+        fi
+    fi
+}
+
+# Function to create bar chart
+create_bar() {
+    local value=$1
+    local max=$2
+    local width=${3:-10}
+    
+    if [[ "$max" == "0" ]] || [[ "$max" == "0.0" ]] || [[ -z "$max" ]]; then
+        printf "%${width}s" ""
+        return
+    fi
+    
+    local filled=0
+    if command -v bc &>/dev/null; then
+        filled=$(echo "scale=0; $value * $width / $max" | bc)
+        filled=${filled%.*}
+    else
+        # Integer approximate
+        filled=$(( value * width / max ))
+    fi
+    
+    # Clamp
+    [[ "$filled" -lt 0 ]] && filled=0
+    [[ "$filled" -gt "$width" ]] && filled=$width
+    
+    local empty=$((width - filled))
+    
+    # Draw bar
+    for ((i=0; i<filled; i++)); do
+        printf "%s" "$BAR_FULL"
+    done
+    for ((i=0; i<empty; i++)); do
+        printf "%s" "$BAR_EMPTY"
+    done
+}
+
+# ============================================================================
+# Helper: grep-extract a numeric JSON field from a line
+# Usage: get_json_num "$line" "throughput_ops_per_sec"
+# ============================================================================
+get_json_num() {
+    local line="$1"
+    local field="$2"
+    echo "$line" | sed -n "s|.*\"$field\": *\\([0-9.]*\\).*|\\1|p"
+}
+
+# Helper: grep-extract a string JSON field (returns value without quotes)  
+get_json_str() {
+    local line="$1"
+    local field="$2"
+    echo "$line" | sed -n "s|.*\"$field\": *\"\\([^\"]*\\)\".*|\\1|p"
+}
+
+# Build workload list with real variant names found in bench_*.c/rs
+WORKLOADS=(
+    # 4d_math
+    "4d_math:normalize"
+    "4d_math:dot_product"
+    "4d_math:rotate_xy"
+    "4d_math:cross_product_4d"
+    "4d_math:multivector_product"
+    "4d_math:combined_4d_ops"
+    # compute
+    "compute:matmul_64x64_naive"
+    "compute:matmul_64x64_tiled"
+    "compute:prime_sieve_1M"
+    "compute:state_evolve_ca_rule110"
+    # serialization
+    "serialization:binary_roundtrip"
+    "serialization:xor_payload_encode"
+    "serialization:adler32_checksum"
+    "serialization:combined_encode_checksum_serialize"
+    # relay
+    "relay:single_relay_pipeline"
+    "relay:batched_relay_pipeline"
+    "relay:full_lifecycle_relay"
+    "relay:entropy_tracking"
+    # phase (Tetra-only 4D operations; C/Rust columns show N/A)
+    "phase:phase_transition"
+    "phase:scalar_fold_unfold"
+    "phase:mv_fold_unfold"
+    "phase:phase_mem_write_read"
+)
+
+# ── Build associative maps: key = "benchmark:variant", value = throughput ──
+declare -A c_vals
+declare -A rust_vals
+declare -A tetra_vals
+
+SUMMARY_FILE="$OUT_DIR/summary.json"
+
+if [[ -f "$SUMMARY_FILE" ]]; then
+    if [[ "$USE_JQ" == "true" ]]; then
+        # ── jq path ──
+        while IFS= read -r line; do
+            benchmark=$(echo "$line" | jq -r '.benchmark // ""')
+            variant=$(echo "$line" | jq -r '.variant // ""')
+            language=$(echo "$line" | jq -r '.language // ""')
+            throughput=$(echo "$line" | jq -r '.throughput_ops_per_sec // 0')
+            
+            if [[ -n "$benchmark" ]] && [[ -n "$variant" ]] && [[ -n "$language" ]]; then
+                key="${benchmark}:${variant}"
+                case "$language" in
+                    "C")     c_vals["$key"]="$throughput" ;;
+                    "Rust")  rust_vals["$key"]="$throughput" ;;
+                    "Tetra") tetra_vals["$key"]="$throughput" ;;
+                esac
+            fi
+        done < <(jq -c '.[]' "$SUMMARY_FILE" 2>/dev/null)
+    else
+        # ── Pure sed fallback: walk individual JSON objects ──
+        # Split on "},{" to get individual objects, then extract fields
+        RAW_JSON=$(cat "$SUMMARY_FILE")
+        # Remove outer [ ]
+        RAW_JSON="${RAW_JSON#[}" ; RAW_JSON="${RAW_JSON%]}"
+        # Split on "},{" and process each object
+        IFS=$'\n'
+        for obj in $(echo "$RAW_JSON" | sed 's/},{/}\n{/g'); do
+            benchmark=$(get_json_str "$obj" "benchmark")
+            variant=$(get_json_str "$obj" "variant")
+            language=$(get_json_str "$obj" "language")
+            throughput=$(get_json_num "$obj" "throughput_ops_per_sec")
+            
+            if [[ -n "$benchmark" ]] && [[ -n "$variant" ]] && [[ -n "$language" ]]; then
+                key="${benchmark}:${variant}"
+                case "$language" in
+                    "C")     c_vals["$key"]="$throughput" ;;
+                    "Rust")  rust_vals["$key"]="$throughput" ;;
+                    "Tetra") tetra_vals["$key"]="$throughput" ;;
+                esac
+            fi
+        done
+    fi
+fi
+
+# ── Render the table ──
+echo -e "${BOX_CORNER_TL}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_TOP}"
+echo -e "${BOX_VERT} ${BOLD}Workload (iter/s)${RESET}         ${BOLD}C${RESET}            ${BOLD}Rust${RESET}          ${BOLD}Tetra${RESET}         ${BOLD}Leader / Speedup${RESET}     ${BOX_VERT}"
+echo -e "${BOX_TEE_LEFT}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_TEE_RIGHT}"
+
+# Track totals
+total_rendered=0
+c_wins=0; rust_wins=0; tetra_wins=0
+
+for workload in "${WORKLOADS[@]}"; do
+    IFS=':' read -r benchmark variant <<< "$workload"
+    key="$benchmark:$variant"
+    
+    c_val=${c_vals["$key"]:-0}
+    rust_val=${rust_vals["$key"]:-0}
+    tetra_val=${tetra_vals["$key"]:-0}
+
+    # Skip only if NO language has a value (variant doesn't exist anywhere).
+    # Tetra-only workloads (e.g. 4D phase ops) still render with C/Rust as N/A.
+    if [[ "$c_val" == "0" ]] && [[ "$rust_val" == "0" ]] && [[ "$tetra_val" == "0" ]]; then
+        continue
+    fi
+    
+    total_rendered=$((total_rendered + 1))
+    
+    # Find max for bar scaling
+    max_val=$(printf "%s\n%s\n%s\n" "$c_val" "$rust_val" "$tetra_val" | sort -rn | head -1)
+    
+    # Determine leader
+    leader=""
+    multiplier_info=""
+    
+    HAS_BC=true
+    if ! command -v bc &>/dev/null; then
+        HAS_BC=false
+    fi
+
+    if [[ "$HAS_BC" == "true" ]]; then
+        if [[ "$(echo "$max_val > 0" | bc -l)" == "1" ]]; then
+            if [[ "$(echo "$c_val == $max_val" | bc -l)" == "1" ]]; then
+                leader="${GREEN}C${RESET}"
+                c_wins=$((c_wins + 1))
+                if [[ "$(echo "$rust_val > 0" | bc -l)" == "1" ]]; then
+                    mult=$(echo "scale=2; $c_val / $rust_val" | bc)
+                    multiplier_info="C ${mult}× Rust"
+                fi
+                if [[ "$(echo "$tetra_val > 0" | bc -l)" == "1" ]]; then
+                    mult2=$(echo "scale=2; $c_val / $tetra_val" | bc)
+                    multiplier_info="$multiplier_info, ${mult2}× Tetra"
+                fi
+            elif [[ "$(echo "$rust_val == $max_val" | bc -l)" == "1" ]]; then
+                leader="${YELLOW}Rust${RESET}"
+                rust_wins=$((rust_wins + 1))
+                if [[ "$(echo "$c_val > 0" | bc -l)" == "1" ]]; then
+                    mult=$(echo "scale=2; $rust_val / $c_val" | bc)
+                    multiplier_info="Rust ${mult}× C"
+                fi
+                if [[ "$(echo "$tetra_val > 0" | bc -l)" == "1" ]]; then
+                    mult2=$(echo "scale=2; $rust_val / $tetra_val" | bc)
+                    multiplier_info="$multiplier_info, ${mult2}× Tetra"
+                fi
+            elif [[ "$(echo "$tetra_val == $max_val" | bc -l)" == "1" ]]; then
+                leader="${CYAN}Tetra${RESET}"
+                tetra_wins=$((tetra_wins + 1))
+                if [[ "$(echo "$c_val > 0" | bc -l)" == "1" ]]; then
+                    mult=$(echo "scale=2; $tetra_val / $c_val" | bc)
+                    multiplier_info="Tetra ${mult}× C"
+                fi
+            fi
+        fi
+    else
+        # Simple integer comparison fallback (no bc)
+        if [[ "$c_val" -ge "$rust_val" ]] && [[ "$c_val" -ge "$tetra_val" ]] && [[ "$c_val" -gt 0 ]]; then
+            leader="${GREEN}C${RESET}"
+            c_wins=$((c_wins + 1))
+        elif [[ "$rust_val" -ge "$c_val" ]] && [[ "$rust_val" -ge "$tetra_val" ]] && [[ "$rust_val" -gt 0 ]]; then
+            leader="${YELLOW}Rust${RESET}"
+            rust_wins=$((rust_wins + 1))
+        elif [[ "$tetra_val" -gt 0 ]]; then
+            leader="${CYAN}Tetra${RESET}"
+            tetra_wins=$((tetra_wins + 1))
+        fi
+    fi
+    
+    # Truncate variant name for display
+    display_name="$variant"
+    if [[ ${#display_name} -gt 34 ]]; then
+        display_name="${display_name:0:31}..."
+    fi
+    printf -v display_name "%-34s" "$display_name"
+    
+    # Format throughput values (handle 0 gracefully)
+    if [[ "$c_val" == "0" ]] || [[ "$c_val" == "0.0" ]]; then
+        c_display="   N/A    "
+    else
+        c_display=$(format_number "$c_val")
+    fi
+    if [[ "$rust_val" == "0" ]] || [[ "$rust_val" == "0.0" ]]; then
+        rust_display="   N/A    "
+    else
+        rust_display=$(format_number "$rust_val")
+    fi
+    
+    # Tetra color & display
+    tetra_display="    N/A    "
+    tetra_color="$DIM"
+    if command -v bc &>/dev/null; then
+        if [[ "$(echo "$tetra_val > 0" | bc -l)" == "1" ]]; then
+            tetra_color="$CYAN"
+            tetra_display=$(format_number "$tetra_val")
+        fi
+    else
+        if [[ "$tetra_val" -gt 0 ]]; then
+            tetra_color="$CYAN"
+            tetra_display=$(format_number "$tetra_val")
+        fi
+    fi
+    
+    # Build the row
+    printf -v bar_c "%-10s" "$(create_bar $c_val $max_val 10)"
+    printf -v bar_rust "%-10s" "$(create_bar $rust_val $max_val 10)"
+    printf -v bar_tetra "%-10s" "$(create_bar $tetra_val $max_val 10)"
+    
+    echo -e "${BOX_VERT} ${display_name} ${GREEN}${c_display:0:9}${RESET}${bar_c} ${YELLOW}${rust_display:0:9}${RESET}${bar_rust} ${tetra_color}${tetra_display:0:9}${RESET}${bar_tetra} ${leader} ${multiplier_info} ${BOX_VERT}"
+done
+
+echo -e "${BOX_CORNER_BL}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_CORNER_BR}"
+
+echo ""
+echo -e "  ${BOLD}Rendered${RESET}: $total_rendered workloads across C/Rust${DIM}/Tetra${RESET}"
+echo -e "  ${BOLD}Leaders${RESET}: ${GREEN}C Wins: $c_wins${RESET}  ${YELLOW}Rust Wins: $rust_wins${RESET}  ${CYAN}Tetra Wins: $tetra_wins${RESET}"
+
+# ============================================================================
+# Summary Footer
+# ============================================================================
+
+echo ""
+echo -e "${BOLD}Summary:${RESET}"
+
+# Count successful runs
+c_count=0; rust_count=0; tetra_count=0
+for status in "${RUN_STATUS[@]}"; do
+    case "$status" in
+        *-C:RUN)    c_count=$((c_count + 1)) ;;
+        *-Rust:RUN) rust_count=$((rust_count + 1)) ;;
+        *-Tetra:RUN) tetra_count=$((tetra_count + 1)) ;;
+    esac || true
+done
+
+echo -e "  • C benchmarks:     ${GREEN}$c_count/4 completed${RESET}"
+echo -e "  • Rust benchmarks:  ${GREEN}$rust_count/4 completed${RESET}"
+echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/4 completed${RESET}"
+echo ""
+echo -e "  Aggregate JSON saved to: ${CYAN}$OUT_DIR/summary.json${RESET}"
+echo -e "  ${DIM}Install jq + bc for richer output:${RESET}"
+echo -e "    Ubuntu/Debian: ${DIM}sudo apt-get install jq bc${RESET}"
+echo -e "    macOS:         ${DIM}brew install jq bc${RESET}"
+echo ""
+echo -e "${GREEN}Benchmark suite completed!${RESET}"

@@ -1,0 +1,2664 @@
+//! Core code generation logic for the Tetra compiler.
+//!
+//! Translates Tetra AST nodes into Rust source code, handling:
+//! - Standard constructs: functions, structs, enums, impls, constants
+//! - 4D-specific constructs: phase annotations, superpose, fold/unfold,
+//!   transitions, jump/continue phase statements
+//! - Phase-aware runtime types and function calls
+
+use crate::compiler::parser::ast::*;
+use std::collections::HashMap;
+
+/// Configuration options for code generation.
+#[derive(Debug, Clone)]
+pub struct CodegenConfig {
+    /// Whether to emit debug comments in generated code
+    pub emit_debug_comments: bool,
+    /// Whether to pretty-print the generated Rust code
+    pub pretty_print: bool,
+    /// The name of the runtime module to use
+    pub runtime_module: String,
+    /// Additional Rust source files to include
+    pub extra_includes: Vec<String>,
+}
+
+impl Default for CodegenConfig {
+    fn default() -> Self {
+        Self {
+            emit_debug_comments: false,
+            pretty_print: true,
+            runtime_module: "tetra_rt".to_string(),
+            extra_includes: Vec::new(),
+        }
+    }
+}
+
+/// The main code generator for translating Tetra AST to Rust source code.
+pub struct CodeGenerator {
+    /// Output buffer for generated Rust code
+    output: String,
+    /// Current indentation level
+    indent_level: usize,
+    /// Configuration options
+    config: CodegenConfig,
+    /// Track used runtime features to minimize imports
+    used_runtime_features: Vec<String>,
+    /// Track generated type definitions
+    generated_types: HashMap<String, bool>,
+    /// Stack tracking whether we're inside a phase context
+    phase_context_stack: Vec<Option<PhaseId>>,
+    /// Whether the program declares `fn main_fn()` (Tetra's entry point)
+    has_main_fn: bool,
+    /// Whether the program uses the MultiVector carrier (emit its support
+    /// struct + geometric-product helpers into the generated file).
+    uses_multivector: bool,
+    /// Whether the program uses the self-contained 4D phase runtime (phase
+    /// state, phase-local memory, fold/unfold). Emitted inline; independent of
+    /// the tetra_rt crate so micro-benchmarks compile standalone.
+    uses_phase_rt: bool,
+    /// Whether the program uses the minimal stdout primitive `emit_u64` (the
+    /// only structured-output channel: the language has no string formatting
+    /// builtins). Emits one decimal integer + '\n' per call.
+    uses_emit: bool,
+}
+
+impl CodeGenerator {
+    /// Create a new CodeGenerator with default configuration.
+    pub fn new() -> Self {
+        Self {
+            output: String::new(),
+            indent_level: 0,
+            config: CodegenConfig::default(),
+            generated_types: HashMap::new(),
+            used_runtime_features: Vec::new(),
+            phase_context_stack: Vec::new(),
+            has_main_fn: false,
+            uses_multivector: false,
+            uses_phase_rt: false,
+            uses_emit: false,
+        }
+    }
+
+    /// Create a new CodeGenerator with custom configuration.
+    pub fn with_config(config: CodegenConfig) -> Self {
+        Self {
+            output: String::new(),
+            indent_level: 0,
+            config,
+            generated_types: HashMap::new(),
+            used_runtime_features: Vec::new(),
+            phase_context_stack: Vec::new(),
+            has_main_fn: false,
+            uses_multivector: false,
+            uses_phase_rt: false,
+            uses_emit: false,
+        }
+    }
+
+    /// Get the generated Rust source code.
+    pub fn get_output(&self) -> &str {
+        &self.output
+    }
+
+    /// Consume the generator and return the generated source code.
+    pub fn into_output(self) -> String {
+        self.output
+    }
+
+    /// Reset the generator state for a new compilation.
+    pub fn reset(&mut self) {
+        self.output.clear();
+        self.indent_level = 0;
+        self.generated_types.clear();
+        self.used_runtime_features.clear();
+        self.phase_context_stack.clear();
+        self.has_main_fn = false;
+        self.uses_multivector = false;
+        self.uses_phase_rt = false;
+        self.uses_emit = false;
+    }
+
+    // ========================================================================
+    // Helpers
+    // ========================================================================
+
+    /// Write a string to the output buffer.
+    fn write(&mut self, s: &str) {
+        self.output.push_str(s);
+    }
+
+    /// Write a string followed by a newline.
+    fn writeln(&mut self, s: &str) {
+        self.output.push_str(s);
+        self.output.push('\n');
+    }
+
+    /// Write the current indentation.
+    fn indent(&mut self) {
+        for _ in 0..self.indent_level {
+            self.output.push_str("    ");
+        }
+    }
+
+    /// Write indentation followed by a string and newline.
+    fn indent_line(&mut self, s: &str) {
+        self.indent();
+        self.writeln(s);
+    }
+
+    /// Increase indentation level.
+    fn push_indent(&mut self) {
+        self.indent_level += 1;
+    }
+
+    /// Decrease indentation level.
+    fn pop_indent(&mut self) {
+        if self.indent_level > 0 {
+            self.indent_level -= 1;
+        }
+    }
+
+    /// Emit a debug comment if enabled.
+    fn debug_comment(&mut self, msg: &str) {
+        if self.config.emit_debug_comments {
+            self.indent_line(&format!("// {}", msg));
+        }
+    }
+
+    /// Register a runtime feature as used (for generating import headers).
+    fn use_runtime_feature(&mut self, feature: &str) {
+        let f = feature.to_string();
+        if !self.used_runtime_features.contains(&f) {
+            self.used_runtime_features.push(f);
+        }
+    }
+
+    /// Generate a Rust expression for a PhaseId literal.
+    fn phase_id_expr(&self, phase_id: &PhaseId) -> String {
+        match phase_id {
+            PhaseId::Single(n) => format!("tetra_rt::PhaseId::Single({})", n),
+            PhaseId::Range(start, end) => {
+                format!("tetra_rt::PhaseRange::new({}, {})", start, end)
+            }
+        }
+    }
+
+    // ========================================================================
+    // Top-Level Entry Point
+    // ========================================================================
+
+    /// Generate Rust source code from a Tetra AST Program.
+    pub fn generate(&mut self, program: &Program) -> String {
+        self.reset();
+
+        // Pass 1: generate all items into the body buffer. This populates
+        // `used_runtime_features` as 4D constructs are encountered.
+        let mut all_items: Vec<&Node<Item>> = Vec::new();
+        self.collect_items(program, &mut all_items);
+
+        for item in &all_items {
+            self.generate_item(item);
+        }
+        let body = self.output.clone();
+        self.output.clear();
+
+        // Pass 2: write the header now that we know which runtime features
+        // are actually used, then append the generated body.
+        self.write_header();
+        self.write(&body);
+        self.write_footer();
+
+        self.output.clone()
+    }
+
+    /// Collect items from modules recursively (flattening module structure).
+    fn collect_items<'b>(&self, program: &'b Program, items: &mut Vec<&'b Node<Item>>) {
+        for item in &program.items {
+            match &item.node {
+                Item::Module(module_decl) => {
+                    // Modules become Rust modules — collect their items
+                    for sub_item in &module_decl.items {
+                        items.push(sub_item);
+                    }
+                }
+                _ => {
+                    items.push(item);
+                }
+            }
+        }
+    }
+
+    /// Write the file header with necessary imports.
+    fn write_header(&mut self) {
+        self.writeln("// Auto-generated from Tetra source code");
+        self.writeln("// This file was generated by the Tetra compiler.");
+        self.writeln("");
+
+        // Standard Rust prelude
+        self.writeln("#![allow(unused_imports)]");
+        self.writeln("#![allow(unused_variables)]");
+        self.writeln("#![allow(dead_code)]");
+        self.writeln("");
+
+        // Runtime imports — only emitted when the program actually uses
+        // 4D constructs, so pure-3D programs compile without the runtime.
+        if !self.used_runtime_features.is_empty() {
+            let rt = self.config.runtime_module.clone();
+            self.writeln(&format!("use {}::*;", rt));
+            self.writeln(&format!("use {}::phase::*;", rt));
+            self.writeln(&format!("use {}::types::*;", rt));
+            self.writeln("");
+        }
+
+        // Extra includes
+        let extra_includes = self.config.extra_includes.clone();
+        for include in &extra_includes {
+            self.writeln(&format!("use {};", include));
+        }
+
+        if !extra_includes.is_empty() {
+            self.writeln("");
+        }
+
+        // MultiVector support: emitted only when the program uses the carrier,
+        // so scalar-only programs (and the hot benchmark paths) are unaffected.
+        if self.uses_multivector {
+            self.write_multivector_support();
+        }
+
+        // Self-contained 4D phase runtime: phase state, phase-local memory,
+        // fold/unfold. Emitted inline so micro-benchmarks compile standalone.
+        if self.uses_phase_rt {
+            self.write_phase_runtime_support();
+        }
+
+        // Minimal stdout primitive: emit_u64 streams one decimal integer + '\n'
+        // per call. This is the only structured-output channel (the language
+        // has no string-formatting builtins); an external harness renders.
+        if self.uses_emit {
+            self.write_emit_support();
+        }
+    }
+
+    /// Emit a self-contained MultiVector (Cl(4,0)) type and its operations.
+    ///
+    /// 16 f64 components. Lower-grade part (scalar + e1..e4 vector) is the
+    /// 3D-observable projection; bivector/trivector/pseudoscalar are phase-local.
+    /// The geometric product implements the Cl(4,0) Euclidean metric
+    /// (e_i^2 = +1, e_i e_j = - e_j e_i for i != j).
+    fn write_multivector_support(&mut self) {
+        self.writeln(
+            r#"// ─── MultiVector (Cl(4,0)) phase/fold carrier ─────────────────────
+#[derive(Clone, Copy, Debug)]
+pub struct MultiVector {
+    pub e: [f64; 16], // index = bitmask of basis blades; [0]=scalar
+}
+
+impl MultiVector {
+    /// Construct from the 3D-observable part: vector (e1..e4) + scalar.
+    /// new(e1, e2, e3, e4, scalar). All higher grades start at zero.
+    pub fn new(e1: f64, e2: f64, e3: f64, e4: f64, scalar: f64) -> Self {
+        let mut e = [0.0f64; 16];
+        e[0] = scalar;               // grade-0 (scalar, observable)
+        e[1] = e1; e[2] = e2; e[3] = e3; e[4] = e4; // grade-1 (vector, observable)
+        MultiVector { e }
+    }
+
+    /// Geometric product in Cl(4,0) with Euclidean metric.
+    /// Each basis blade index i in 0..16 is a 4-bit mask of basis vectors.
+    pub fn geo_product(&self, o: &MultiVector) -> MultiVector {
+        let mut e = [0.0f64; 16];
+        for a in 0..16usize {
+            let av = self.e[a];
+            if av == 0.0 { continue; }
+            for b in 0..16usize {
+                let bv = o.e[b];
+                if bv == 0.0 { continue; }
+                // Index of the product blade = XOR of the masks (symmetric diff).
+                let c = a ^ b;
+                // Sign from the metric:
+                //  (-1)^(number of swaps to reorder a*b into canonical order)
+                //  * (+1 or -1) for each shared basis vector (e_i^2 = +1, so +1).
+                let swaps = mv_basis_swaps(a, b);
+                let sign = if swaps % 2 == 0 { 1.0 } else { -1.0 };
+                e[c] += sign * av * bv;
+            }
+        }
+        MultiVector { e }
+    }
+
+    /// Reverse: grade-k blades pick up a factor of (-1)^(k(k-1)/2).
+    pub fn reverse(&self) -> MultiVector {
+        let mut e = self.e;
+        for i in 0..16usize {
+            let k = (i as u32).count_ones() as i64; // grade = popcount
+            let s = (k * (k - 1) / 2) % 2;
+            if s == 1 { e[i] = -e[i]; }
+        }
+        MultiVector { e }
+    }
+
+    /// Grade-0 (scalar) projection: the observable scalar part.
+    pub fn grade_project_scalar(&self) -> f64 {
+        self.e[0]
+    }
+
+    /// Mix a fold key into the pseudoscalar (bit 15 = e1234), which is
+    /// phase-local and invisible to the 3D-observable projection.
+    pub fn mix_fold_key(&self, key: f64) -> MultiVector {
+        let mut e = self.e;
+        e[15] += key;
+        MultiVector { e }
+    }
+}
+
+/// Count basis-vector swaps needed to reorder blade `a * b` into canonical
+/// (ascending) order. Used to compute the sign of a geometric blade product.
+fn mv_basis_swaps(a: usize, b: usize) -> usize {
+    let mut swaps = 0usize;
+    for i in 0..4usize {
+        if (a >> i) & 1 == 1 {
+            // For basis vector i of `a`, count basis vectors of `b` with index < i.
+            for j in 0..i {
+                if (b >> j) & 1 == 1 { swaps += 1; }
+            }
+        }
+    }
+    swaps
+}
+"#,
+        );
+    }
+
+    /// Emit a self-contained minimal 4D phase runtime: phase state, phase-local
+    /// memory, fold/unfold, and observable projection. Uses thread_local so it
+    /// needs no external crate; independent of the tetra_rt path.
+    ///
+    /// Semantics of the minimal runtime:
+    ///  - Phase state: an integer current-phase id (thread-local).
+    ///  - Phase-local memory: a per-thread store keyed by (phase, slot) that only
+    ///    serves reads/writes whose phase matches the current phase.
+    ///  - fold(value, key): moves an f64 scalar into an opaque u64 folded form by
+    ///    mixing its bits with the key and the current phase. The folded value's
+    ///    low 32 bits are NOT the original payload (so it doesn't "look like" it);
+    ///    unfold(inverted_mix) restores it only when the key + current phase match.
+    /// Emit the minimal stdout primitive used by emit_u64.
+    ///
+    /// Tetra has no string-formatting or I/O builtins, so the only structured
+    /// output channel is a stream of unsigned integers (one decimal value +
+    /// '\n' per call). An external harness (e.g. benchmarks/node.sh) consumes
+    /// these frames and renders ANSI/Braille/ASCII output.
+    fn write_emit_support(&mut self) {
+        self.writeln(
+            r#"// ─── Minimal stdout primitive (emit_u64) ──────────────────────────
+use std::io::Write as _;
+
+/// Emit one unsigned integer as a decimal line on stdout. This is Tetra's
+/// only structured-output channel; values encode frame/scene data.
+pub fn mv_emit_u64(v: u64) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", v);
+}
+"#,
+        );
+        self.writeln("");
+    }
+
+    fn write_phase_runtime_support(&mut self) {
+        self.writeln(
+            r#"// ─── Minimal 4D Phase Runtime (self-contained) ────────────────────
+use std::cell::Cell;
+use std::cell::RefCell;
+
+thread_local! {
+    /// Current phase id (small integer). Starts at 0 (the 3D-observable base).
+    static MV_CURRENT_PHASE: Cell<u64> = Cell::new(0);
+    /// Phase-local memory store: Vec of (phase, slot) -> u64. Linear scan is
+    /// fine for micro-benchmarks; keyed so only the matching phase can read.
+    static MV_PHASE_STORE: RefCell<Vec<(u64, u64, u64)>> = RefCell::new(Vec::new());
+}
+
+/// Get the current phase id.
+pub fn mv_phase_get() -> u64 {
+    MV_CURRENT_PHASE.with(|p| p.get())
+}
+
+/// Transition to a new phase, returning the previous phase id.
+pub fn mv_phase_transition(to: u64) -> u64 {
+    MV_CURRENT_PHASE.with(|p| {
+        let prev = p.get();
+        p.set(to);
+        prev
+    })
+}
+
+/// Write `val` into phase-local slot `slot` for the CURRENT phase only.
+/// Returns the phase the value was written under (for liveness / chaining).
+pub fn mv_phase_write(slot: u64, val: u64) -> u64 {
+    let ph = mv_phase_get();
+    MV_PHASE_STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        for entry in store.iter_mut() {
+            if entry.0 == ph && entry.1 == slot {
+                entry.2 = val;
+                return;
+            }
+        }
+        store.push((ph, slot, val));
+    });
+    ph
+}
+
+/// Read phase-local slot `slot`, succeeding only for the CURRENT phase.
+/// Returns 0 if this phase has no such slot (phase mismatch => not visible).
+pub fn mv_phase_read(slot: u64) -> u64 {
+    let ph = mv_phase_get();
+    MV_PHASE_STORE.with(|s| {
+        let store = s.borrow();
+        for entry in store.iter() {
+            if entry.0 == ph && entry.1 == slot {
+                return entry.2;
+            }
+        }
+        0
+    })
+}
+
+/// SplitMix64-style key spread, as a cheap integer bijection (no external deps).
+fn mv_mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// Fold an f64 scalar into an opaque u64 folded form. The value's bits are
+/// combined with the fold key and the current phase, so the folded form does
+/// not look like the original payload. unfold with the same key + phase restores.
+pub fn mv_fold_scalar(value: f64, key: u64) -> u64 {
+    let ph = mv_phase_get();
+    let bits = value.to_bits();
+    bits ^ mv_mix64(key ^ mv_mix64(ph))
+}
+
+/// Unfold a folded scalar with the same key and current phase.
+pub fn mv_unfold_scalar(folded: u64, key: u64) -> f64 {
+    let ph = mv_phase_get();
+    let bits = folded ^ mv_mix64(key ^ mv_mix64(ph));
+    f64::from_bits(bits)
+}
+
+/// Observable projection of a folded value: a de-correlated "view" that a 3D
+/// observer would see (here, the folded raw bits reinterpreted as f64) — NOT the
+/// original payload. This is what projection returns before unfold.
+pub fn mv_folded_observe(folded: u64) -> f64 {
+    f64::from_bits(folded & 0x000fffffffffffff | 0x3ff0000000000000) // map into [1,2)
+}
+"#,
+        );
+
+        // MultiVector fold/unfold need the MultiVector type, which is only
+        // emitted when uses_multivector is set. Emit them only in that case so a
+        // scalar-only phase program does not reference an undefined type.
+        if self.uses_multivector {
+            self.writeln(
+                r#"
+/// Fold a MultiVector: mix a fold key into its components, keyed by the current
+/// phase. The observable (scalar+vector) part is de-correlated so it does not
+/// look like the original; the original is recoverable only with the same key
+/// in the same phase (the mixing is an invertible XOR of spread key bits).
+pub fn mv_fold_mv(mv: MultiVector, key: f64) -> MultiVector {
+    let ph = mv_phase_get();
+    let mask = mv_mix64((key.to_bits()) ^ mv_mix64(ph));
+    let mut e = mv.e;
+    for i in 0..16usize {
+        // XOR each component's bits with a per-blade spread of the key+phase mask.
+        let w = mv_mix64(mask ^ (i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        e[i] = f64::from_bits(e[i].to_bits() ^ w);
+    }
+    MultiVector { e }
+}
+
+/// Unfold a MultiVector folded with the same key in the same phase.
+pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
+    mv_fold_mv(fmv, key) // XOR mixing is its own inverse
+}
+"#,
+        );
+        }
+    }
+
+    /// Write the file footer.
+    ///
+    /// Emits a Rust entry point when the program defines `main_fn()`.
+    /// The footer runs during pass 2 (after all items have been generated),
+    /// so `has_main_fn` reflects what the program actually declares.
+    fn write_footer(&mut self) {
+        if self.has_main_fn {
+            self.writeln("");
+            self.writeln("// Tetra entry point");
+            self.writeln("fn main() {");
+            self.writeln("    main_fn();");
+            self.writeln("}");
+        }
+    }
+
+    // ========================================================================
+    // Item Generation
+    // ========================================================================
+
+    /// Generate Rust code for a single top-level item.
+    fn generate_item(&mut self, item: &Node<Item>) {
+        match &item.node {
+            Item::Fn(fn_decl) => {
+                if fn_decl.name.name == "main_fn" {
+                    self.has_main_fn = true;
+                }
+                self.generate_fn(fn_decl)
+            }
+            Item::Struct(struct_decl) => self.generate_struct(struct_decl),
+            Item::Enum(enum_decl) => self.generate_enum(enum_decl),
+            Item::Impl(impl_decl) => self.generate_impl(impl_decl),
+            Item::Const(const_decl) => self.generate_const(const_decl),
+            Item::Transition(transition_decl) => self.generate_transition(transition_decl),
+            Item::Import(import_decl) => self.generate_import(import_decl),
+            Item::Use(use_decl) => self.generate_use(use_decl),
+            Item::Module(module_decl) => self.generate_module(module_decl),
+        }
+    }
+
+    // ─── Modules ───
+
+    /// Generate a Rust module: `mod name { ... }`
+    fn generate_module(&mut self, module_decl: &ModuleDecl) {
+        self.indent_line(&format!("pub mod {} {{", module_decl.name.name));
+        self.push_indent();
+
+        for item in &module_decl.items {
+            self.generate_item(item);
+        }
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    // ─── Imports and Uses ───
+
+    /// Generate an import declaration: `use path::to::module;`
+    ///
+    /// Rust does not allow single-segment `use` paths (e.g. `use std;`),
+    /// so a one-segment import like `import std;` is skipped; there is
+    /// nothing actionable to map it to in the generated crate.
+    fn generate_import(&mut self, import_decl: &ImportDecl) {
+        if import_decl.path.len() < 2 {
+            return;
+        }
+
+        let path_str: Vec<&str> = import_decl.path.iter().map(|id| id.name.as_str()).collect();
+        let path = path_str.join("::");
+
+        if let Some(alias) = &import_decl.alias {
+            self.indent_line(&format!("use {} as {};", path, alias.name));
+        } else {
+            self.indent_line(&format!("use {};", path));
+        }
+    }
+
+    /// Generate a `use` declaration with optional items.
+    fn generate_use(&mut self, use_decl: &UseDecl) {
+        let path_str: Vec<&str> = use_decl.path.iter().map(|id| id.name.as_str()).collect();
+        let path = path_str.join("::");
+
+        match &use_decl.items {
+            None => {
+                self.indent_line(&format!("use {};", path));
+            }
+            Some(items) => {
+                let items_str: Vec<String> = items
+                    .iter()
+                    .map(|item| match item {
+                        UseItem::Name(ident) => ident.name.clone(),
+                        UseItem::Self_ => "self".to_string(),
+                        UseItem::Star => "*".to_string(),
+                    })
+                    .collect();
+                self.indent_line(&format!("use {}::{{{}}};", path, items_str.join(", ")));
+            }
+        }
+    }
+
+    // ─── Functions ───
+
+    /// Generate a Rust function from a Tetra function declaration.
+    /// Decide whether a function is small/safe enough to force-inline with
+    /// `#[inline(always)]`. We inline simple leaf functions (no loops, no 4D
+    /// features, no nested calls) that appear on hot paths (mat_a, byte_at, ...).
+    /// This removes function-call overhead in tight loops while letting LLVM keep
+    /// the result data-dependent (it cannot fold across the changing arguments).
+    fn is_inline_candidate(&self, fn_decl: &FnDecl) -> bool {
+        // Cap on total statements to keep codegen bounded.
+        const MAX_STMTS: usize = 12;
+        let stmts = &fn_decl.body.node.stmts;
+        if stmts.len() > MAX_STMTS {
+            return false;
+        }
+        // Every statement must be simple: no while loops, no nested function
+        // calls (keep it a pure leaf), no 4D constructs.
+        fn expr_is_leaf(e: &crate::compiler::parser::ast::Expr, is_leaf_stmt: &dyn Fn(&crate::compiler::parser::ast::Stmt) -> bool) -> bool {
+            use crate::compiler::parser::ast::Expr as E;
+            match e {
+                E::Call(_) | E::MethodCall(..) => return false,
+                E::Superpose(_) | E::SuperposeLabeled(_) | E::Fold(_) | E::Unfold(_)
+                | E::TransitionExpr(_) | E::CurrentPhase => return false,
+                E::Binary(_, l, r) => expr_is_leaf(&l.node, is_leaf_stmt) && expr_is_leaf(&r.node, is_leaf_stmt),
+                E::Unary(_, o) => expr_is_leaf(&o.node, is_leaf_stmt) ,
+                E::FieldAccess(o, _) | E::TupleFieldAccess(o, _) => expr_is_leaf(&o.node, is_leaf_stmt),
+                E::Index(o, i) => expr_is_leaf(&o.node, is_leaf_stmt) && expr_is_leaf(&i.node, is_leaf_stmt),
+                E::IfExpr(ifx) => {
+                    expr_is_leaf(&ifx.condition.node, is_leaf_stmt)
+                        && expr_is_leaf(&ifx.then_expr.node, is_leaf_stmt)
+                        && expr_is_leaf(&ifx.else_expr.node, is_leaf_stmt)
+                }
+                E::Tuple(elems) | E::Array(elems) => elems.iter().all(|n| expr_is_leaf(&n.node, is_leaf_stmt)),
+                E::Block(b) => b.node.stmts.iter().all(|s| is_leaf_stmt(&s.node)),
+                E::Literal(_) | E::Ident(_) => true,
+                E::Closure(_) | E::StructLiteral(_) | E::Match(_) => false,
+            }
+        }
+        fn stmt_is_leaf(s: &crate::compiler::parser::ast::Stmt) -> bool {
+            use crate::compiler::parser::ast::Stmt as S;
+            match s {
+                S::Expr(e) => expr_is_leaf(&e.node, &stmt_is_leaf),
+                S::Return(Some(e)) => expr_is_leaf(&e.node, &stmt_is_leaf),
+                S::Return(None) => true,
+                S::Let(l) => expr_is_leaf(&l.value.node, &stmt_is_leaf),
+                _ => false,
+            }
+        }
+        stmts.iter().all(|s| stmt_is_leaf(&s.node))
+    }
+
+    fn generate_fn(&mut self, fn_decl: &FnDecl) {
+        // Debug comment
+        self.debug_comment(&format!("Function: {}", fn_decl.name.name));
+
+        // Check if this function needs phase awareness
+        let has_phase = fn_decl.requires.is_some()
+            || fn_decl.return_type.as_ref().map_or(false, |rt| self.is_phase_type(&rt.node));
+
+        // Attributes for phase-aware functions
+        if has_phase {
+            self.use_runtime_feature("phase_context");
+        }
+
+        // Generate generic parameters
+        let generic_str = self.generate_generic_params(&fn_decl.generic_params);
+
+        // Generate parameters
+        let params_str: Vec<String> = fn_decl
+            .params
+            .iter()
+            .map(|p| self.generate_param(p))
+            .collect();
+        let params = params_str.join(", ");
+
+        // Generate return type
+        let return_str = match &fn_decl.return_type {
+            Some(ret_type) => {
+                let type_str = self.generate_type_expr(&ret_type.node);
+                format!(" -> {}", type_str)
+            }
+            None => String::new(),
+        };
+
+        // Generate requires clause as an attribute
+        if let Some(requires) = &fn_decl.requires {
+            let req_names: Vec<&str> = requires.requirements.iter().map(|r| r.name.as_str()).collect();
+            self.indent_line(&format!(
+                "#[requires({})]",
+                req_names.join(", ")
+            ));
+        }
+
+        // Visibility
+        let vis = match fn_decl.visibility {
+            Visibility::Public => "pub ",
+            Visibility::Private => "",
+        };
+
+        // Force-inline small leaf functions so hot loops do not pay call overhead.
+        if self.is_inline_candidate(fn_decl) {
+            self.indent_line("#[inline(always)]");
+        }
+
+        // Function declaration
+        self.indent_line(&format!(
+            "{}fn {}{}({}){} {{",
+            vis, fn_decl.name.name, generic_str, params, return_str
+        ));
+        self.push_indent();
+
+        // Body
+        self.generate_block(&fn_decl.body.node);
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    /// Generate a function parameter.
+    fn generate_param(&mut self, param: &Node<Param>) -> String {
+        let mutability = if param.node.mutable { "mut " } else { "" };
+        let type_str = self.generate_type_expr(&param.node.typ.node);
+        format!("{}{}: {}", mutability, param.node.name.name, type_str)
+    }
+
+    /// Generate generic parameter string.
+    fn generate_generic_params(&self, generic_params: &[Node<GenericParam>]) -> String {
+        if generic_params.is_empty() {
+            return String::new();
+        }
+
+        let params: Vec<String> = generic_params
+            .iter()
+            .map(|gp| {
+                let name = &gp.node.name.name;
+                if gp.node.constraints.is_empty() {
+                    name.clone()
+                } else {
+                    let constraints: Vec<String> = gp
+                        .node
+                        .constraints
+                        .iter()
+                        .map(|c| c.node.trait_name.name.clone())
+                        .collect();
+                    format!("{}: {}", name, constraints.join(" + "))
+                }
+            })
+            .collect();
+
+        format!("<{}>", params.join(", "))
+    }
+
+    // ─── Structs ───
+
+    /// Generate a Rust struct from a Tetra struct declaration.
+    fn generate_struct(&mut self, struct_decl: &StructDecl) {
+        self.debug_comment(&format!("Struct: {}", struct_decl.name.name));
+
+        // Attribute for phase-annotated structs
+        if let Some(phase) = &struct_decl.phase {
+            self.use_runtime_feature("phase_annotation");
+            self.indent_line(&format!(
+                "#[tetra_phase({})]",
+                self.phase_id_expr(phase)
+            ));
+        }
+
+        // Generics
+        let generic_str = self.generate_generic_params(&struct_decl.generic_params);
+
+        // Visibility
+        let vis = match struct_decl.visibility {
+            Visibility::Public => "pub ",
+            Visibility::Private => "",
+        };
+
+        // Struct definition
+        self.indent_line(&format!(
+            "{}struct {}{} {{",
+            vis, struct_decl.name.name, generic_str
+        ));
+        self.push_indent();
+
+        // Fields
+        for field in &struct_decl.fields {
+            self.generate_field(field);
+        }
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    /// Generate a struct field.
+    fn generate_field(&mut self, field: &Node<FieldDecl>) {
+        let vis = match field.node.visibility {
+            Visibility::Public => "pub ",
+            Visibility::Private => "",
+        };
+        let type_str = self.generate_type_expr(&field.node.typ.node);
+        self.indent_line(&format!("{}{}: {},", vis, field.node.name.name, type_str));
+    }
+
+    // ─── Enums ───
+
+    /// Generate a Rust enum from a Tetra enum declaration.
+    fn generate_enum(&mut self, enum_decl: &EnumDecl) {
+        self.debug_comment(&format!("Enum: {}", enum_decl.name.name));
+
+        let generic_str = self.generate_generic_params(&enum_decl.generic_params);
+        let vis = match enum_decl.visibility {
+            Visibility::Public => "pub ",
+            Visibility::Private => "",
+        };
+
+        self.indent_line(&format!(
+            "{}enum {}{} {{",
+            vis, enum_decl.name.name, generic_str
+        ));
+        self.push_indent();
+
+        for variant in &enum_decl.variants {
+            self.generate_enum_variant(variant);
+        }
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    /// Generate an enum variant.
+    fn generate_enum_variant(&mut self, variant: &Node<EnumVariant>) {
+        match &variant.node {
+            EnumVariant::Simple(ident) => {
+                self.indent_line(&format!("{},", ident.name));
+            }
+            EnumVariant::Tuple(ident, types) => {
+                let types_str: Vec<String> = types
+                    .iter()
+                    .map(|t| self.generate_type_expr(&t.node))
+                    .collect();
+                self.indent_line(&format!("{}({}),", ident.name, types_str.join(", ")));
+            }
+            EnumVariant::Struct(ident, fields) => {
+                self.indent_line(&format!("{} {{", ident.name));
+                self.push_indent();
+                for field in fields {
+                    let type_str = self.generate_type_expr(&field.node.typ.node);
+                    self.indent_line(&format!("{}: {},", field.node.name.name, type_str));
+                }
+                self.pop_indent();
+                self.indent_line("},");
+            }
+        }
+    }
+
+    // ─── Impl Blocks ───
+
+    /// Generate a Rust impl block.
+    fn generate_impl(&mut self, impl_decl: &ImplDecl) {
+        let trait_part = match &impl_decl.trait_name {
+            Some(trait_name) => format!("{} for ", trait_name.name),
+            None => String::new(),
+        };
+
+        self.indent_line(&format!("impl {} {} {{", trait_part, impl_decl.type_name.name));
+        self.push_indent();
+
+        for item in &impl_decl.items {
+            match &item.node {
+                ImplItem::Fn(fn_decl) => self.generate_fn(fn_decl),
+                ImplItem::Const(const_decl) => self.generate_const(const_decl),
+            }
+        }
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    // ─── Constants ───
+
+    /// Generate a Rust constant.
+    fn generate_const(&mut self, const_decl: &ConstDecl) {
+        let vis = match const_decl.visibility {
+            Visibility::Public => "pub ",
+            Visibility::Private => "",
+        };
+
+        let type_str = match &const_decl.typ {
+            Some(typ) => format!(": {}", self.generate_type_expr(&typ.node)),
+            None => String::new(),
+        };
+
+        self.indent();
+        self.write(&format!(
+            "{}const {}{} = ",
+            vis, const_decl.name.name, type_str
+        ));
+        self.generate_expr(&const_decl.value.node);
+        self.writeln(";");
+    }
+
+    // ─── Transitions ───
+
+    /// Generate a Rust function for a phase transition declaration.
+    ///
+    /// Transitions become regular Rust functions wrapped with phase context
+    /// management. They check the current phase, perform the transition logic,
+    /// and update the phase context.
+    fn generate_transition(&mut self, transition_decl: &TransitionDecl) {
+        self.use_runtime_feature("phase_transition");
+        self.debug_comment(&format!(
+            "Transition: {} from {:?} to {:?}",
+            transition_decl.name.name,
+            transition_decl.from_phase,
+            transition_decl.to_phase,
+        ));
+
+        // Generate parameters
+        let params_str: Vec<String> = transition_decl
+            .params
+            .iter()
+            .map(|p| self.generate_param(p))
+            .collect();
+        let params = params_str.join(", ");
+
+        // Generate return type
+        let return_str = match &transition_decl.return_type {
+            Some(ret_type) => {
+                let type_str = self.generate_type_expr(&ret_type.node);
+                format!(" -> {}", type_str)
+            }
+            None => String::new(),
+        };
+
+        // Transition attribute with phase info
+        self.indent_line(&format!(
+            "#[tetra_transition(from = {}, to = {})]",
+            self.phase_id_expr(&transition_decl.from_phase),
+            self.phase_id_expr(&transition_decl.to_phase),
+        ));
+
+        // Function signature
+        self.indent_line(&format!(
+            "pub fn {}_{}_to_{}({}){} {{",
+            transition_decl.name.name,
+            self.phase_label(&transition_decl.from_phase),
+            self.phase_label(&transition_decl.to_phase),
+            params,
+            return_str
+        ));
+        self.push_indent();
+
+        // Phase context setup
+        self.indent_line(&format!(
+            "let _phase_ctx = tetra_rt::PhaseTransition::new(
+                {},
+                {},
+            );",
+            self.phase_id_expr(&transition_decl.from_phase),
+            self.phase_id_expr(&transition_decl.to_phase),
+        ));
+
+        // Enter target phase context
+        self.indent_line("let _guard = _phase_ctx.enter();");
+        self.writeln("");
+
+        // Body
+        self.generate_block(&transition_decl.body.node);
+
+        self.pop_indent();
+        self.indent_line("}");
+        self.writeln("");
+    }
+
+    /// Generate a short phase label for naming.
+    fn phase_label(&self, phase_id: &PhaseId) -> String {
+        match phase_id {
+            PhaseId::Single(n) => format!("phase_{}", n),
+            PhaseId::Range(start, end) => format!("phase_{}_{}", start, end),
+        }
+    }
+
+    // ========================================================================
+    // Block and Statement Generation
+    // ========================================================================
+
+    /// Generate a block of statements.
+    fn generate_block(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            self.generate_stmt(&stmt.node);
+        }
+    }
+
+    /// Generate code for a single statement.
+    fn generate_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Expr(expr) => {
+                self.indent();
+                self.generate_expr(&expr.node);
+                self.writeln(";");
+            }
+            Stmt::Let(let_stmt) => self.generate_let_stmt(let_stmt),
+            Stmt::Return(expr) => self.generate_return_stmt(expr),
+            Stmt::Break => self.indent_line("break;"),
+            Stmt::Continue => self.indent_line("continue;"),
+            Stmt::If(if_stmt) => self.generate_if_stmt(if_stmt),
+            Stmt::Loop(block) => {
+                self.indent_line("loop {");
+                self.push_indent();
+                self.generate_block(&block.node);
+                self.pop_indent();
+                self.indent_line("}");
+            }
+            Stmt::While(cond, body) => {
+                self.indent();
+                self.write("while ");
+                self.generate_expr(&cond.node);
+                self.writeln(" {");
+                self.push_indent();
+                self.generate_block(&body.node);
+                self.pop_indent();
+                self.indent_line("}");
+            }
+            Stmt::For(var, iter, body) => {
+                self.indent();
+                self.write(&format!("for {} in ", var.name));
+                self.generate_expr(&iter.node);
+                self.writeln(" {");
+                self.push_indent();
+                self.generate_block(&body.node);
+                self.pop_indent();
+                self.indent_line("}");
+            }
+
+            // 4D-specific statements
+            Stmt::FoldPhase(fold) => self.generate_fold_phase_stmt(fold),
+            Stmt::UnfoldPhase(unfold) => self.generate_unfold_phase_stmt(unfold),
+            Stmt::JumpPhase(jump) => self.generate_jump_phase_stmt(jump),
+            Stmt::ContinuePhase(cont) => self.generate_continue_phase_stmt(cont),
+            Stmt::AssertPhase(assert) => self.generate_assert_phase_stmt(assert),
+        }
+    }
+
+    /// Generate a `let` statement.
+    fn generate_let_stmt(&mut self, let_stmt: &LetStmt) {
+        self.indent();
+
+        let mutability = if let_stmt.mutable { "mut " } else { "" };
+
+        let type_annotation = match &let_stmt.typ {
+            Some(typ) => format!(": {}", self.generate_type_expr(&typ.node)),
+            None => String::new(),
+        };
+
+        self.write(&format!("let {}{}{} = ", mutability, let_stmt.name.name, type_annotation));
+        self.generate_expr(&let_stmt.value.node);
+        self.writeln(";");
+    }
+
+    /// Generate a `return` statement.
+    fn generate_return_stmt(&mut self, expr: &Option<Node<Expr>>) {
+        self.indent();
+        self.write("return");
+        if let Some(e) = expr {
+            self.write(" ");
+            self.generate_expr(&e.node);
+        }
+        self.writeln(";");
+    }
+
+    /// Generate an `if`/`else if`/`else` statement.
+    fn generate_if_stmt(&mut self, if_stmt: &IfStmt) {
+        // `if` condition
+        self.indent();
+        self.write("if ");
+        self.generate_expr(&if_stmt.condition.node);
+        self.writeln(" {");
+        self.push_indent();
+        self.generate_block(&if_stmt.then_block);
+        self.pop_indent();
+
+        // `elif` branches (which become Rust `else if`)
+        for (elif_cond, elif_body) in &if_stmt.elifs {
+            self.indent();
+            self.write("} else if ");
+            self.generate_expr(&elif_cond.node);
+            self.writeln(" {");
+            self.push_indent();
+            self.generate_block(elif_body);
+            self.pop_indent();
+        }
+
+        // `else` branch
+        if let Some(else_block) = &if_stmt.else_block {
+            self.indent_line("} else {");
+            self.push_indent();
+            self.generate_block(else_block);
+            self.pop_indent();
+        }
+
+        self.indent_line("}");
+    }
+
+    // ─── 4D-Specific Statement Generation ───
+
+    /// Generate `fold_phase` as a runtime call.
+    fn generate_fold_phase_stmt(&mut self, fold: &FoldPhaseStmt) {
+        self.use_runtime_feature("fold");
+        self.indent();
+        self.write("tetra_rt::fold(");
+        self.generate_expr(&fold.source.node);
+        self.write(&format!(", {})", self.phase_id_expr(&fold.target_phase)));
+        self.writeln(";");
+    }
+
+    /// Generate `unfold_phase` as a runtime call.
+    fn generate_unfold_phase_stmt(&mut self, unfold: &UnfoldPhaseStmt) {
+        self.use_runtime_feature("unfold");
+
+        if let Some(target_var) = &unfold.target_var {
+            self.indent();
+            self.write(&format!("let {} = tetra_rt::unfold(", target_var.name));
+            self.generate_expr(&unfold.folded_expr.node);
+            self.writeln(");");
+        } else {
+            self.indent();
+            self.write("tetra_rt::unfold(");
+            self.generate_expr(&unfold.folded_expr.node);
+            self.writeln(");");
+        }
+    }
+
+    /// Generate `jump@Phase(n)` as a runtime call.
+    fn generate_jump_phase_stmt(&mut self, jump: &JumpPhaseStmt) {
+        self.use_runtime_feature("jump_phase");
+
+        let phase_expr = self.phase_id_expr(&jump.target_phase);
+
+        if let Some(condition) = &jump.condition {
+            self.indent();
+            self.write("if ");
+            self.generate_expr(&condition.node);
+            self.writeln(&format!(" {{ tetra_rt::jump_phase({}); }}", phase_expr));
+        } else {
+            self.indent_line(&format!("tetra_rt::jump_phase({});", phase_expr));
+        }
+    }
+
+    /// Generate `continue@Phase(n)` as a runtime call.
+    fn generate_continue_phase_stmt(&mut self, cont: &ContinuePhaseStmt) {
+        self.use_runtime_feature("continue_phase");
+        self.indent_line(&format!(
+            "tetra_rt::continue_phase({});",
+            self.phase_id_expr(&cont.target_phase)
+        ));
+    }
+
+    /// Generate `assert_phase` as a runtime call.
+    fn generate_assert_phase_stmt(&mut self, assert: &AssertPhaseStmt) {
+        self.use_runtime_feature("assert_phase");
+        self.indent();
+        self.write("tetra_rt::assert_phase(");
+        self.generate_expr(&assert.condition.node);
+        self.write(&format!(", {})", self.phase_id_expr(&assert.expected_phase)));
+        self.writeln(";");
+    }
+
+    // ========================================================================
+    // Expression Generation
+    // ========================================================================
+
+    /// Generate Rust code for an expression.
+    fn generate_expr(&mut self, expr: &Expr) {
+        match expr {
+            // Literals
+            Expr::Literal(lit) => self.generate_literal(lit),
+
+            // Names & access
+            Expr::Ident(ident) => {
+                self.write(&self.escape_rust_ident(&ident.name));
+            }
+            Expr::FieldAccess(obj, field) => {
+                self.generate_expr(&obj.node);
+                self.write(&format!(".{}", field.name));
+            }
+            Expr::TupleFieldAccess(obj, idx) => {
+                self.generate_expr(&obj.node);
+                self.write(&format!(".{}", idx));
+            }
+            Expr::Index(obj, index) => {
+                self.generate_expr(&obj.node);
+                self.write("[");
+                self.generate_expr(&index.node);
+                self.write("]");
+            }
+
+            // Operators
+            Expr::Unary(op, operand) => {
+                let op_str = match op {
+                    UnOp::Not => "!",
+                    UnOp::Neg => "-",
+                };
+                self.write(op_str);
+                self.generate_expr(&operand.node);
+            }
+            Expr::Binary(op, left, right) => {
+                let op_str = match op {
+                    BinOp::Add => " + ",
+                    BinOp::Sub => " - ",
+                    BinOp::Mul => " * ",
+                    BinOp::Div => " / ",
+                    BinOp::Rem => " % ",
+                    BinOp::Assign => " = ",
+                    BinOp::Eq => " == ",
+                    BinOp::Ne => " != ",
+                    BinOp::Lt => " < ",
+                    BinOp::Le => " <= ",
+                    BinOp::Gt => " > ",
+                    BinOp::Ge => " >= ",
+                    BinOp::And => " && ",
+                    BinOp::Or => " || ",
+                };
+                // Always parenthesize the whole binary expression and each
+                // operand. This preserves Tetra's source grouping after codegen,
+                // because Rust's operator precedence would otherwise re-associate
+                // nested binary expressions (e.g. (a+b)%c became a+b%c).
+                self.write("(");
+                self.generate_expr(&left.node);
+                self.write(op_str);
+                self.generate_expr(&right.node);
+                self.write(")");
+            }
+
+            // Control flow expressions
+            Expr::IfExpr(if_expr) => self.generate_if_expr(if_expr),
+            Expr::Match(match_expr) => self.generate_match_expr(match_expr),
+
+            // Constructs
+            Expr::Tuple(elements) => self.generate_tuple_expr(elements),
+            Expr::Array(elements) => self.generate_array_expr(elements),
+            Expr::Block(block) => self.generate_block_expr(&block.node),
+            Expr::Closure(closure) => self.generate_closure_expr(closure),
+            Expr::StructLiteral(struct_lit) => self.generate_struct_literal(struct_lit),
+
+            // Calls
+            Expr::Call(call) => self.generate_call_expr(call),
+            Expr::MethodCall(obj, method, args) => {
+                self.generate_expr(&obj.node);
+                self.write(&format!(".{}(", method.name));
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.generate_expr(&arg.node);
+                }
+                self.write(")");
+            }
+
+            // 4D-specific expressions
+            Expr::Superpose(superpose) => self.generate_superpose_expr(superpose),
+            Expr::SuperposeLabeled(labeled) => self.generate_superpose_labeled_expr(labeled),
+            Expr::Fold(fold) => self.generate_fold_expr(fold),
+            Expr::Unfold(unfold) => self.generate_unfold_expr(unfold),
+            Expr::TransitionExpr(transition) => self.generate_transition_expr(transition),
+            Expr::CurrentPhase => {
+                self.use_runtime_feature("current_phase");
+                self.write("tetra_rt::current_phase()");
+            }
+        }
+    }
+
+    /// Generate a literal value.
+    fn generate_literal(&mut self, lit: &Literal) {
+        match lit {
+            Literal::Integer(n) => self.write(&n.to_string()),
+            Literal::Float(f) => {
+                // Ensure float literals always have a decimal point for correct Rust type inference
+                let s = f.to_string();
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    self.write(&s);
+                } else if s == "inf" || s == "-inf" || s == "NaN" {
+                    self.write(&s);
+                } else {
+                    self.write(&format!("{}.0", s));
+                }
+            }
+            Literal::String(s) => {
+                // Escape special characters for Rust string literals
+                let escaped = s
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
+                // Tetra string literals have owned `String` type (the type
+                // checker types them as Type::String), so allocate at runtime.
+                self.write(&format!("\"{}\".to_string()", escaped));
+            }
+            Literal::Char(c) => {
+                // Escape special characters for Rust char literals
+                let escaped = match c {
+                    '\'' => "\\'".to_string(),
+                    '\\' => "\\\\".to_string(),
+                    '\n' => "\\n".to_string(),
+                    '\r' => "\\r".to_string(),
+                    '\t' => "\\t".to_string(),
+                    _ => c.to_string(),
+                };
+                self.write(&format!("'{}'", escaped));
+            }
+            Literal::Boolean(b) => {
+                self.write(if *b { "true" } else { "false" });
+            }
+            Literal::Unit => {
+                self.write("()");
+            }
+        }
+    }
+
+    /// Generate an `if` expression (ternary form).
+    fn generate_if_expr(&mut self, if_expr: &IfExpr) {
+        // Use if/else as an expression in Rust
+        self.write("if ");
+        self.generate_expr(&if_expr.condition.node);
+        self.write(" { ");
+        self.generate_expr(&if_expr.then_expr.node);
+        self.write(" } else { ");
+        self.generate_expr(&if_expr.else_expr.node);
+        self.write(" }");
+    }
+
+    /// Generate a `match` expression.
+    fn generate_match_expr(&mut self, match_expr: &MatchExpr) {
+        self.write("match ");
+        self.generate_expr(&match_expr.expr.node);
+        self.writeln(" {");
+        self.push_indent();
+
+        for arm in &match_expr.arms {
+            self.generate_match_arm(arm);
+        }
+
+        self.pop_indent();
+        self.indent();
+        self.write("}");
+    }
+
+    /// Generate a match arm.
+    fn generate_match_arm(&mut self, arm: &MatchArm) {
+        self.indent();
+        self.generate_pattern(&arm.pattern.node);
+
+        if let Some(guard) = &arm.guard {
+            self.write(" if ");
+            self.generate_expr(&guard.node);
+        }
+
+        self.write(" => ");
+        self.generate_expr(&arm.body.node);
+        self.writeln(",");
+    }
+
+    /// Generate a pattern.
+    fn generate_pattern(&mut self, pattern: &Pattern) {
+        match pattern {
+            Pattern::Ident(ident) => {
+                self.write(&ident.name);
+            }
+            Pattern::Literal(lit) => {
+                self.generate_literal(lit);
+            }
+            Pattern::Wildcard => {
+                self.write("_");
+            }
+            Pattern::Tuple(patterns) => {
+                self.write("(");
+                for (i, p) in patterns.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.generate_pattern(&p.node);
+                }
+                self.write(")");
+            }
+            Pattern::Array(patterns) => {
+                self.write("[");
+                for (i, p) in patterns.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.generate_pattern(&p.node);
+                }
+                self.write("]");
+            }
+            Pattern::Struct(ident, fields) => {
+                self.write(&format!("{} {{ ", ident.name));
+                for (i, (name, pat)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    match pat {
+                        Some(sub_pat) => {
+                            self.write(&format!("{}: ", name.name));
+                            self.generate_pattern(&sub_pat.node);
+                        }
+                        None => {
+                            self.write(&name.name);
+                        }
+                    }
+                }
+                self.write(" }");
+            }
+            Pattern::Or(patterns) => {
+                for (i, p) in patterns.iter().enumerate() {
+                    if i > 0 {
+                        self.write(" | ");
+                    }
+                    self.generate_pattern(&p.node);
+                }
+            }
+        }
+    }
+
+    /// Generate a tuple expression.
+    fn generate_tuple_expr(&mut self, elements: &[Node<Expr>]) {
+        self.write("(");
+        for (i, elem) in elements.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.generate_expr(&elem.node);
+        }
+        // Ensure single-element tuples have trailing comma
+        if elements.len() == 1 {
+            self.write(",");
+        }
+        self.write(")");
+    }
+
+    /// Generate an array expression.
+    fn generate_array_expr(&mut self, elements: &[Node<Expr>]) {
+        self.write("[");
+        for (i, elem) in elements.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.generate_expr(&elem.node);
+        }
+        self.write("]");
+    }
+
+    /// Generate a block expression.
+    fn generate_block_expr(&mut self, block: &Block) {
+        self.writeln("{");
+        self.push_indent();
+        self.generate_block(block);
+        self.pop_indent();
+        self.indent();
+        self.write("}");
+    }
+
+    /// Generate a closure expression.
+    fn generate_closure_expr(&mut self, closure: &ClosureExpr) {
+        let params: Vec<&str> = closure.params.iter().map(|p| p.name.as_str()).collect();
+        self.write(&format!("|{}| ", params.join(", ")));
+        self.generate_expr(&closure.body.node);
+    }
+
+    /// Generate a struct literal expression.
+    fn generate_struct_literal(&mut self, struct_lit: &StructLiteralExpr) {
+        self.write(&format!("{} {{ ", struct_lit.name.name));
+        for (i, (name, expr)) in struct_lit.fields.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.write(&format!("{}: ", name.name));
+            self.generate_expr(&expr.node);
+        }
+        self.write(" }");
+    }
+
+    /// Generate a function call expression.
+    fn generate_call_expr(&mut self, call: &CallExpr) {
+        // Intercept MultiVector built-ins by bare identifier name. These are the
+        // phase/fold carrier ops; they lower to self-contained Rust helpers that
+        // we emit into the generated file (see write_header).
+        if let Expr::Ident(ident) = &call.function.node {
+            match ident.name.as_str() {
+                "multivector" => {
+                    // multivector(vec4_e1..e4, scalar) -> MultiVector with scalar+vector =
+                    // the 3D-observable (lower-grade) projection. Take scalar + 4 vector
+                    // comps; any extra args are ignored for the minimal subset.
+                    self.uses_multivector = true;
+                    self.write("MultiVector::new(");
+                    // Expect 5 numeric args: e1,e2,e3,e4,scalar. Defensive: pad missing.
+                    let mut tmp = String::new();
+                    for (i, arg) in call.args.iter().take(5).enumerate() {
+                        if i > 0 { tmp.push_str(", "); }
+                        // Render argument to a temp buffer to keep it f64-castable.
+                        let saved = std::mem::take(&mut self.output);
+                        self.generate_expr(&arg.node);
+                        let rendered = std::mem::replace(&mut self.output, saved);
+                        tmp.push_str(&format!("{} as f64", rendered));
+                    }
+                    // Pad to 5 args with 0.0 if fewer were given.
+                    for i in call.args.len()..5 {
+                        if !tmp.is_empty() { tmp.push_str(", "); }
+                        let _ = i;
+                        tmp.push_str("0.0");
+                    }
+                    self.write(&tmp);
+                    self.write(")");
+                    return;
+                }
+                "geo_product" => {
+                    // geo_product(a, b) -> MultiVector geometric product.
+                    self.uses_multivector = true;
+                    self.write("(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(").geo_product(&");
+                    self.generate_expr(&call.args[1].node);
+                    self.write(")");
+                    return;
+                }
+                "mv_reverse" => {
+                    self.uses_multivector = true;
+                    self.write("(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(").reverse()");
+                    return;
+                }
+                "mv_projection_scalar" | "mv_project_scalar" | "mv_scalar" | "mv_g0" | "mv_grade0" => {
+                    // Observable (grade-0) projection.
+                    self.uses_multivector = true;
+                    self.write("(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(").grade_project_scalar()");
+                    return;
+                }
+                "mv_mix_key" => {
+                    // mv_mix_key(mv, key) — mix a fold key into the pseudoscalar
+                    // (phase-local) channel so it is not 3D-observable.
+                    self.uses_multivector = true;
+                    self.write("(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(").mix_fold_key(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as f64", rendered));
+                    self.write(")");
+                    return;
+                }
+
+                // ─── Self-contained 4D phase-runtime builtins ───
+                "phase_transition" => {
+                    // phase_transition(to) -> previous phase id (u64)
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_transition(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "phase_get" => {
+                    // phase_get() -> current phase id (u64)
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_get()");
+                    return;
+                }
+                "phase_write" => {
+                    // phase_write(slot, val_u64) -> phase written under (u64)
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_write(");
+                    let s0 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let a0 = std::mem::replace(&mut self.output, s0);
+                    self.write(&format!("{} as u64", a0));
+                    self.write(", ");
+                    let s1 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let a1 = std::mem::replace(&mut self.output, s1);
+                    self.write(&format!("{} as u64", a1));
+                    self.write(")");
+                    return;
+                }
+                "phase_read" => {
+                    // phase_read(slot) -> u64 (0 if phase mismatch)
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_read(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "fold_scalar" => {
+                    // fold_scalar(value, key) -> folded u64
+                    self.uses_phase_rt = true;
+                    self.write("mv_fold_scalar(");
+                    let s0 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let a0 = std::mem::replace(&mut self.output, s0);
+                    self.write(&format!("{} as f64", a0));
+                    self.write(", ");
+                    let s1 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let a1 = std::mem::replace(&mut self.output, s1);
+                    self.write(&format!("{} as u64", a1));
+                    self.write(")");
+                    return;
+                }
+                "unfold_scalar" => {
+                    // unfold_scalar(folded u64, key) -> f64
+                    self.uses_phase_rt = true;
+                    self.write("mv_unfold_scalar(");
+                    let s0 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let a0 = std::mem::replace(&mut self.output, s0);
+                    self.write(&format!("{} as u64", a0));
+                    self.write(", ");
+                    let s1 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let a1 = std::mem::replace(&mut self.output, s1);
+                    self.write(&format!("{} as u64", a1));
+                    self.write(")");
+                    return;
+                }
+                "folded_observe" => {
+                    // folded_observe(folded u64) -> f64 observable projection (not payload)
+                    self.uses_phase_rt = true;
+                    self.write("mv_folded_observe(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "fold_mv" => {
+                    // fold_mv(mv, key_scalar) -> folded MultiVector. Mix the key into the
+                    // phase-local pseudoscalar via geo_product against a unit pseudoscalar
+                    // scaled by the key, so the observable part is de-correlated.
+                    self.uses_phase_rt = true;
+                    self.uses_multivector = true;
+                    self.write("mv_fold_mv(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(", ");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as f64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "unfold_mv" => {
+                    // unfold_mv(folded_mv, key_scalar) -> MultiVector (restores observable)
+                    self.uses_phase_rt = true;
+                    self.uses_multivector = true;
+                    self.write("mv_unfold_mv(");
+                    self.generate_expr(&call.args[0].node);
+                    self.write(", ");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as f64", rendered));
+                    self.write(")");
+                    return;
+                }
+                // ─── Minimal stdout primitive ───
+                "emit_u64" => {
+                    // emit_u64(v) -> unit. Streams one unsigned integer as a
+                    // decimal line on stdout (the only structured-output channel).
+                    self.uses_emit = true;
+                    self.write("mv_emit_u64(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                _ => { /* fall through to ordinary call */ }
+            }
+        }
+
+        self.generate_expr(&call.function.node);
+        self.write("(");
+        for (i, arg) in call.args.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.generate_expr(&arg.node);
+        }
+        self.write(")");
+    }
+
+    // ─── 4D-Specific Expression Generation ───
+
+    /// Generate a superposition expression: `superpose { expr1, expr2, ... }`
+    fn generate_superpose_expr(&mut self, superpose: &SuperposeExpr) {
+        self.use_runtime_feature("superpose");
+        self.write("tetra_rt::superpose(vec![");
+        for (i, expr) in superpose.expressions.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.generate_expr(&expr.node);
+        }
+        self.write("])");
+    }
+
+    /// Generate a labeled superposition expression.
+    fn generate_superpose_labeled_expr(&mut self, labeled: &SuperposeLabeledExpr) {
+        self.use_runtime_feature("superpose_labeled");
+        self.write("tetra_rt::superpose_labeled(vec![");
+        for (i, (phase, expr)) in labeled.branches.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.write(&format!("({}, ", self.phase_id_expr(phase)));
+            self.generate_expr(&expr.node);
+            self.write(")");
+        }
+        self.write("])");
+    }
+
+    /// Generate a fold expression: `fold(data, Phase(n))`
+    fn generate_fold_expr(&mut self, fold: &FoldExpr) {
+        self.use_runtime_feature("fold");
+        self.write("tetra_rt::fold(");
+        self.generate_expr(&fold.data.node);
+        self.write(&format!(", {})", self.phase_id_expr(&fold.target_phase)));
+    }
+
+    /// Generate an unfold expression: `unfold(folded_data)`
+    fn generate_unfold_expr(&mut self, unfold: &UnfoldExpr) {
+        self.use_runtime_feature("unfold");
+        self.write("tetra_rt::unfold(");
+        self.generate_expr(&unfold.folded_data.node);
+        self.write(")");
+    }
+
+    /// Generate a transition expression: `expr ->@Phase(n)`
+    fn generate_transition_expr(&mut self, transition: &TransitionExpr) {
+        self.use_runtime_feature("phase_transition");
+        self.write("tetra_rt::phase_transition(");
+        self.generate_expr(&transition.expr.node);
+        self.write(&format!(", {})", self.phase_id_expr(&transition.target_phase)));
+    }
+
+    // ========================================================================
+    // Type Expression Generation
+    // ========================================================================
+
+    /// Generate Rust code for a type expression.
+    fn generate_type_expr(&self, type_expr: &TypeExpr) -> String {
+        match type_expr {
+            TypeExpr::Named(ident) => {
+                // Map Tetra built-in type names to Rust equivalents
+                match ident.name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" => ident.name.clone(),
+                    "u8" | "u16" | "u32" | "u64" => ident.name.clone(),
+                    "f32" | "f64" => ident.name.clone(),
+                    "bool" => "bool".to_string(),
+                    "char" => "char".to_string(),
+                    "str" => "&str".to_string(),
+                    "String" => "String".to_string(),
+                    "()" => "()".to_string(),
+                    _ => ident.name.clone(),
+                }
+            }
+            TypeExpr::Generic(base, args) => {
+                let base_str = self.generate_type_expr(&base.node);
+                let args_str: Vec<String> = args
+                    .iter()
+                    .map(|a| self.generate_type_expr(&a.node))
+                    .collect();
+                format!("{}<{}>", base_str, args_str.join(", "))
+            }
+            TypeExpr::Reference(inner) => {
+                format!("&{}", self.generate_type_expr(&inner.node))
+            }
+            TypeExpr::MutReference(inner) => {
+                format!("&mut {}", self.generate_type_expr(&inner.node))
+            }
+            TypeExpr::Array(inner, size) => {
+                format!("[{}; {}]", self.generate_type_expr(&inner.node), size)
+            }
+            TypeExpr::Slice(inner) => {
+                format!("[{}]", self.generate_type_expr(&inner.node))
+            }
+            TypeExpr::Tuple(types) => {
+                let types_str: Vec<String> = types
+                    .iter()
+                    .map(|t| self.generate_type_expr(&t.node))
+                    .collect();
+                format!("({})", types_str.join(", "))
+            }
+            TypeExpr::Function(params, ret) => {
+                // For closures, we use `Box<dyn Fn(...) -> ...>`
+                let params_str: Vec<String> = params
+                    .iter()
+                    .map(|p| self.generate_type_expr(&p.node))
+                    .collect();
+                let ret_str = self.generate_type_expr(&ret.node);
+                // Use the function pointer syntax for named function types
+                format!("fn({}) -> {}", params_str.join(", "), ret_str)
+            }
+            TypeExpr::ConstrainedGeneric(base, constraints) => {
+                let base_str = self.generate_type_expr(&base.node);
+                let constraints_str: Vec<String> = constraints
+                    .iter()
+                    .map(|c| c.node.trait_name.name.clone())
+                    .collect();
+                if constraints_str.is_empty() {
+                    base_str
+                } else {
+                    format!("{}: {}", base_str, constraints_str.join(" + "))
+                }
+            }
+
+            // ─── 4D-Specific Type Expressions ───
+
+            // Phase-specific type: `T@Phase(n)` -> tetra_rt::PhaseSpecific<T>
+            TypeExpr::PhaseSpecific(inner, _phase) => {
+                let inner_str = self.generate_type_expr(&inner.node);
+                format!("tetra_rt::PhaseSpecific<{}>", inner_str)
+            }
+            // Superposition type: `Superposition<T1, T2, ...>`
+            TypeExpr::Superposition(types) => {
+                let types_str: Vec<String> = types
+                    .iter()
+                    .map(|t| self.generate_type_expr(&t.node))
+                    .collect();
+                format!("tetra_rt::Superposition<({})>", types_str.join(", "))
+            }
+            // Folded type: `Folded<T>` -> tetra_rt::Folded<T>
+            TypeExpr::Folded(inner) => {
+                let inner_str = self.generate_type_expr(&inner.node);
+                format!("tetra_rt::Folded<{}>", inner_str)
+            }
+            // Phase map type: `PhaseMap<K, V>`
+            TypeExpr::PhaseMap(key, value) => {
+                let key_str = self.generate_type_expr(&key.node);
+                let val_str = self.generate_type_expr(&value.node);
+                format!("tetra_rt::PhaseMap<{}, {}>", key_str, val_str)
+            }
+            // Phase-bounded lifetime: `'a@Phase(0..2)` -> tetra_rt::PhaseBoundedLifetime
+            TypeExpr::PhaseBoundedLifetime(lifetime, _phase) => {
+                format!("tetra_rt::PhaseBoundedLifetime<{}>", lifetime.name)
+            }
+
+            // MultiVector geometric-algebra carrier -> self-contained struct.
+            // Emitted into the generated file (see write_header) so programs using
+            // it compile standalone without depending on the tetra_rt layout.
+            TypeExpr::MultiVector => "MultiVector".to_string(),
+        }
+    }
+
+    /// Check if a type expression involves phase-aware types.
+    fn is_phase_type(&self, type_expr: &TypeExpr) -> bool {
+        match type_expr {
+            TypeExpr::PhaseSpecific(_, _)
+            | TypeExpr::Superposition(_)
+            | TypeExpr::Folded(_)
+            | TypeExpr::PhaseMap(_, _)
+            | TypeExpr::PhaseBoundedLifetime(_, _) => true,
+            TypeExpr::Generic(base, args) => {
+                self.is_phase_type(&base.node)
+                    || args.iter().any(|a| self.is_phase_type(&a.node))
+            }
+            TypeExpr::Reference(inner)
+            | TypeExpr::MutReference(inner)
+            | TypeExpr::Array(inner, _)
+            | TypeExpr::Slice(inner)
+            | TypeExpr::ConstrainedGeneric(inner, _) => self.is_phase_type(&inner.node),
+            TypeExpr::Tuple(types) => types.iter().any(|t| self.is_phase_type(&t.node)),
+            TypeExpr::Function(params, ret) => {
+                params.iter().any(|p| self.is_phase_type(&p.node))
+                    || self.is_phase_type(&ret.node)
+            }
+            _ => false,
+        }
+    }
+
+    /// Escape a Tetra identifier for use as a Rust identifier.
+    /// Handles keywords and special characters.
+    fn escape_rust_ident(&self, name: &str) -> String {
+        // List of Rust keywords that need to be escaped as raw identifiers
+        const RUST_KEYWORDS: &[&str] = &[
+            "as", "async", "await", "break", "const", "continue", "crate",
+            "dyn", "else", "enum", "extern", "false", "fn", "for", "if",
+            "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+            "pub", "ref", "return", "self", "Self", "static", "struct",
+            "super", "trait", "true", "type", "union", "unsafe", "use",
+            "where", "while", "yield",
+        ];
+
+        if RUST_KEYWORDS.contains(&name) {
+            format!("r#{}", name)
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+impl Default for CodeGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ─── Helper ───
+
+    fn generate_from_source(source: &str) -> String {
+        let mut parser = crate::compiler::parser::Parser::new(source);
+        let program = parser.parse_program().expect("Parsing failed");
+        let mut generator = CodeGenerator::new();
+        generator.generate(&program)
+    }
+
+    // ─── Import/Use ───
+
+    #[test]
+    fn test_generate_import() {
+        // A single-segment import like `import std;` maps to no legal Rust
+        // `use` path, so it must be skipped rather than emitted as
+        // the invalid `use std;`.
+        let source = "import std;";
+        let output = generate_from_source(source);
+        assert!(!output.contains("use std;"));
+        assert!(!output.contains("use std as"));
+    }
+
+    #[test]
+    fn test_generate_import_with_alias() {
+        // Multi-segment imports are emitted as `use` with alias support.
+        // The parser only accepts single segments, so we must manipulate
+        // the AST directly to test the multi-segment case.
+        let source = "import std;";
+        let mut parser = crate::compiler::parser::Parser::new(source);
+        let mut program = parser.parse_program().expect("Parsing failed");
+        match &mut program.items[0].node {
+            Item::Import(decl) => {
+                // Extend the path to simulate `import std::vec`
+                let span = decl.path[0].span.clone();
+                decl.path.push(Ident::new("vec".to_string(), span.clone()));
+                decl.alias = Some(Ident::new("v".to_string(), span));
+            }
+            _ => panic!("Expected import declaration"),
+        }
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("use std::vec as v;"));
+    }
+
+    // ─── Functions ───
+
+    #[test]
+    fn test_generate_simple_function() {
+        let source = r#"
+        fn greet(name: String) -> String {
+            return name;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("fn greet"));
+        assert!(output.contains("name: String"));
+        assert!(output.contains("-> String"));
+        assert!(output.contains("return name;"));
+    }
+
+    #[test]
+    fn test_generate_function_with_no_return() {
+        let source = r#"
+        fn do_nothing() {
+            let x = 42;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("fn do_nothing()"));
+        assert!(output.contains("let x = 42;"));
+    }
+
+    #[test]
+    fn test_generate_public_function() {
+        let source = r#"
+        pub fn add(a: u32, b: u32) -> u32 {
+            a + b;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("pub fn add"));
+    }
+
+    // ─── Generic Functions ───
+
+    #[test]
+    fn test_generate_generic_function() {
+        let source = r#"
+        fn identity<T>(value: T) -> T {
+            return value;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("fn identity<T>"));
+        assert!(output.contains("value: T"));
+        assert!(output.contains("-> T"));
+    }
+
+    #[test]
+    fn test_generate_constrained_generic() {
+        let source = r#"
+        fn display<T: Display + Debug>(value: T) -> String {
+            return value;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("T: Display + Debug"));
+    }
+
+    // ─── Structs ───
+
+    #[test]
+    fn test_generate_simple_struct() {
+        let source = r#"
+        struct Point {
+            x: u32,
+            y: u32,
+        };
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("struct Point"));
+        assert!(output.contains("x: u32,"));
+        assert!(output.contains("y: u32,"));
+    }
+
+    #[test]
+    fn test_generate_public_struct() {
+        let source = r#"
+        pub struct Message {
+            pub id: u64,
+            content: [u8; 256],
+        };
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("pub struct Message"));
+        assert!(output.contains("pub id: u64,"));
+        assert!(output.contains("content: [u8; 256],"));
+    }
+
+    #[test]
+    fn test_generate_phase_annotated_struct() {
+        let source = r#"
+        struct@Phase(0) SecureMessage {
+            id: u32,
+            data: Vec<u8>,
+        };
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("#[tetra_phase("));
+        assert!(output.contains("struct SecureMessage"));
+        assert!(output.contains("id: u32,"));
+        assert!(output.contains("data: Vec<u8>,"));
+    }
+
+    // ─── Enums ───
+
+    #[test]
+    fn test_generate_simple_enum() {
+        // The current parser does not support top-level enum items, so this test
+        // constructs the AST directly to exercise the enum generation path.
+        use crate::compiler::lexer::token::Span;
+
+        let span = Span::new(0, 0, 0);
+        let id = |name: &str| Ident::new(name.to_string(), span.clone());
+
+        let program = Program {
+            items: vec![Node::new(
+                Item::Enum(EnumDecl {
+                    name: id("Status"),
+                    generic_params: vec![],
+                    variants: vec![
+                        Node::new(EnumVariant::Simple(id("Active")), span.clone()),
+                        Node::new(EnumVariant::Simple(id("Inactive")), span.clone()),
+                        Node::new(EnumVariant::Simple(id("Pending")), span.clone()),
+                    ],
+                    visibility: Visibility::Private,
+                }),
+                span.clone(),
+            )],
+        };
+
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("enum Status"));
+        assert!(output.contains("Active,"));
+        assert!(output.contains("Inactive,"));
+        assert!(output.contains("Pending,"));
+    }
+
+    #[test]
+    fn test_generate_enum_with_data() {
+        // The current parser does not support top-level enum items, so this test
+        // constructs the AST directly to exercise the tuple/struct variant paths.
+        use crate::compiler::lexer::token::Span;
+
+        let span = Span::new(0, 0, 0);
+        let id = |name: &str| Ident::new(name.to_string(), span.clone());
+        let named = |name: &str| Node::new(TypeExpr::Named(id(name)), span.clone());
+
+        let program = Program {
+            items: vec![Node::new(
+                Item::Enum(EnumDecl {
+                    name: id("Maybe"),
+                    generic_params: vec![Node::new(
+                        GenericParam {
+                            name: id("T"),
+                            constraints: vec![],
+                        },
+                        span.clone(),
+                    )],
+                    variants: vec![
+                        Node::new(
+                            EnumVariant::Tuple(id("Some"), vec![named("T")]),
+                            span.clone(),
+                        ),
+                        Node::new(EnumVariant::Simple(id("None")), span.clone()),
+                    ],
+                    visibility: Visibility::Private,
+                }),
+                span.clone(),
+            )],
+        };
+
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("enum Maybe<T>"));
+        assert!(output.contains("Some(T),"));
+        assert!(output.contains("None,"));
+    }
+
+    // ─── Constants ───
+
+    #[test]
+    fn test_generate_constant() {
+        // The current parser does not support top-level const items, so this test
+        // constructs the AST directly to exercise the const generation path.
+        use crate::compiler::lexer::token::Span;
+
+        let span = Span::new(0, 0, 0);
+        let id = |name: &str| Ident::new(name.to_string(), span.clone());
+        let named = |name: &str| Node::new(TypeExpr::Named(id(name)), span.clone());
+
+        let program = Program {
+            items: vec![Node::new(
+                Item::Const(ConstDecl {
+                    name: id("MAX_SIZE"),
+                    typ: Some(named("u32")),
+                    value: Node::new(Expr::Literal(Literal::Integer(1024)), span.clone()),
+                    visibility: Visibility::Private,
+                }),
+                span.clone(),
+            )],
+        };
+
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("const MAX_SIZE: u32 = 1024;"));
+    }
+
+    // ─── Statements ───
+
+    #[test]
+    fn test_generate_if_statement() {
+        // The parser requires parentheses around the if condition
+        let source = r#"
+        fn check(x: u32) -> u32 {
+            if (x > 10) {
+                return 1;
+            } else {
+                return 0;
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("if x > 10"));
+        assert!(output.contains("} else {"));
+    }
+
+    #[test]
+    fn test_generate_loop() {
+        let source = r#"
+        fn looper() {
+            loop {
+                break;
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("loop {"));
+        assert!(output.contains("break;"));
+    }
+
+    #[test]
+    fn test_generate_while_loop() {
+        // The parser requires parentheses around the while condition
+        let source = r#"
+        fn countdown(n: u32) {
+            while (n > 0) {
+                n - 1;
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("while n > 0"));
+    }
+
+    #[test]
+    fn test_generate_for_loop() {
+        // The parser requires parentheses around the for clause
+        let source = r#"
+        fn process(items: Vec<u32>) {
+            for (item in items) {
+                item;
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("for item in items"));
+    }
+
+    // ─── Expressions ───
+
+    #[test]
+    fn test_generate_literals() {
+        let source = r#"
+        fn lit_test() {
+            let a = 42;
+            let b = 3.14;
+            let c = "hello";
+            let d = true;
+            let e = 'x';
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("let a = 42;"));
+        assert!(output.contains("let b = 3.14;"));
+        // String literals allocate to match Tetra's owned String type
+        assert!(output.contains("let c = \"hello\".to_string();"));
+        assert!(output.contains("let d = true;"));
+        assert!(output.contains("let e = 'x';"));
+    }
+
+    #[test]
+    fn test_generate_binary_ops() {
+        let source = r#"
+        fn math(a: u32, b: u32) -> u32 {
+            a + b * 2;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("a + b * 2"));
+    }
+
+    #[test]
+    fn test_generate_function_call() {
+        let source = r#"
+        fn caller() {
+            let result = greet("world");
+        }
+        "#;
+        let output = generate_from_source(source);
+        // String literal args are allocated to satisfy owned-String params
+        assert!(output.contains("let result = greet(\"world\".to_string());"));
+    }
+
+    #[test]
+    fn test_generate_method_call() {
+        let source = r#"
+        fn process(data: String) -> usize {
+            data.len();
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("data.len()"));
+    }
+
+    #[test]
+    fn test_generate_field_access() {
+        let source = r#"
+        fn get_x(p: Point) -> u32 {
+            p.x;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("p.x"));
+    }
+
+    #[test]
+    fn test_generate_array_index() {
+        let source = r#"
+        fn first(arr: [u32; 10]) -> u32 {
+            arr[0];
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("arr[0]"));
+    }
+
+    // ─── 4D-Specific Constructs ───
+
+    #[test]
+    fn test_generate_transition() {
+        let source = r#"
+        transition encrypt@Phase(0)->@Phase(1)(msg: Vec<u8>) -> Vec<u8> {
+            msg;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("#[tetra_transition("));
+        assert!(output.contains("fn encrypt_phase_0_to_phase_1("));
+        assert!(output.contains("let _phase_ctx = tetra_rt::PhaseTransition::new("));
+        assert!(output.contains("let _guard = _phase_ctx.enter();"));
+    }
+
+    #[test]
+    fn test_generate_superpose_expr() {
+        let source = r#"
+        fn quantum_op() -> u32 {
+            superpose { 1, 2, 3 };
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::superpose(vec!["));
+        assert!(output.contains("1, 2, 3"));
+    }
+
+    #[test]
+    fn test_generate_labeled_superpose() {
+        let source = r#"
+        fn labeled_op() -> u32 {
+            superpose { Phase(0): 1, Phase(1): 2 };
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::superpose_labeled(vec!["));
+        assert!(output.contains("PhaseId::Single(0), 1"));
+        assert!(output.contains("PhaseId::Single(1), 2"));
+    }
+
+    #[test]
+    fn test_generate_fold_expr() {
+        let source = r#"
+        fn secure(data: Vec<u8>) -> Folded<Vec<u8>> {
+            return fold(data, Phase(0));
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::fold("));
+        assert!(output.contains("PhaseId::Single(0)"));
+    }
+
+    #[test]
+    fn test_generate_unfold_expr() {
+        let source = r#"
+        fn recover(folded: Folded<Vec<u8>>) -> Vec<u8> {
+            return unfold(folded);
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::unfold("));
+    }
+
+    #[test]
+    fn test_generate_jump_phase() {
+        let source = r#"
+        fn dispatcher(flag: bool) {
+            jump@Phase(2);
+            jump@Phase(0) if (flag);
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::jump_phase(tetra_rt::PhaseId::Single(2));"));
+        assert!(output.contains("if flag { tetra_rt::jump_phase("));
+    }
+
+    #[test]
+    fn test_generate_continue_phase() {
+        let source = r#"
+        fn looper() {
+            loop {
+                continue@Phase(0);
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::continue_phase("));
+        assert!(output.contains("PhaseId::Single(0)"));
+    }
+
+    #[test]
+    fn test_generate_current_phase() {
+        let source = r#"
+        fn get_phase() -> u32 {
+            return current_phase();
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::current_phase()"));
+    }
+
+    #[test]
+    fn test_generate_phase_transition_expr() {
+        let source = r#"
+        fn shift(data: Vec<u8>) -> Vec<u8>@Phase(1) {
+            return data->@Phase(1);
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::phase_transition("));
+    }
+
+    #[test]
+    fn test_generate_assert_phase() {
+        // The current parser treats `assert_phase(...)` as a regular function call,
+        // so this test constructs the AST directly to exercise the statement path.
+        use crate::compiler::lexer::token::Span;
+
+        let span = Span::new(0, 0, 0);
+        let id = |name: &str| Ident::new(name.to_string(), span.clone());
+
+        let program = Program {
+            items: vec![Node::new(
+                Item::Fn(FnDecl {
+                    name: id("check_phase"),
+                    generic_params: vec![],
+                    params: vec![],
+                    return_type: None,
+                    body: Node::new(
+                        Block {
+                            stmts: vec![Node::new(
+                                Stmt::AssertPhase(AssertPhaseStmt {
+                                    condition: Node::new(Expr::Ident(id("ready")), span.clone()),
+                                    expected_phase: PhaseId::Single(0),
+                                }),
+                                span.clone(),
+                            )],
+                        },
+                        span.clone(),
+                    ),
+                    visibility: Visibility::Private,
+                    requires: None,
+                }),
+                span.clone(),
+            )],
+        };
+
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("tetra_rt::assert_phase("));
+        assert!(output.contains("tetra_rt::PhaseId::Single(0)"));
+    }
+
+    // ─── Complete Programs ───
+
+    #[test]
+    fn test_generate_complete_program() {
+        // Uses only syntax supported by the current parser.
+        let source = r#"
+        import std;
+
+        struct@Phase(0) Message {
+            id: u32,
+            content: Vec<u8>,
+        };
+
+        fn process(msg: Message) -> Vec<u8> {
+            let data = fold(msg.content, Phase(0));
+            return unfold(data);
+        }
+        "#;
+        let output = generate_from_source(source);
+        // Single-segment imports are skipped; none emitted
+        assert!(!output.contains("use std;"));
+        assert!(output.contains("#[tetra_phase("));
+        assert!(output.contains("struct Message"));
+        assert!(output.contains("fn process"));
+        // Uses 4D constructs, so runtime imports must be emitted
+        assert!(output.contains("use tetra_rt::*;"));
+        assert!(output.contains("tetra_rt::fold("));
+        assert!(output.contains("tetra_rt::unfold("));
+    }
+
+    #[test]
+    fn test_generate_if_elif_else() {
+        // The current parser handles `else if` chains (no `elif` keyword exists in the lexer)
+        let source = r#"
+        fn classify(n: u32) -> String {
+            if (n > 10) {
+                return "big";
+            } else if (n > 5) {
+                return "medium";
+            } else {
+                return "small";
+            }
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("if n > 10"));
+        assert!(output.contains("} else if n > 5 {"));
+        assert!(output.contains("} else {"));
+    }
+
+    #[test]
+    fn test_generate_match() {
+        // The parser requires parentheses around the match subject
+        let source = r#"
+        fn status_code(s: Status) -> u32 {
+            match (s) {
+                Active => 1,
+                Inactive => 0,
+            };
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("match s"));
+        assert!(output.contains("Active => 1,"));
+        assert!(output.contains("Inactive => 0,"));
+    }
+
+    #[test]
+    fn test_generate_closure() {
+        // The current parser does not support closure literals, so this test
+        // constructs the AST directly to exercise the closure generation path.
+        use crate::compiler::lexer::token::Span;
+
+        let span = Span::new(0, 0, 0);
+        let id = |name: &str| Ident::new(name.to_string(), span.clone());
+
+        let closure = ClosureExpr {
+            params: vec![id("x"), id("y")],
+            body: Box::new(Node::new(
+                Expr::Binary(
+                    BinOp::Add,
+                    Box::new(Node::new(Expr::Ident(id("x")), span.clone())),
+                    Box::new(Node::new(Expr::Ident(id("y")), span.clone())),
+                ),
+                span.clone(),
+            )),
+        };
+
+        // Wrap the closure in a function so we can generate it
+        let program = Program {
+            items: vec![Node::new(
+                Item::Fn(FnDecl {
+                    name: id("use_closure"),
+                    generic_params: vec![],
+                    params: vec![],
+                    return_type: None,
+                    body: Node::new(
+                        Block {
+                            stmts: vec![Node::new(
+                                Stmt::Let(LetStmt {
+                                    name: id("f"),
+                                    typ: None,
+                                    value: Node::new(Expr::Closure(closure), span.clone()),
+                                    mutable: false,
+                                }),
+                                span.clone(),
+                            )],
+                        },
+                        span.clone(),
+                    ),
+                    visibility: Visibility::Private,
+                    requires: None,
+                }),
+                span.clone(),
+            )],
+        };
+
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("|x, y| x + y"));
+    }
+
+    #[test]
+    fn test_generate_phase_type() {
+        let source = r#"
+        fn quantum() -> Superposition<i32> {
+            return 5;
+        }
+
+        fn wrap() -> Folded<u8> {
+            return 1;
+        }
+
+        fn phase_data() -> PhaseMap<u32, String> {
+            return map;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("tetra_rt::Superposition<"));
+        assert!(output.contains("tetra_rt::Folded<"));
+        assert!(output.contains("tetra_rt::PhaseMap<"));
+    }
+
+    // ─── Requires Clause ───
+
+    #[test]
+    fn test_generate_requires_clause() {
+        let source = r#"
+        fn secure_op(data: Vec<u8>) -> Vec<u8> requires Phase4D {
+            return data;
+        }
+        "#;
+        let output = generate_from_source(source);
+        assert!(output.contains("#[requires(Phase4D)]"));
+    }
+}// debug test appended
