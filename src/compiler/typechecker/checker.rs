@@ -884,6 +884,16 @@ impl TypeChecker {
                     }
                     return Type::Unit; // statement-level output; yields ()
                 }
+                // ─── Experimental localhost HTTP framing (PhaseServer) ───
+                "http_listen" | "http_accept" | "http_method" | "http_path"
+                | "http_req_phase" | "http_body_u64" | "http_respond"
+                | "http_handle_next" | "http_fold_put" | "http_fold_has"
+                | "http_fold_get" | "http_fold_phase" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::U64;
+                }
                 _ => { /* fall through */ }
             }
         }

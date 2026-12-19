@@ -90,6 +90,52 @@ Verification
 
 Semantics and output protocol: `docs/phasebridge_4d.md`. Verification record: `docs/PHASEBRIDGE_4D_VERIFICATION.md`.
 
+**PhaseServer 4D — experimental native Tetra HTTP server.** `examples/phaseserver_4d.tetra` is a real loopback HTTP service compiled through the same pipeline. Thin codegen framing builtins (`http_listen` / `http_accept` / …) bind **127.0.0.1 only**; routing, `phase_transition`, `fold_scalar` / `unfold_scalar`, and wrong-phase rejection live in Tetra source — not a hand-substituted Rust app server. One-shot verification:
+
+```bash
+cargo build --release --bin tetra_c
+./tests/phaseserver_4d.sh
+```
+
+Representative harness output (localhost integration; Docker optional):
+
+```text
+Tetra PhaseServer 4D
+Native Tetra HTTP · phase-bound fold · loopback only
+pipeline .tetra → tetra_c → rustc → native binary
+bind     127.0.0.1:8741
+
+What this programme does
+  1. Listen on loopback only (127.0.0.1:8741)
+  2. GET  /health              → liveness body 1
+  3. GET  /phase + phase hdr   → echo requested phase
+  4. POST /fold  phase=7 val=84 → fold_scalar, return handle
+  5. POST /unfold correct phase → recover payload 84
+  6. POST /unfold wrong phase   → HTTP 403, registry untouched
+  7. Prove multi-client phase echo does not stick
+  8. Optional Docker multi-stage recipe (host-network run)
+
+Observed results
+  GET /health               200 / 1
+  GET /phase (7 then 3)     200 / 7 , 200 / 3
+  POST /fold phase=7,84     200 / handle=1
+  POST /unfold phase=7      200 / 84   (recovered)
+  POST /unfold phase=3      403 / 0    (wrong-phase reject)
+  POST /unfold phase=7 again 200 / 84  (registry intact)
+  second fold payload 42    handle=2 → unfold 200 / 42
+  missing handle / phase    404 / 400
+  unknown path /nope        404
+  phase-echo isolation      7 then 3 (no sticky client state)
+  checks passed             18
+  checks failed             0
+
+  PHASESERVER 4D  ·  ALL CHECKS PASSED
+  NATIVE Tetra HTTP  ·  LOOPBACK ONLY
+```
+
+Semantics, endpoints, and honest limits: `docs/phaseserver_4d.md`. Multi-stage container recipe: `Dockerfile` (`docker run --network host` so the process-level loopback bind is reachable).
+
+
 **The fail-closed fold-vs-firewall showcase, fully attested.** Running one command:
 
 ```bash
@@ -154,7 +200,7 @@ If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` can
 
 Honesty requires separating the proven baseline from the designed whole:
 
-- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The **integer/float kernel subset used by the multi-language benchmarks compiles and runs end-to-end**. **`examples/phasebridge_4d.tetra` is a green native path** for phase transition, phase-local memory, `fold_scalar` / `unfold_scalar`, and labeled `superpose` (self-contained inline runtime). Broader example programs under `examples/` that lean on heavier `std::` / external-`tetra_rt` surfaces may still hit incomplete paths; those demos express the *intended* grammar and are not all green on every build.
+- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The **integer/float kernel subset used by the multi-language benchmarks compiles and runs end-to-end**. **`examples/phasebridge_4d.tetra` is a green native path** for phase transition, phase-local memory, `fold_scalar` / `unfold_scalar`, and labeled `superpose` (self-contained inline runtime). **`examples/phaseserver_4d.tetra` is a green native path** for localhost HTTP with the same phase/fold builtins plus thin loopback framing helpers (not a general sockets/strings stdlib). Broader example programs under `examples/` that lean on heavier `std::` / external-`tetra_rt` surfaces may still hit incomplete paths; those demos express the *intended* grammar and are not all green on every build.
 - **The network showcase still exercises framed fold through a reference model** of what a wire `fold()` envelope denotes (opaque framed representation for the loopback gates). That is separate from PhaseBridge’s **in-process** native scalar fold path, which is compilable and verified. The gate, integrity, replay, auth, and lab results remain real; the *network* folding framing is modeled.
 - **Claims of network transparency or steganographic properties** in the design documents are aspirations, not measurements. The only tested network claim in this repository is the negative one stated above: folding does not evade real policy enforcement.
 - The phase-memory, geometric-algebra, and networking experiments under `src/runtime/` and `examples/` compile as Rust library code but are not yet wired into a stable language surface.
@@ -221,8 +267,9 @@ src/                        The Tetra language, in Rust
   security/                   formal verification and side-channel modules
   bin/                        tetra_c (compiler) and associated tooling
 docs/                       Language reference, design, security model
-examples/                   .tetra programs (incl. phasebridge_4d.tetra — native 4D slice)
-tests/                      phasebridge_4d.sh end-to-end harness
+examples/                   .tetra programs (phasebridge_4d + phaseserver_4d — native 4D slices)
+tests/                      phasebridge_4d.sh + phaseserver_4d.sh end-to-end harnesses
+Dockerfile                  multi-stage build for PhaseServer 4D (loopback / host-network)
 benchmarks/                 C / Rust / Tetra throughput suite + firewall-boundary scripts
 showcase_firewall_bypass/   The fail-closed master runner and marker source
 sandbox/                    The auditable policy-gate harness

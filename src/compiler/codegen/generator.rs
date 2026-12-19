@@ -60,6 +60,10 @@ pub struct CodeGenerator {
     /// only structured-output channel: the language has no string formatting
     /// builtins). Emits one decimal integer + '\n' per call.
     uses_emit: bool,
+    /// Whether the program uses the experimental localhost HTTP server builtins
+    /// (`http_listen` / `http_accept` / …). Emits a self-contained TCP/HTTP
+    /// helper block bound to 127.0.0.1 only — not a substituted app server.
+    uses_http_rt: bool,
     /// Idents known to inhabit an unsigned integer type (`u8`/`u16`/`u32`/`u64`)
     /// in the current function scope. Used to gate power-of-two remainder
     /// rewriting (`x % K` → `x & (K-1)`), which is unsound on signed values.
@@ -83,6 +87,7 @@ impl CodeGenerator {
             uses_multivector: false,
             uses_phase_rt: false,
             uses_emit: false,
+            uses_http_rt: false,
             unsigned_vars: HashSet::new(),
             fn_returns_unsigned: HashMap::new(),
         }
@@ -101,6 +106,7 @@ impl CodeGenerator {
             uses_multivector: false,
             uses_phase_rt: false,
             uses_emit: false,
+            uses_http_rt: false,
             unsigned_vars: HashSet::new(),
             fn_returns_unsigned: HashMap::new(),
         }
@@ -127,6 +133,7 @@ impl CodeGenerator {
         self.uses_multivector = false;
         self.uses_phase_rt = false;
         self.uses_emit = false;
+        self.uses_http_rt = false;
         self.unsigned_vars.clear();
         self.fn_returns_unsigned.clear();
     }
@@ -307,6 +314,13 @@ impl CodeGenerator {
         if self.uses_emit {
             self.write_emit_support();
         }
+
+        // Experimental localhost-only HTTP accept loop primitives. Framing and
+        // path/method decoding live here; routing + phase/fold logic stay in
+        // the Tetra programme (see examples/phaseserver_4d.tetra).
+        if self.uses_http_rt {
+            self.write_http_runtime_support();
+        }
     }
 
     /// Emit a self-contained MultiVector (Cl(4,0)) type and its operations.
@@ -427,6 +441,379 @@ use std::io::Write as _;
 pub fn mv_emit_u64(v: u64) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{}", v);
+}
+"#,
+        );
+        self.writeln("");
+    }
+
+    /// Emit experimental localhost HTTP server helpers.
+    ///
+    /// Security posture (enforced in the helper block, not optional):
+    /// - bind address is hard-coded to 127.0.0.1 (never 0.0.0.0)
+    /// - request read capped at HTTP_MAX_REQ bytes
+    /// - no TLS, no auth, no crypto product claim
+    /// - phase snapshot/restore around each request so handlers cannot leak
+    ///   the process-wide current-phase register between clients
+    /// - fold registry stores opaque bits + bound phase only (no keys)
+    ///
+    /// Path/method are decoded to small integers so Tetra can route without a
+    /// string library. All phase transitions and fold/unfold calls remain in
+    /// the Tetra source; this block is only the TCP/HTTP framing channel.
+    fn write_http_runtime_support(&mut self) {
+        // HTTP helpers need the phase runtime for snapshot/restore + optional
+        // store clear. Force it on whenever HTTP is used.
+        if !self.uses_phase_rt {
+            // Phase support may already have been written earlier in the header.
+            // If the program only called http_* without phase_*, emit phase now.
+            self.uses_phase_rt = true;
+            self.write_phase_runtime_support();
+        }
+        self.writeln(
+            r#"// ─── Experimental localhost HTTP framing (PhaseServer) ───────────
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream, Shutdown};
+
+const HTTP_MAX_REQ: usize = 2048;
+
+thread_local! {
+    static HTTP_LISTENER: std::cell::RefCell<Option<TcpListener>> =
+        std::cell::RefCell::new(None);
+    static HTTP_STREAM: std::cell::RefCell<Option<TcpStream>> =
+        std::cell::RefCell::new(None);
+    static HTTP_METHOD: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static HTTP_PATH: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static HTTP_REQ_PHASE: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static HTTP_BODY_U64: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static HTTP_SNAP_PHASE: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    /// Persistent fold registry: (handle, folded_bits, bound_phase).
+    /// Survives across requests; does not store keys or client addresses.
+    static HTTP_FOLD_STORE: std::cell::RefCell<Vec<(u64, u64, u64)>> =
+        std::cell::RefCell::new(Vec::new());
+    static HTTP_NEXT_HANDLE: std::cell::Cell<u64> = std::cell::Cell::new(1);
+}
+
+/// Bind a TCP listener on 127.0.0.1:`port` only. Returns 0 on success, 1 on error.
+pub fn mv_http_listen(port: u64) -> u64 {
+    if port == 0 || port > 65535 {
+        return 1;
+    }
+    let addr = format!("127.0.0.1:{}", port);
+    match TcpListener::bind(&addr) {
+        Ok(listener) => {
+            let _ = listener.set_nonblocking(false);
+            HTTP_LISTENER.with(|slot| {
+                *slot.borrow_mut() = Some(listener);
+            });
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
+fn http_clear_request_fields() {
+    HTTP_METHOD.with(|c| c.set(0));
+    HTTP_PATH.with(|c| c.set(0));
+    HTTP_REQ_PHASE.with(|c| c.set(0));
+    HTTP_BODY_U64.with(|c| c.set(0));
+}
+
+fn http_decode_path(path: &str) -> u64 {
+    let p = path.split('?').next().unwrap_or(path);
+    match p {
+        "/health" | "/health/" => 1,
+        "/phase" | "/phase/" => 2,
+        "/fold" | "/fold/" => 3,
+        "/unfold" | "/unfold/" => 4,
+        _ => 0,
+    }
+}
+
+fn http_parse_request(buf: &str) -> bool {
+    http_clear_request_fields();
+    let mut lines = buf.split("\r\n");
+    let request_line = match lines.next() {
+        Some(l) if !l.is_empty() => l,
+        _ => return false,
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let m = match method {
+        "GET" => 1u64,
+        "POST" => 2u64,
+        _ => 0u64,
+    };
+    let p = http_decode_path(path);
+    HTTP_METHOD.with(|c| c.set(m));
+    HTTP_PATH.with(|c| c.set(p));
+
+    let mut req_phase: u64 = 0;
+    let mut content_length: usize = 0;
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("x-tetra-phase:") {
+            req_phase = rest.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(rest) = lower.strip_prefix("content-length:") {
+            content_length = rest.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    HTTP_REQ_PHASE.with(|c| c.set(req_phase));
+
+    // Body is whatever follows the header terminator in `buf`.
+    let body = if let Some(idx) = buf.find("\r\n\r\n") {
+        let raw = &buf[idx + 4..];
+        let take = if content_length == 0 {
+            raw.len()
+        } else {
+            content_length.min(raw.len()).min(64)
+        };
+        &raw[..take]
+    } else {
+        ""
+    };
+    let body_trim = body.trim();
+    let body_val = if body_trim.is_empty() {
+        0u64
+    } else {
+        body_trim.parse::<u64>().unwrap_or(0)
+    };
+    HTTP_BODY_U64.with(|c| c.set(body_val));
+    m != 0 && p != 0
+}
+
+/// Accept one localhost connection, parse a minimal HTTP/1.1 request, and
+/// isolate phase state for the handler.
+///
+/// Returns 1 when a recognised request is ready, 0 on failure (connection
+/// dropped / malformed / unknown route still sets fields best-effort and
+/// returns 1 if method was parsed; unknown path yields path=0 and return 1
+/// so Tetra can answer 404).
+pub fn mv_http_accept() -> u64 {
+    // Snapshot phase and force a clean handler context.
+    let prev = mv_phase_get();
+    HTTP_SNAP_PHASE.with(|c| c.set(prev));
+    let _ = mv_phase_transition(0);
+    // Drop request-local phase memory so clients cannot observe each other.
+    MV_PHASE_STORE.with(|s| s.borrow_mut().clear());
+    http_clear_request_fields();
+    HTTP_STREAM.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+
+    let listener_ok = HTTP_LISTENER.with(|slot| slot.borrow().is_some());
+    if !listener_ok {
+        let _ = mv_phase_transition(prev);
+        return 0;
+    }
+
+    let mut stream = HTTP_LISTENER.with(|slot| {
+        let bor = slot.borrow();
+        let listener = bor.as_ref().unwrap();
+        match listener.accept() {
+            Ok((s, addr)) => {
+                // Defence in depth: drop anything not from loopback.
+                if !addr.ip().is_loopback() {
+                    let _ = s.shutdown(Shutdown::Both);
+                    None
+                } else {
+                    Some(s)
+                }
+            }
+            Err(_) => None,
+        }
+    });
+
+    let Some(mut stream) = stream.take() else {
+        let _ = mv_phase_transition(prev);
+        return 0;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
+    let mut buf = vec![0u8; HTTP_MAX_REQ];
+    let mut filled = 0usize;
+    loop {
+        if filled >= HTTP_MAX_REQ {
+            break;
+        }
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled >= 4 && buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                    // If Content-Length wants more and we have room, keep reading once.
+                    let text = String::from_utf8_lossy(&buf[..filled]);
+                    let cl = text
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if let Some(idx) = text.find("\r\n\r\n") {
+                        let have_body = filled.saturating_sub(idx + 4);
+                        if cl == 0 || have_body >= cl || filled >= HTTP_MAX_REQ {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(_) => {
+                let _ = stream.shutdown(Shutdown::Both);
+                let _ = mv_phase_transition(prev);
+                return 0;
+            }
+        }
+    }
+
+    if filled == 0 {
+        let _ = stream.shutdown(Shutdown::Both);
+        let _ = mv_phase_transition(prev);
+        return 0;
+    }
+
+    // Reject oversize raw requests (filled == MAX after a full buffer).
+    let text = String::from_utf8_lossy(&buf[..filled]).to_string();
+    if filled >= HTTP_MAX_REQ && !text.contains("\r\n\r\n") {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 1\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n0");
+        let _ = stream.shutdown(Shutdown::Both);
+        let _ = mv_phase_transition(prev);
+        return 0;
+    }
+
+    let _ = http_parse_request(&text);
+    HTTP_STREAM.with(|slot| {
+        *slot.borrow_mut() = Some(stream);
+    });
+    // Handler runs with phase 0; snap holds the pre-request phase for restore.
+    1
+}
+
+pub fn mv_http_method() -> u64 {
+    HTTP_METHOD.with(|c| c.get())
+}
+pub fn mv_http_path() -> u64 {
+    HTTP_PATH.with(|c| c.get())
+}
+pub fn mv_http_req_phase() -> u64 {
+    HTTP_REQ_PHASE.with(|c| c.get())
+}
+pub fn mv_http_body_u64() -> u64 {
+    HTTP_BODY_U64.with(|c| c.get())
+}
+
+/// Send a minimal HTTP/1.1 response whose body is a single decimal u64, then
+/// close the connection and restore the pre-request phase register.
+pub fn mv_http_respond(status: u64, body: u64) -> u64 {
+    let status_line = match status {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        413 => "413 Payload Too Large",
+        500 => "500 Internal Server Error",
+        _ if status >= 100 && status <= 599 => "500 Internal Server Error",
+        _ => "500 Internal Server Error",
+    };
+    let code_for_line = if status >= 100 && status <= 599 { status } else { 500 };
+    let reason = match code_for_line {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+    let body_s = body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\nX-Tetra-Experimental: phaseserver-4d\r\n\r\n{}",
+        code_for_line,
+        reason,
+        body_s.len(),
+        body_s
+    );
+    let _ = status_line; // keep match for readability / future use
+    HTTP_STREAM.with(|slot| {
+        if let Some(mut stream) = slot.borrow_mut().take() {
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    http_clear_request_fields();
+    // Always restore phase so a handler that forgot phase_transition cannot
+    // leak its working phase into the next client.
+    let snap = HTTP_SNAP_PHASE.with(|c| c.get());
+    let _ = mv_phase_transition(snap);
+    1
+}
+
+/// Allocate a fresh fold-registry handle (monotonic, starts at 1).
+pub fn mv_http_handle_next() -> u64 {
+    HTTP_NEXT_HANDLE.with(|c| {
+        let h = c.get();
+        c.set(h.wrapping_add(1));
+        if h == 0 { // never hand out 0
+            let h2 = c.get();
+            c.set(h2.wrapping_add(1));
+            h2
+        } else {
+            h
+        }
+    })
+}
+
+/// Store opaque folded bits bound to a phase under `handle`.
+pub fn mv_http_fold_put(handle: u64, folded: u64, phase: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    HTTP_FOLD_STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        for e in store.iter_mut() {
+            if e.0 == handle {
+                e.1 = folded;
+                e.2 = phase;
+                return 1;
+            }
+        }
+        store.push((handle, folded, phase));
+        1
+    })
+}
+
+pub fn mv_http_fold_has(handle: u64) -> u64 {
+    HTTP_FOLD_STORE.with(|s| {
+        s.borrow().iter().any(|e| e.0 == handle) as u64
+    })
+}
+
+pub fn mv_http_fold_get(handle: u64) -> u64 {
+    HTTP_FOLD_STORE.with(|s| {
+        for e in s.borrow().iter() {
+            if e.0 == handle {
+                return e.1;
+            }
+        }
+        0
+    })
+}
+
+pub fn mv_http_fold_phase(handle: u64) -> u64 {
+    HTTP_FOLD_STORE.with(|s| {
+        for e in s.borrow().iter() {
+            if e.0 == handle {
+                return e.2;
+            }
+        }
+        0
+    })
 }
 "#,
         );
@@ -2366,6 +2753,126 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     // decimal line on stdout (the only structured-output channel).
                     self.uses_emit = true;
                     self.write("mv_emit_u64(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+
+                // ─── Experimental localhost HTTP framing (PhaseServer) ───
+                // Tetra owns routing + phase/fold; these only move bytes on loopback.
+                "http_listen" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true; // accept snapshots/restores phase
+                    self.write("mv_http_listen(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "http_accept" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_accept()");
+                    return;
+                }
+                "http_method" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_method()");
+                    return;
+                }
+                "http_path" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_path()");
+                    return;
+                }
+                "http_req_phase" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_req_phase()");
+                    return;
+                }
+                "http_body_u64" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_body_u64()");
+                    return;
+                }
+                "http_respond" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_respond(");
+                    let s0 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let a0 = std::mem::replace(&mut self.output, s0);
+                    self.write(&format!("{} as u64", a0));
+                    self.write(", ");
+                    let s1 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let a1 = std::mem::replace(&mut self.output, s1);
+                    self.write(&format!("{} as u64", a1));
+                    self.write(")");
+                    return;
+                }
+                "http_handle_next" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_handle_next()");
+                    return;
+                }
+                "http_fold_put" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_fold_put(");
+                    let s0 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let a0 = std::mem::replace(&mut self.output, s0);
+                    self.write(&format!("{} as u64", a0));
+                    self.write(", ");
+                    let s1 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[1].node);
+                    let a1 = std::mem::replace(&mut self.output, s1);
+                    self.write(&format!("{} as u64", a1));
+                    self.write(", ");
+                    let s2 = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[2].node);
+                    let a2 = std::mem::replace(&mut self.output, s2);
+                    self.write(&format!("{} as u64", a2));
+                    self.write(")");
+                    return;
+                }
+                "http_fold_has" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_fold_has(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "http_fold_get" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_fold_get(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "http_fold_phase" => {
+                    self.uses_http_rt = true;
+                    self.uses_phase_rt = true;
+                    self.write("mv_http_fold_phase(");
                     let saved = std::mem::take(&mut self.output);
                     self.generate_expr(&call.args[0].node);
                     let rendered = std::mem::replace(&mut self.output, saved);
