@@ -102,3 +102,10 @@ rustc -O -o /tmp/phasebridge_4d /tmp/phasebridge_4d.rs
 ## Success definition
 
 **MET:** A real `.tetra` programme compiles via `tetra_c` + typechecker into a native executable and demonstrates phase-bound folding, transitions, wrong-phase rejection, authorised unfold, and language-level superpose.
+
+
+## Harness presentation
+
+`tests/phasebridge_4d.sh` prints a colour half-page report (story, observed
+trace, verification ticks). Cargo/`rustc` noise is quieted; generated Rust
+allows `unused_parens` so the demo path is warning-clean.

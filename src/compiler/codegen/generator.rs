@@ -266,6 +266,7 @@ impl CodeGenerator {
         self.writeln("#![allow(unused_imports)]");
         self.writeln("#![allow(unused_variables)]");
         self.writeln("#![allow(dead_code)]");
+        self.writeln("#![allow(unused_parens)]");
         self.writeln("");
 
         // Runtime imports — only emitted when the program actually uses

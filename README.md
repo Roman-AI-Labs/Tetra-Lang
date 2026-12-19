@@ -40,6 +40,54 @@ cargo build --release --bin tetra_c
 ./tests/phasebridge_4d.sh
 ```
 
+Representative harness output (warnings suppressed; full half-page report):
+
+```text
+Tetra PhaseBridge 4D
+Native phase-bound fold · transition · unfold · superpose
+pipeline .tetra → tetra_c → rustc → native binary
+
+What this programme does
+  1. Create payload 84 in phase A (7)
+  2. Fold it with a shared key → opaque phase-bound handle
+  3. Transition to phase B (3)
+  4. Show B cannot see A-local memory; wrong-phase unfold is garbage
+  5. Transition back to authorised phase A
+  6. Unfold and recover the original value exactly
+  7. Superpose { Phase(7), Phase(3), Phase(1) } → collapse 7+3+1
+  8. Emit a single status bit: all checks must hold
+
+Observed trace
+  phase trail               7 3 7
+  payload (phase A)         84
+  folded handle sample      888849
+  3D projection sample      141007
+  phase-A local read        888849
+  phase-B local read        0   (invisible across phase boundary)
+  wrong-phase unfold sample 0
+  recovered payload         84
+  superpose collapse        11  (expect 7+3+1 = 11)
+
+Verification
+  ✓ Value created in phase A (payload 84)
+  ✓ Native fold produced opaque handle
+  ✓ Transitioned into phase B
+  ✓ Phase-B cannot read phase-A local memory
+  ✓ Wrong-phase unfold rejected (no payload leak)
+  ✓ Returned to authorised phase A
+  ✓ Correct-phase unfold recovered 84
+  ✓ Exact bit recovery verified
+  ✓ Labeled superpose collapse == 11
+  ✓ Superpose phase-restore + verify
+  ✓ Final bridge status == PASS
+  ✓ Protocol sentinel present
+  ✓ Wrong-phase unfold does not leak payload
+  ✓ Correct-phase unfold still recovers after mismatch
+  ✓ Codegen superpose unit tests green
+
+  PHASEBRIDGE 4D  ·  ALL CHECKS PASSED  ·  NATIVE
+```
+
 Semantics and output protocol: `docs/phasebridge_4d.md`. Verification record: `docs/PHASEBRIDGE_4D_VERIFICATION.md`.
 
 **The fail-closed fold-vs-firewall showcase, fully attested.** Running one command:
