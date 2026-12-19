@@ -978,10 +978,12 @@ impl TypeChecker {
             types.push(self.check_expr(&expr.node));
         }
 
-        // All branches of a superposition should have compatible types
-        let first = &types[0];
+        // All branches of a superposition should have compatible types.
+        // Codegen collapses with deterministic `+`, so the expression type is
+        // the shared branch type (not an opaque Superposition wrapper).
+        let first = types[0].clone();
         for (i, ty) in types.iter().enumerate().skip(1) {
-            if !types_compatible(first, ty) {
+            if !types_compatible(&first, ty) {
                 self.report(TypeError::type_mismatch(
                     first.name(),
                     ty.name(),
@@ -990,7 +992,7 @@ impl TypeChecker {
             }
         }
 
-        Type::Superposition(types)
+        first
     }
 
     /// Check a labeled superposition expression.
@@ -1009,12 +1011,25 @@ impl TypeChecker {
                 });
             }
 
-            // Check the branch expression
+            // Check the branch expression (evaluated under that phase at runtime).
             let ty = self.check_expr(&expr.node);
-            types.push(Type::PhaseSpecific(Box::new(ty), phase.clone()));
+            types.push(ty);
         }
 
-        Type::Superposition(types)
+        // Labeled superpose also collapses with `+` after per-phase evaluation,
+        // so the result type is the shared branch payload type.
+        let first = types[0].clone();
+        for (i, ty) in types.iter().enumerate().skip(1) {
+            if !types_compatible(&first, ty) {
+                self.report(TypeError::type_mismatch(
+                    first.name(),
+                    ty.name(),
+                    &format!("labeled superpose branch {}", i),
+                ));
+            }
+        }
+
+        first
     }
 
     /// Check a fold expression.

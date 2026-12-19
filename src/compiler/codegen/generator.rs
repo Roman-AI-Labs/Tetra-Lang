@@ -2390,31 +2390,60 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
     // ─── 4D-Specific Expression Generation ───
 
     /// Generate a superposition expression: `superpose { expr1, expr2, ... }`
+    ///
+    /// Self-contained sequential collapse: each branch is evaluated in order and
+    /// the results are combined with `+`. This is language-level superpose with
+    /// deterministic batched execution (not hardware quantum / automatic multicore).
+    /// Does **not** pull the external `tetra_rt` crate — pure arithmetic collapse.
     fn generate_superpose_expr(&mut self, superpose: &SuperposeExpr) {
-        self.use_runtime_feature("superpose");
-        self.write("tetra_rt::superpose(vec![");
+        if superpose.expressions.is_empty() {
+            self.write("0");
+            return;
+        }
+        self.write("(");
         for (i, expr) in superpose.expressions.iter().enumerate() {
             if i > 0 {
-                self.write(", ");
+                self.write(" + ");
             }
-            self.generate_expr(&expr.node);
-        }
-        self.write("])");
-    }
-
-    /// Generate a labeled superposition expression.
-    fn generate_superpose_labeled_expr(&mut self, labeled: &SuperposeLabeledExpr) {
-        self.use_runtime_feature("superpose_labeled");
-        self.write("tetra_rt::superpose_labeled(vec![");
-        for (i, (phase, expr)) in labeled.branches.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.write(&format!("({}, ", self.phase_id_expr(phase)));
+            self.write("(");
             self.generate_expr(&expr.node);
             self.write(")");
         }
-        self.write("])");
+        self.write(")");
+    }
+
+    /// Generate a labeled superposition expression.
+    ///
+    /// Genuine multi-phase semantics: for each `Phase(n): expr` branch the
+    /// runtime transitions into phase `n`, evaluates `expr` there, then restores
+    /// the prior phase. Branch results collapse with `+` (deterministic batch).
+    /// Uses the inline phase runtime (`mv_phase_*`), not external `tetra_rt`.
+    fn generate_superpose_labeled_expr(&mut self, labeled: &SuperposeLabeledExpr) {
+        self.uses_phase_rt = true;
+        if labeled.branches.is_empty() {
+            self.write("0");
+            return;
+        }
+        self.write("{ let __pb_prev = mv_phase_get();");
+        for (i, (phase, expr)) in labeled.branches.iter().enumerate() {
+            let ph = match phase {
+                PhaseId::Single(n) => *n as u64,
+                PhaseId::Range(start, _) => *start as u64,
+            };
+            self.write(&format!(" let _ = mv_phase_transition({}u64);", ph));
+            self.write(&format!(" let __pb_b{} = (", i));
+            self.generate_expr(&expr.node);
+            self.write(");");
+        }
+        self.write(" let _ = mv_phase_transition(__pb_prev);");
+        self.write(" ");
+        for i in 0..labeled.branches.len() {
+            if i > 0 {
+                self.write(" + ");
+            }
+            self.write(&format!("__pb_b{}", i));
+        }
+        self.write(" }");
     }
 
     /// Generate a fold expression: `fold(data, Phase(n))`
@@ -3033,8 +3062,10 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::superpose(vec!["));
-        assert!(output.contains("1, 2, 3"));
+        // Self-contained sequential collapse — no external tetra_rt dependency.
+        assert!(output.contains("(1) + (2) + (3)") || output.contains("(1 + 2 + 3)") || output.contains("(1) + (2) + (3)"));
+        assert!(!output.contains("tetra_rt::superpose"));
+        assert!(output.contains("1") && output.contains("2") && output.contains("3"));
     }
 
     #[test]
@@ -3045,9 +3076,12 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::superpose_labeled(vec!["));
-        assert!(output.contains("PhaseId::Single(0), 1"));
-        assert!(output.contains("PhaseId::Single(1), 2"));
+        // Labeled superpose transitions into each phase via the inline runtime.
+        assert!(output.contains("mv_phase_transition(0u64)"));
+        assert!(output.contains("mv_phase_transition(1u64)"));
+        assert!(output.contains("mv_phase_get()"));
+        assert!(output.contains("__pb_b0") && output.contains("__pb_b1"));
+        assert!(!output.contains("tetra_rt::superpose_labeled"));
     }
 
     #[test]

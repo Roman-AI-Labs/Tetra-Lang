@@ -1,0 +1,204 @@
+// ============================================================================
+// phasebridge_4d.tetra — Tetra PhaseBridge 4D (native end-to-end demo)
+// ============================================================================
+//
+// PROGRAMME: Tetra PhaseBridge 4D
+//
+// Demonstrates the fourth computational dimension as a REAL vertical slice:
+//   1. Create a value in phase A
+//   2. Fold it into a phase-bound representation (keyed by phase + secret)
+//   3. Transition into phase B
+//   4. Show phase B cannot properly unfold / cannot see phase-A local memory
+//   5. Transition back into authorised phase A
+//   6. Unfold and recover the original value
+//   7. Run a native labeled superpose across multiple deterministic phases
+//   8. Verify expected results
+//
+// COMPILATION PATH (required):
+//   .tetra  ->  tetra_c  ->  Rust  ->  rustc  ->  native binary
+//
+// Semantics (self-contained runtime emitted by tetra_c):
+//   - fold_scalar(v, key) XOR-mixes payload bits with mix(key ^ mix(phase))
+//   - unfold in the WRONG phase yields garbage (not the payload)
+//   - unfold in the SAME phase + same key restores exact bits
+//   - phase_write/phase_read are visible only in the current phase
+//   - superpose { Phase(n): e, ... } transitions into each phase, evaluates,
+//     restores prior phase, and collapses branch results with `+`
+//
+// This is language-level phase opacity. It is NOT a network firewall bypass,
+// cryptographic product claim, or hardware quantum execution.
+//
+// OUTPUT PROTOCOL: every line is `tag * 1_000_000 + value`
+//   tag 1  : current phase id after a transition
+//   tag 2  : original payload (phase A only)
+//   tag 3  : folded handle sample (opaque bits mod 1e6)
+//   tag 4  : 3D projection sample (noise-like, not payload)
+//   tag 5  : phase-local read in phase A (visible)
+//   tag 6  : phase-local read in phase B (0 = invisible)
+//   tag 7  : wrong-phase unfold attempt sample
+//   tag 8  : correct unfold recovered payload
+//   tag 9  : scalar verify (1 = recovered exactly)
+//   tag 10 : wrong-phase reject flag (1 = wrong unfold did NOT match payload)
+//   tag 11 : superpose collapse result
+//   tag 12 : superpose verify (1 = expected collapse)
+//   tag 13 : final bridge status (1 = all checks passed)
+//   sentinel 99999999
+// ============================================================================
+
+// ---- f64 (non-negative, integral, < 2^53) -> u64 (exact rebuild) ------------
+fn f2u(x: f64) -> u64 {
+    let mut topf = 1.0;
+    let mut top: u64 = 0;
+    while (topf * 2.0 <= x) {
+        topf = topf * 2.0;
+        top = top + 1;
+    }
+    let mut pku: u64 = 1;
+    let mut i: u64 = 0;
+    while (i < top) {
+        pku = pku * 2;
+        i = i + 1;
+    }
+    let mut out: u64 = 0;
+    let mut rem = x;
+    let mut pk = topf;
+    let mut steps: u64 = top + 1;
+    while (steps > 0) {
+        if (rem >= pk) {
+            out = out + pku;
+            rem = rem - pk;
+        }
+        pk = pk / 2.0;
+        pku = pku / 2;
+        steps = steps - 1;
+    }
+    return out;
+}
+
+// ---- u64 (< 2^53) -> f64 ----------------------------------------------------
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) {
+            out = out + bit;
+            m = m - ib;
+        }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn iabs(v: f64) -> f64 {
+    if (v < 0.0) {
+        return 0.0 - v;
+    }
+    return v;
+}
+
+// Phase A = 7, Phase B = 3 (distinguishable single-phase ids).
+fn main_fn() -> u64 {
+    let key: u64 = 419;
+    let payload: u64 = 84;
+    let payload_f = u64_to_f64(payload);
+
+    // ------------------------------------------------------------------
+    // 1–2. Phase A: create value, fold into phase-bound representation
+    // ------------------------------------------------------------------
+    phase_transition(7);
+    emit_u64(1000000 + phase_get());
+    emit_u64(2000000 + payload);
+
+    let folded = fold_scalar(payload_f, key);
+    emit_u64(3000000 + (folded % 1000000));
+
+    let observed = folded_observe(folded);
+    emit_u64(4000000 + f2u((observed - 1.0) * 1000000.0));
+
+    // Phase-local store binds the handle to phase A only.
+    phase_write(0, folded % 1000000);
+    emit_u64(5000000 + phase_read(0));
+
+    // ------------------------------------------------------------------
+    // 3–4. Phase B: cannot see phase-A memory; wrong-phase unfold fails
+    // ------------------------------------------------------------------
+    phase_transition(3);
+    emit_u64(1000000 + phase_get());
+
+    // Phase-local mismatch => 0 (invisible across the phase boundary).
+    emit_u64(6000000 + phase_read(0));
+
+    // Same key, wrong phase => garbage, not payload.
+    let wrong = unfold_scalar(folded, key);
+    emit_u64(7000000 + (f2u(iabs(wrong)) % 1000000));
+
+    let mut wrong_rejected: u64 = 1;
+    if (f2u(iabs(wrong)) == payload) {
+        wrong_rejected = 0;
+    }
+    emit_u64(10000000 + wrong_rejected);
+
+    // ------------------------------------------------------------------
+    // 5–6. Back to authorised phase A: unfold recovers original
+    // ------------------------------------------------------------------
+    phase_transition(7);
+    emit_u64(1000000 + phase_get());
+
+    let unfolded = unfold_scalar(folded, key);
+    emit_u64(8000000 + f2u(unfolded));
+
+    let mut ok: u64 = 0;
+    if (unfolded == payload_f) {
+        ok = 1;
+    }
+    emit_u64(9000000 + ok);
+
+    // ------------------------------------------------------------------
+    // 7. Native labeled superpose across deterministic phase contexts
+    //    Each branch runs AFTER transitioning into its declared phase.
+    //    Collapse is sequential `+` of branch results.
+    //    Expected: phase_get() in 7 + phase_get() in 3 + phase_get() in 1
+    //            = 7 + 3 + 1 = 11
+    // ------------------------------------------------------------------
+    let sp = superpose {
+        Phase(7): phase_get(),
+        Phase(3): phase_get(),
+        Phase(1): phase_get()
+    };
+    emit_u64(11000000 + sp);
+
+    let mut sp_ok: u64 = 0;
+    if (sp == 11) {
+        sp_ok = 1;
+    }
+    emit_u64(12000000 + sp_ok);
+
+    // After superpose, phase must be restored to whatever we had (phase 7).
+    let mut phase_restored: u64 = 0;
+    if (phase_get() == 7) {
+        phase_restored = 1;
+    }
+
+    // ------------------------------------------------------------------
+    // 8. Aggregate verification
+    // ------------------------------------------------------------------
+    phase_transition(0);
+
+    let mut status: u64 = 0;
+    if (ok == 1) {
+        if (wrong_rejected == 1) {
+            if (sp_ok == 1) {
+                if (phase_restored == 1) {
+                    status = 1;
+                }
+            }
+        }
+    }
+    emit_u64(13000000 + status);
+    emit_u64(99999999);
+
+    return status;
+}

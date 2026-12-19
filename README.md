@@ -33,6 +33,15 @@ cargo build --release --bin tetra_c
 
 Codegen peepholes (power-of-two `%`→`&` and `/`→`>>` on proven-unsigned values, Horner-form Taylor kernels, paired `sin`/`cos`→`sincos`, float `/const`→`*recip`, FMA shaping) are applied only where semantics are preserved.
 
+**PhaseBridge 4D — native end-to-end phase demo.** `examples/phasebridge_4d.tetra` compiles through real `tetra_c` (parse → typecheck → codegen → `rustc`) and demonstrates phase-bound scalar fold, transition into a foreign phase, wrong-phase unfold rejection, authorised unfold recovery, and language-level labeled `superpose` (sequential multi-phase collapse). No Python model and no hand-substituted Rust. One-shot verification:
+
+```bash
+cargo build --release --bin tetra_c
+./tests/phasebridge_4d.sh
+```
+
+Semantics and output protocol: `docs/phasebridge_4d.md`. Verification record: `docs/PHASEBRIDGE_4D_VERIFICATION.md`.
+
 **The fail-closed fold-vs-firewall showcase, fully attested.** Running one command:
 
 ```bash
@@ -97,8 +106,8 @@ If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` can
 
 Honesty requires separating the proven baseline from the designed whole:
 
-- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The **integer/float kernel subset used by the multi-language benchmarks compiles and runs end-to-end**. Broader example programs under `examples/` that lean on the full 4D surface may still hit incomplete paths; those demos express the *intended* grammar and are not all green on every build.
-- **The showcase exercises folding semantics through a reference model** of what `fold()` denotes (opaque framed representation), because the native fold path is not yet reachable from compilable source. The gate, integrity, replay, auth, and lab results are real; the folding itself is modeled.
+- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The **integer/float kernel subset used by the multi-language benchmarks compiles and runs end-to-end**. **`examples/phasebridge_4d.tetra` is a green native path** for phase transition, phase-local memory, `fold_scalar` / `unfold_scalar`, and labeled `superpose` (self-contained inline runtime). Broader example programs under `examples/` that lean on heavier `std::` / external-`tetra_rt` surfaces may still hit incomplete paths; those demos express the *intended* grammar and are not all green on every build.
+- **The network showcase still exercises framed fold through a reference model** of what a wire `fold()` envelope denotes (opaque framed representation for the loopback gates). That is separate from PhaseBridge’s **in-process** native scalar fold path, which is compilable and verified. The gate, integrity, replay, auth, and lab results remain real; the *network* folding framing is modeled.
 - **Claims of network transparency or steganographic properties** in the design documents are aspirations, not measurements. The only tested network claim in this repository is the negative one stated above: folding does not evade real policy enforcement.
 - The phase-memory, geometric-algebra, and networking experiments under `src/runtime/` and `examples/` compile as Rust library code but are not yet wired into a stable language surface.
 
@@ -164,7 +173,8 @@ src/                        The Tetra language, in Rust
   security/                   formal verification and side-channel modules
   bin/                        tetra_c (compiler) and associated tooling
 docs/                       Language reference, design, security model
-examples/                   .tetra programs (see note above on what compiles)
+examples/                   .tetra programs (incl. phasebridge_4d.tetra — native 4D slice)
+tests/                      phasebridge_4d.sh end-to-end harness
 benchmarks/                 C / Rust / Tetra throughput suite + firewall-boundary scripts
 showcase_firewall_bypass/   The fail-closed master runner and marker source
 sandbox/                    The auditable policy-gate harness
