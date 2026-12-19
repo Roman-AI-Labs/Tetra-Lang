@@ -29,13 +29,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-# Self-locating: this export ships the harness at ./sandbox (the original dev
-# layout used a sibling ../tetra_fold_sandbox directory next to the repo).
-if [[ -d "$REPO_DIR/sandbox" ]]; then
-    SANDBOX_DIR="$REPO_DIR/sandbox"
-else
-    SANDBOX_DIR="$REPO_DIR/../tetra_fold_sandbox"
-fi
+SANDBOX_DIR="$REPO_DIR/../tetra_fold_sandbox"
 TETRA_CLI="$REPO_DIR/target/release/tetra_c"
 TETRA_SRC="$SCRIPT_DIR/firewall_bypass.tetra"
 

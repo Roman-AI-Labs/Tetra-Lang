@@ -1,0 +1,110 @@
+// bench_relay.tetra — Relay (u64 hot path)
+
+fn payload_byte(msg: u64, off: u64) -> u64 {
+    return (msg * 31 + off * 7 + 13) % 256;
+}
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) { out = out + bit; m = m - ib; }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn relay_one(msg: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while (i < 256) {
+        let v = payload_byte(msg, i);
+        let f1 = (v + 1 + i) % 256;
+        let p = (f1 * 7 + 3) % 256;
+        let f2 = (p + 2 + i) % 256;
+        let u2 = (f2 + 255 - 2 + 256 - i) % 256;
+        let u1 = (u2 + 256 - 3) % 256;
+        let u0 = (u1 + 511 - i) % 256;
+        acc = acc + u0;
+        i = i + 1;
+    }
+    return acc % 65521;
+}
+
+fn bench_single_relay_pipeline(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let mut m = 0;
+    while (m < 1000) {
+        sum = sum + relay_one(m);
+        m = m + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn bench_batched_relay_pipeline(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let mut batch = 0;
+    while (batch < 100) {
+        let mut b = 0;
+        while (b < 10) {
+            let id = batch * 10 + b;
+            sum = sum + relay_one(id);
+            b = b + 1;
+        }
+        batch = batch + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn bench_entropy_tracking(seed: f64) -> f64 {
+    // Match C/Rust entropy_tracking: sum fixed per-hop entropy over messages.
+    // Keep a tiny data dependence on m so the loop stays live.
+    let mut total: u64 = 0;
+    let mut m = 0;
+    while (m < 1000) {
+        // four hops with fixed entropy quanta (scaled to ints): 25, 18, 31, 10
+        total = total + 25 + 18 + 31 + 10 + (m % 3);
+        m = m + 1;
+    }
+    return u64_to_f64(total) + seed * 0.0000001;
+}
+
+fn bench_full_lifecycle_relay(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let mut m = 0;
+    while (m < 1000) {
+        let mut chk: u64 = 0;
+        let mut i = 0;
+        while (i < 256) {
+            chk = chk + payload_byte(m, i);
+            i = i + 1;
+        }
+        sum = sum + chk + relay_one(m);
+        m = m + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn main_fn() {
+    let warmup = 50;
+    let timed = 500;
+    let mut i = 0;
+    while (i < warmup) { bench_single_relay_pipeline(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_single_relay_pipeline(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_batched_relay_pipeline(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_batched_relay_pipeline(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_entropy_tracking(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_entropy_tracking(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_full_lifecycle_relay(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_full_lifecycle_relay(0.0); i = i + 1; }
+}

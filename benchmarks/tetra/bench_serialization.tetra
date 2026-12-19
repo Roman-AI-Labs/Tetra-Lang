@@ -1,0 +1,122 @@
+// bench_serialization.tetra — Serialization (u64 hot path, one f64 convert)
+// Inner loops hoist the record base and keep identical work quantum to prior
+// (encode+decode checksum still double-counts the payload view).
+
+fn byte_at(rec: u64, off: u64) -> u64 {
+    return (rec * 31 + off * 7 + 13) % 256;
+}
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ibit: u64 = 9007199254740992;
+    while (ibit >= 1) {
+        if (m >= ibit) { out = out + bit; m = m - ibit; }
+        bit = bit / 2.0;
+        ibit = ibit / 2;
+    }
+    return out;
+}
+
+fn bench_binary_roundtrip(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let mut r = 0;
+    while (r < 10000) {
+        let base: u64 = r * 31 + 13;
+        let mut acc: u64 = 0;
+        let mut b = 0;
+        while (b < 256) {
+            acc = acc + ((base + b * 7) % 256);
+            b = b + 1;
+        }
+        // encode view + decode view (identical payload checksum)
+        sum = sum + acc + acc;
+        r = r + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn bench_xor_payload_encode(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let key: u64 = 128;
+    let mut r = 0;
+    while (r < 10000) {
+        let base: u64 = r * 31 + 13;
+        let mut encoded: u64 = 0;
+        let mut b = 0;
+        while (b < 256) {
+            let v = (base + b * 7) % 256;
+            encoded = encoded + ((v + key) % 256);
+            b = b + 1;
+        }
+        sum = sum + encoded;
+        r = r + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn bench_adler32_checksum(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let mut r = 0;
+    while (r < 10000) {
+        let base: u64 = r * 31 + 13;
+        let mut a: u64 = 1;
+        let mut bchk: u64 = 0;
+        let mut i = 0;
+        while (i < 256) {
+            let v = (base + i * 7) % 256;
+            a = (a + v) % 65521;
+            bchk = (bchk + a) % 65521;
+            i = i + 1;
+        }
+        sum = sum + bchk;
+        r = r + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn bench_combined_encode_checksum_serialize(seed: f64) -> f64 {
+    let mut sum: u64 = 0;
+    let key: u64 = 128;
+    let mut r = 0;
+    while (r < 10000) {
+        let base: u64 = r * 31 + 13;
+        let mut a: u64 = 1;
+        let mut bchk: u64 = 0;
+        let mut serialized: u64 = 0;
+        let mut i = 0;
+        while (i < 256) {
+            let v = (base + i * 7) % 256;
+            let x = ((v + key) % 256);
+            a = (a + x) % 65521;
+            bchk = (bchk + a) % 65521;
+            serialized = serialized + x;
+            i = i + 1;
+        }
+        sum = sum + serialized + bchk;
+        r = r + 1;
+    }
+    return u64_to_f64(sum % 1073741824) + seed * 0.0000001;
+}
+
+fn main_fn() {
+    let warmup = 100;
+    let timed = 1000;
+    let mut i = 0;
+    while (i < warmup) { bench_binary_roundtrip(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_binary_roundtrip(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_xor_payload_encode(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_xor_payload_encode(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_adler32_checksum(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_adler32_checksum(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_combined_encode_checksum_serialize(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_combined_encode_checksum_serialize(0.0); i = i + 1; }
+}

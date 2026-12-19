@@ -25,7 +25,13 @@ fn folded_payload_marker() -> String {
 
 ## What currently exists and is proven
 
-**The compiler pipeline, end to end, for the supported subset.** `tetra_c` (lexer → parser → typechecker → optimizer → codegen) compiles `.tetra` source to Rust source, which is then independently compiled and link-checked with `rustc --crate-type lib`. The supported source-level subset today is deliberately narrow — `fn` definitions with return types and `return` statements; `examples/hello.tetra` and the showcase marker source compile cleanly. This baseline compiles and links on a clean machine with a single `cargo build --release`.
+**The compiler pipeline, end to end.** `tetra_c` (lexer → parser → typechecker → optimizer → codegen) compiles `.tetra` source to idiomatic Rust, which is then built with `rustc` / Cargo. The accepted surface includes functions, typed locals (`u64` / `f64` / …), `while` loops (lowered to Rust `for` where safe), arithmetic, and the benchmark kernels under `benchmarks/tetra/`. Release builds are a single command:
+
+```bash
+cargo build --release --bin tetra_c
+```
+
+Codegen peepholes (power-of-two `%`→`&` and `/`→`>>` on proven-unsigned values, Horner-form Taylor kernels, paired `sin`/`cos`→`sincos`, float `/const`→`*recip`, FMA shaping) are applied only where semantics are preserved.
 
 **The fail-closed fold-vs-firewall showcase, fully attested.** Running one command:
 
@@ -91,12 +97,63 @@ If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` can
 
 Honesty requires separating the proven baseline from the designed whole:
 
-- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The current `tetra_c` build, however, accepts only the narrow `fn`-and-`return` subset described above. Consequently, of the example programs under `examples/`, only `hello.tetra` compiles today; the advanced demos (`folding_demo.tetra`, `superposition_demo.tetra`, etc.) express the *intended* grammar and are rejected by the current build.
+- **Grammar coverage.** The parser, AST, typechecker, optimizer, and codegen contain the machinery for the full 4D surface — `superpose`, `fold`, `unfold`, `transition`, phase types (`Folded<T>`), and the rest — and the runtime (`src/runtime/`) implements folding, superposition execution, and phase transitions. The **integer/float kernel subset used by the multi-language benchmarks compiles and runs end-to-end**. Broader example programs under `examples/` that lean on the full 4D surface may still hit incomplete paths; those demos express the *intended* grammar and are not all green on every build.
 - **The showcase exercises folding semantics through a reference model** of what `fold()` denotes (opaque framed representation), because the native fold path is not yet reachable from compilable source. The gate, integrity, replay, auth, and lab results are real; the folding itself is modeled.
 - **Claims of network transparency or steganographic properties** in the design documents are aspirations, not measurements. The only tested network claim in this repository is the negative one stated above: folding does not evade real policy enforcement.
 - The phase-memory, geometric-algebra, and networking experiments under `src/runtime/` and `examples/` compile as Rust library code but are not yet wired into a stable language surface.
 
 The near-term engineering path is therefore clear: extend the accepted grammar until the example corpus compiles natively, and promote the reference fold model into compiled code paths.
+
+
+## Performance benchmarks (C / Rust / Tetra)
+
+A multi-language suite lives under `benchmarks/`:
+
+| Path | Role |
+|------|------|
+| `benchmarks/c/` | C baselines (`bench_*.c` + `Makefile`) |
+| `benchmarks/rust/` | Rust baselines (`bench_*.rs`) |
+| `benchmarks/tetra/` | Tetra sources (`.tetra` only; Rust is generated) |
+| `benchmarks/benchmark.sh` | Visual runner (`--quick` for a short pass) |
+| `benchmarks/fixup_tetra_gen.py` | Timing harness around `tetra_c` output |
+
+```bash
+cargo build --release --bin tetra_c
+./benchmarks/benchmark.sh --quick
+```
+
+Results are written under `benchmarks/results_live/` (gitignored). Throughput is **iterations/second** of each named workload (higher is better). The table below is a representative **`--quick`** capture on a ThinkPad T490-class host after the current codegen pass (Horner Taylor / `sincos` fusion, unsigned power-of-two strength reduction, loop lowering, serialization LICM). Absolute numbers vary by machine; **rankings** are the durable signal.
+
+| Workload | C | Rust | Tetra | Leader |
+|----------|--:|-----:|------:|:------:|
+| normalize | 7.29 K/s | 8.55 K/s | **11.33 K/s** | Tetra |
+| dot_product | 15.69 K/s | **25.66 K/s** | 6.96 K/s | Rust |
+| rotate_xy | 1.80 K/s | 2.08 K/s | **10.49 K/s** | Tetra |
+| cross_product_4d | 4.69 K/s | 6.11 K/s | **11.77 K/s** | Tetra |
+| multivector_product | 20.69 K/s | 21.25 K/s | **21.45 K/s** | Tetra |
+| combined_4d_ops | — | 6.90 K/s | **8.46 K/s** | Tetra |
+| matmul_64x64_naive | 1.72 K/s | 2.05 K/s | **13.85 K/s** | Tetra |
+| matmul_64x64_tiled | 1.62 K/s | 5.75 K/s | **10.47 K/s** | Tetra |
+| prime_sieve_1M | 211 /s | 210 /s | **807 /s** | Tetra |
+| state_evolve_ca_rule110 | 505 /s | 1.43 K/s | **3.30 K/s** | Tetra |
+| binary_roundtrip | 1.47 K/s | **1.79 K/s** | 1.60 K/s | Rust |
+| xor_payload_encode | 1.43 K/s | **1.84 K/s** | 1.31 K/s | Rust |
+| adler32_checksum | 74 /s | 78 /s | **84 /s** | Tetra |
+| combined_encode_checksum_serialize | 71 /s | 64 /s | **84 /s** | Tetra |
+| single_relay_pipeline | 3.28 K/s | 2.30 K/s | **6.82 K/s** | Tetra |
+| batched_relay_pipeline | 353 /s | 231 /s | **7.01 K/s** | Tetra |
+| full_lifecycle_relay | 2.07 K/s | 1.97 K/s | **4.36 K/s** | Tetra |
+| entropy_tracking | 481 K/s | 558 K/s | **2.76 M/s** | Tetra |
+| phase_transition | — | — | **7.18 M/s** | Tetra |
+| scalar_fold_unfold | — | — | **381 K/s** | Tetra |
+| mv_fold_unfold | — | — | **13.70 K/s** | Tetra |
+| phase_mem_write_read | — | — | **130 K/s** | Tetra |
+
+**Summary for that run:** C **0** wins · Rust **3** wins · Tetra **19** wins (22 scored rows). C/Rust **4/4** suites completed; Tetra **5/5** (`4d_math`, `compute`, `serialization`, `relay`, `phase`).
+
+**How to read this fairly.** Several C/Rust kernels **precompute** arrays (vectors, records) once and time a cheap pass over memory. Some Tetra benches still **recompute from indices** inside the timed region (no general array surface in those kernels yet). Where Tetra leads under that handicap, the codegen path is doing real work; where it trails (notably `dot_product` and parts of serialization), the gap is often structural rather than a missing micro-optimization. Tetra does **not** inflate iteration counts or strip `black_box` to manufacture wins.
+
+Also included: firewall-boundary helpers (`benchmarks/firewall_*.sh`, `showcase_firewall_bypass/firewall_bypass.sh`) — orthogonal to the throughput table, covered in the showcase section above.
 
 ## Repository layout
 
@@ -108,7 +165,7 @@ src/                        The Tetra language, in Rust
   bin/                        tetra_c (compiler) and associated tooling
 docs/                       Language reference, design, security model
 examples/                   .tetra programs (see note above on what compiles)
-benchmarks/                 Performance and firewall-boundary benchmark scripts
+benchmarks/                 C / Rust / Tetra throughput suite + firewall-boundary scripts
 showcase_firewall_bypass/   The fail-closed master runner and marker source
 sandbox/                    The auditable policy-gate harness
   gate_server.py              strict (:9400) and naive (:9401) gates

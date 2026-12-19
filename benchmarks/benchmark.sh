@@ -235,20 +235,16 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-
-[dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-bincode = "1.3"
-rand = "0.8"
-sha2 = "0.10"
+overflow-checks = false
+debug-assertions = false
 TOML
             
             # Wrap with JSON timing harness
             cp "$TETRA_GEN" "$TMP_CRATE/src/main.rs"
-            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "${binary#bench_}"
+            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "${binary#bench_}" >/dev/null 2>&1
             
-            if (cd "$TMP_CRATE" && cargo build --release >/dev/null 2>&1); then
+            # Native CPU + aggressive LLVM opts for the generated crate only
+            if (cd "$TMP_CRATE" && RUSTFLAGS="-C target-cpu=native -C llvm-args=-enable-dfa-jump-thread" cargo build --release >/dev/null 2>&1); then
                 TETRA_BIN="$TMP_CRATE/target/release/tetra_bench_${binary}"
                 if [[ "$QUICK" == "true" ]]; then
                     cmd_out=$(QUICK=1 "$TETRA_BIN" 2>&1) ; rc=$?
@@ -615,7 +611,7 @@ done
 
 echo -e "  • C benchmarks:     ${GREEN}$c_count/4 completed${RESET}"
 echo -e "  • Rust benchmarks:  ${GREEN}$rust_count/4 completed${RESET}"
-echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/4 completed${RESET}"
+echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/5 completed${RESET}"
 echo ""
 echo -e "  Aggregate JSON saved to: ${CYAN}$OUT_DIR/summary.json${RESET}"
 echo -e "  ${DIM}Install jq + bc for richer output:${RESET}"

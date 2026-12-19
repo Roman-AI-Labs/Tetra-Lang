@@ -32,3 +32,20 @@ benchmarks/tetra_boundary_harness/*.log
 *.rlib
 *.bak
 .DS_Store
+
+# Compiled C benchmark binaries (built by Makefile)
+benchmarks/c/bench_4d_math
+benchmarks/c/bench_compute
+benchmarks/c/bench_relay
+benchmarks/c/bench_serialization
+benchmarks/c/*.o
+
+# Generated Rust from tetra_c / fixup (keep .tetra sources only)
+benchmarks/tetra/bench_*.rs
+benchmarks/rust/target/
+benchmarks/.relay_build/
+
+# Editor / local noise
+--emit
+*.swp
+.continue/

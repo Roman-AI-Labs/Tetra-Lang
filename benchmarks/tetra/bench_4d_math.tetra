@@ -1,0 +1,158 @@
+// bench_4d_math.tetra — 4D Math Benchmark (integer counters, float kernels)
+
+fn sin_taylor(x: f64) -> f64 {
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let x5 = x3 * x2;
+    return x - (x3 / 6.0) + (x5 / 120.0);
+}
+
+fn cos_taylor(x: f64) -> f64 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x6 = x4 * x2;
+    return 1.0 - (x2 / 2.0) + (x4 / 24.0) - (x6 / 720.0);
+}
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) { out = out + bit; m = m - ib; }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn bench_normalize(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 10000) {
+        let t = u64_to_f64(i) * 0.001 + 1.0;
+        let x = sin_taylor(t * 10.0);
+        let y = cos_taylor(t * 7.0);
+        let z = sin_taylor(t * 13.0 + 1.0);
+        let w = cos_taylor(t * 5.0 + 2.0);
+        let len = x * x + y * y + z * z + w * w;
+        sum = sum + len;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn bench_dot_product(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 10000) {
+        let t0 = u64_to_f64(i) * 0.0005 + 0.5;
+        let t1 = u64_to_f64(i) * 0.0007 + 1.5;
+        let dot = sin_taylor(t0 * 10.0) * sin_taylor(t1 * 10.0)
+                + cos_taylor(t0 * 7.0) * cos_taylor(t1 * 7.0)
+                + sin_taylor(t0 * 13.0) * sin_taylor(t1 * 13.0)
+                + cos_taylor(t0 * 5.0) * cos_taylor(t1 * 5.0);
+        sum = sum + dot;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn bench_rotate_xy(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 10000) {
+        let t = u64_to_f64(i) * 0.0008 + 0.25;
+        let x = sin_taylor(t * 10.0);
+        let y = cos_taylor(t * 7.0);
+        let c = cos_taylor(t);
+        let s = sin_taylor(t);
+        let rx = x * c - y * s;
+        let ry = x * s + y * c;
+        sum = sum + rx + ry;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn bench_cross_product_4d(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 10000) {
+        let k = u64_to_f64(i) * 0.0003 + 0.5;
+        let a = sin_taylor(k + 1.0);
+        let b = cos_taylor(k + 2.0);
+        let c = sin_taylor(k + 3.0);
+        let d = cos_taylor(k + 4.0);
+        let cross = a * b + c * d;
+        sum = sum + cross;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn bench_multivector_product(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 5000) {
+        let k = u64_to_f64(i) * 0.0006 + 1.0;
+        let scalar = sin_taylor(k);
+        let e1 = cos_taylor(k * 2.0);
+        let e12 = sin_taylor(k * 3.0);
+        let e1234 = cos_taylor(k * 4.0);
+        let rscalar = scalar * scalar;
+        let re1 = scalar * e1 + e1 * scalar;
+        let re12 = scalar * e12 + e12 * scalar;
+        let re1234 = scalar * e1234 + e1234 * scalar;
+        sum = sum + rscalar + re1 + re12 + re1234;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn bench_combined_4d_ops(seed: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while (i < 10000) {
+        let t = u64_to_f64(i) * 0.0009 + 1.0;
+        let x = sin_taylor(t * 7.0);
+        let y = cos_taylor(t * 5.0);
+        let z = sin_taylor(t * 11.0);
+        let w = cos_taylor(t * 3.0);
+        let norm = x * x + y * y + z * z + w * w;
+        let rot = x * cos_taylor(t) - y * sin_taylor(t);
+        sum = sum + norm + rot;
+        i = i + 1;
+    }
+    return sum + seed * 0.0000001;
+}
+
+fn main_fn() {
+    let warmup = 100;
+    let timed = 1000;
+    let mut i = 0;
+    while (i < warmup) { bench_normalize(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_normalize(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_dot_product(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_dot_product(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_rotate_xy(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_rotate_xy(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_cross_product_4d(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_cross_product_4d(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_multivector_product(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_multivector_product(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_combined_4d_ops(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_combined_4d_ops(0.0); i = i + 1; }
+}

@@ -916,15 +916,10 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             
+            let span = expr.span.clone();
             self.advance();
-                        let right = self.parse_term()?;
-
-                        let span = expr.span.clone();
-                        expr = Node::new(Expr::Binary(
-                            op,
-                Box::new(expr),
-                Box::new(right),
-            ), span);
+            let right = self.parse_term()?;
+            expr = Node::new(Expr::Binary(op, Box::new(expr), Box::new(right)), span);
         }
         
         Ok(expr)
@@ -941,15 +936,10 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             
+            let span = expr.span.clone();
             self.advance();
-                        let right = self.parse_factor()?;
-
-                        let span = expr.span.clone();
-                        expr = Node::new(Expr::Binary(
-                            op,
-                Box::new(expr),
-                Box::new(right),
-            ), span);
+            let right = self.parse_factor()?;
+            expr = Node::new(Expr::Binary(op, Box::new(expr), Box::new(right)), span);
         }
         
         Ok(expr)
@@ -967,15 +957,11 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             
-            self.advance();
-                        let right = self.parse_unary()?;
-
                         let span = expr.span.clone();
-                        expr = Node::new(Expr::Binary(
-                            op,
-                Box::new(expr),
-                Box::new(right),
-            ), span);
+            self.advance();
+            let right = self.parse_unary()?;
+            expr = Node::new(Expr::Binary(op, Box::new(expr), Box::new(right)), span);
+        
         }
         
         Ok(expr)

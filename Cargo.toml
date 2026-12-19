@@ -3,6 +3,14 @@ name = "tetra"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "tetra_c"
+path = "src/bin/tetra_c.rs"
+
+[[bin]]
+name = "tetra"
+path = "src/bin/tetra.rs"
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -18,3 +26,4 @@ base64 = "0.21"
 parking_lot = "0.12"
 crossbeam = "0.8"
 rayon = "1.7"
+
