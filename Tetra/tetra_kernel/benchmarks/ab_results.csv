@@ -1,0 +1,13 @@
+benchmark,mode,wall_ms,rss_kb
+allocation,baseline,128.979,1832
+allocation,tetrakernel,123.709,1832
+ring_ipc,enabled,367.434,3568
+pipe_ipc,enabled,229.106,3568
+memo_cold,baseline,0.099,1832
+memo_cold,tetrakernel,0.442,1904
+memo_hot,baseline,1.263,0
+memo_hot,tetrakernel,1.473,0
+memo_mixed,baseline,10.293,0
+memo_mixed,tetrakernel,39.784,0
+ai_worker,baseline,0,0
+ai_worker,tetrakernel,253.388,85972

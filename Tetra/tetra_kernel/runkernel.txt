@@ -1,0 +1,12 @@
+cd ~/Desktop/Code/Tetra/tetra_kernel
+python3 adapter/tkd_daemon.py --cli
+
+
+# Run it in background for 10 seconds
+timeout 10 python3 adapter/tkd_daemon.py --cli
+# Then read the telemetry file
+python3 adapter/tkd_daemon.py --telemetry
+
+
+cd ~/Desktop/Code/Tetra/tetra_kernel
+make bench
