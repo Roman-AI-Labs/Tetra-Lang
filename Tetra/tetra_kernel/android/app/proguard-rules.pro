@@ -1,0 +1,4 @@
+-keep class io.tetrakernel.NativeBridge { *; }
+-keepclassmembers class io.tetrakernel.NativeBridge { *; }
+-keep class io.tetrakernel.DaemonService { *; }
+-keep class io.tetrakernel.MainActivity { *; }

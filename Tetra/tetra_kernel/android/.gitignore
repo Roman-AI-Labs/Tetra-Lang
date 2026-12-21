@@ -1,0 +1,15 @@
+# Android / Gradle build artifacts
+.gradle/
+build/
+app/build/
+app/.cxx/
+.cxx/
+local.properties
+*.iml
+
+# Generated APKs (the curated release artifact lives in dist/ and is force-added)
+app/build/outputs/
+
+# The shipped APK in dist/ is committed despite the root dist/ ignore
+!dist/
+!dist/tetrakernel.apk

@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#0a0a14"
+    android:padding="12dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="8dp">
+        <ImageView
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:src="@mipmap/ic_tetrakernel"
+            android:contentDescription="TetraKernel icon" />
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:paddingStart="12dp">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="TETRAKERNEL"
+                android:textColor="#00d266"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:fontFamily="monospace" />
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="ARM64 Performance Layer"
+                android:textColor="#888888"
+                android:textSize="11sp"
+                android:fontFamily="monospace" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center"
+            android:layout_marginEnd="4dp">
+            <View
+                android:id="@+id/status_indicator"
+                android:layout_width="12dp"
+                android:layout_height="12dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/status_dot" />
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="ENABLED"
+                android:textColor="#00d266"
+                android:textSize="10sp"
+                android:fontFamily="monospace"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <View android:layout_width="match_parent" android:layout_height="1dp" android:background="#1a1a2e" android:layout_marginBottom="8dp" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="#050510"
+        android:padding="8dp"
+        android:scrollbars="vertical">
+        <TextView
+            android:id="@+id/terminal_view"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="#cccccc"
+            android:textSize="11sp"
+            android:fontFamily="monospace"
+            android:lineSpacingExtra="2dp"
+            android:text="Initializing...\n" />
+    </ScrollView>
+
+    <View android:layout_width="match_parent" android:layout_height="1dp" android:background="#1a1a2e" android:layout_marginTop="8dp" android:layout_marginBottom="8dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center">
+        <Button android:id="@+id/btn_toggle" android:layout_width="0dp" android:layout_height="40dp" android:layout_weight="1" android:layout_marginEnd="4dp"
+            android:text="Disable" android:textColor="#ffffff" android:textSize="11sp" android:fontFamily="monospace"
+            android:backgroundTint="#00994d" android:textAllCaps="false" />
+        <Button android:id="@+id/btn_benchmark" android:layout_width="0dp" android:layout_height="40dp" android:layout_weight="1" android:layout_marginStart="2dp" android:layout_marginEnd="2dp"
+            android:text="Benchmark" android:textColor="#ffffff" android:textSize="11sp" android:fontFamily="monospace"
+            android:backgroundTint="#1a1a3e" android:textAllCaps="false" />
+        <Button android:id="@+id/btn_daemon_toggle" android:layout_width="0dp" android:layout_height="40dp" android:layout_weight="1" android:layout_marginStart="2dp" android:layout_marginEnd="2dp"
+            android:text="Daemon" android:textColor="#ffffff" android:textSize="11sp" android:fontFamily="monospace"
+            android:backgroundTint="#1a1a3e" android:textAllCaps="false" />
+        <Button android:id="@+id/btn_run_benchmarks" android:layout_width="0dp" android:layout_height="40dp" android:layout_weight="1" android:layout_marginStart="4dp"
+            android:text="Full Suite" android:textColor="#ffffff" android:textSize="11sp" android:fontFamily="monospace"
+            android:backgroundTint="#1a1a3e" android:textAllCaps="false" />
+    </LinearLayout>
+
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp"
+        android:text="TetraKernel v0.1.0 - MIT License" android:textColor="#444444" android:textSize="9sp"
+        android:gravity="center" android:fontFamily="monospace" />
+</LinearLayout>

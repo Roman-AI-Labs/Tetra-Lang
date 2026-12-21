@@ -455,3 +455,65 @@ tetra_kernel/
 TetraKernel is MIT. See [`tetra_kernel/LICENSE`](tetra_kernel/LICENSE).
 
 ---
+
+
+## TetraKernel on Android — the same primitives, in your pocket
+
+`tetra_kernel/android/` is a full **Android port** of the TetraKernel runtime: the
+phase-scoped arena, zero-copy ring, memo cache, and batch SIMD transforms are
+rebuilt on native Android APIs (Bionic libc, `memfd_create` instead of
+`/dev/shm`, ARM **NEON** instead of AVX2) and exposed to a Kotlin UI over JNI.
+
+It ships as a single signed-ready APK (arm64-v8a, minSdk 26) with a terminal-style
+dashboard and an opt-in foreground daemon — no root, no syscall hooks, no system
+footprint. The kill-switch (`TK_DISABLE=1`) behaves exactly as it does on desktop.
+
+### Desktop — TetraDash
+
+The original desktop daemon (`adapter/tkd_daemon.py`, PyQt6) lives in the system
+tray, streams telemetry, and toggles every subsystem live.
+
+<p align="center">
+  <img src="tetra_kernel/screenshots/tetradash-desktop.png"
+       alt="TetraKernel desktop — TetraDash"
+       width="720">
+</p>
+
+### Android — TetraKernel app
+
+The Android build re-implements the same runtime for mobile and drives it from a
+touch UI: live status dot, enable/disable, single arena benchmark, full benchmark
+suite, and a one-tap foreground daemon.
+
+<p align="center">
+  <img src="tetra_kernel/screenshots/tetrakernel-android.jpeg"
+       alt="TetraKernel Android app"
+       height="640">
+</p>
+
+### Side by side
+
+| | Desktop (TetraDash) | Android (TetraKernel app) |
+|---|---|---|
+| **UI** | PyQt6 system tray + CLI | Kotlin terminal-style dashboard |
+| **Build** | `make all` (C + optional Rust) | Gradle + NDK r26b (`make ndk-build`) |
+| **SIMD** | AVX2 (runtime CPUID + scalar fallback) | ARM NEON (`-march=armv8-a+simd`) |
+| **IPC backing** | `/dev/shm` POSIX ring | `memfd_create` + `mmap` ring |
+| **Deliverable** | `libtetrakernel.so` + `tetrakernel-run` | `dist/tetrakernel.apk` (arm64-v8a) |
+| **Kill-switch** | `TK_DISABLE=1` | `TK_DISABLE=1` (identical contract) |
+
+Install the APK:
+
+```bash
+adb install -r tetra_kernel/android/dist/tetrakernel.apk
+```
+
+Build it from source (requires JDK 17 + Android SDK/NDK):
+
+```bash
+cd tetra_kernel/android
+./gradlew assembleDebug        # → app/build/outputs/apk/debug/app-debug.apk
+```
+
+Full port notes, native adaptation details, and platform caveats live in
+[`tetra_kernel/android/README-ANDROID.md`](tetra_kernel/android/README-ANDROID.md).
