@@ -1,7 +1,0 @@
-// Hello World in Tetra
-// Demonstrates basic function generation with phase annotations.
-
-fn main_fn() -> String {
-    return "Hello, world!";
-}
-
