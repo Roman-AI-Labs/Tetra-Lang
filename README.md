@@ -474,8 +474,8 @@ The original desktop daemon (`adapter/tkd_daemon.py`, PyQt6) lives in the system
 tray, streams telemetry, and toggles every subsystem live.
 
 <p align="center">
-  <img src="tetra_kernel/screenshots/tetradash-desktop.png"
-       alt="TetraKernel desktop — TetraDash"
+  <img src="tetradash.png"
+       alt="Tetra Kernel Desktop"
        width="720">
 </p>
 
@@ -486,8 +486,8 @@ touch UI: live status dot, enable/disable, single arena benchmark, full benchmar
 suite, and a one-tap foreground daemon.
 
 <p align="center">
-  <img src="tetra_kernel/screenshots/tetrakernel-android.jpeg"
-       alt="TetraKernel Android app"
+  <img src="tetrakernel.jpeg"
+       alt="Tetra Kernel Android"
        height="640">
 </p>
 
