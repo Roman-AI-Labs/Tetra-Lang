@@ -1,0 +1,68 @@
+// 4D Memory Model Demonstration
+// This example showcases the phase memory management features
+
+module phase_memory_demo;
+
+import std::memory::{PhaseMemoryManager, allocate_in_phase, create_shared_region};
+import std::phase::{Phase};
+
+// Demonstrate phase-local allocation
+fn demo_phase_local_alloc() -> Result<(), Error> {
+    // Allocate memory in Phase 0
+    let data_phase_0 = allocate_in_phase(Phase(0), 1024)?;
+    
+    // Allocate memory in Phase 1
+    let data_phase_1 = allocate_in_phase(Phase(1), 2048)?;
+    
+    // These allocations are independent and isolated
+    Ok(())
+}
+
+// Demonstrate shared memory regions
+fn demo_shared_memory() -> Result<(), Error> {
+    // Create a shared region accessible from Phases 0, 1, and 2
+    let shared_region = create_shared_region([Phase(0), Phase(1), Phase(2)], 4096)?;
+    
+    // Write data in Phase 0
+    write_to_shared(shared_region, "Data from Phase 0");
+    
+    // Read data in Phase 1 (would be accessible)
+    let read_data = read_from_shared(shared_region);
+    
+    Ok(())
+}
+
+// Helper function to write to shared memory
+fn write_to_shared(region: SharedMemoryRegion, data: &str) {
+    // Implementation would write to the shared region
+    // This demonstrates inter-phase data sharing
+}
+
+// Helper function to read from shared memory
+fn read_from_shared(region: SharedMemoryRegion) -> String {
+    // Implementation would read from the shared region
+    // This demonstrates inter-phase data access
+    return "Sample data";
+}
+
+// Demonstrate memory statistics
+fn demo_memory_stats() -> MemoryStats {
+    let manager = PhaseMemoryManager::new();
+    
+    // Perform some allocations
+    let _ = allocate_in_phase(Phase(0), 100);
+    let _ = allocate_in_phase(Phase(1), 200);
+    
+    // Get overall statistics
+    return manager.get_overall_stats();
+}
+
+// Entry point for the memory demo
+fn main() -> Result<(), Error> {
+    demo_phase_local_alloc()?;
+    demo_shared_memory()?;
+    let stats = demo_memory_stats();
+    
+    println("Memory demo completed with stats: {:?}", stats);
+    Ok(())
+}

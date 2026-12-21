@@ -1,0 +1,193 @@
+// relay_mesh.tetra — 4D Phase-Relay & Congestion Mesh frame emitter.
+// All 4D math, GA rotor checks, phase transitions, and relay state run here.
+// Host script (benchmarks/relay.sh) only unpacks u64 stream and renders.
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m: u64 = x;
+    let mut out: f64 = 0.0;
+    let mut bit: f64 = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) {
+            out = out + bit;
+            m = m - ib;
+        }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn f2u(x: f64) -> u64 {
+    let mut m: f64 = x;
+    let mut out: u64 = 0;
+    let mut bit: u64 = 1;
+    let mut fb: f64 = 1.0;
+    while (bit <= 9007199254740992) {
+        if (m >= fb) {
+            out = out + bit;
+            m = m - fb;
+        }
+        bit = bit * 2;
+        fb = fb * 2.0;
+    }
+    return out;
+}
+
+fn wrap_pi(a: f64) -> f64 {
+    let two_pi: f64 = 6.283185307179586;
+    let pi: f64 = 3.141592653589793;
+    let mut v: f64 = a;
+    while (v > pi) {
+        v = v - two_pi;
+    }
+    while (v < (0.0 - pi)) {
+        v = v + two_pi;
+    }
+    return v;
+}
+
+fn tsin(a: f64) -> f64 {
+    let x: f64 = wrap_pi(a);
+    let x2: f64 = x * x;
+    let x3: f64 = x2 * x;
+    let x5: f64 = x3 * x2;
+    let x7: f64 = x5 * x2;
+    return x - (x3 / 6.0) + (x5 / 120.0) - (x7 / 5040.0);
+}
+
+fn tcos(a: f64) -> f64 {
+    let x: f64 = wrap_pi(a);
+    let x2: f64 = x * x;
+    let x4: f64 = x2 * x2;
+    let x6: f64 = x4 * x2;
+    return 1.0 - (x2 / 2.0) + (x4 / 24.0) - (x6 / 720.0);
+}
+
+fn clamp_coord(v: f64) -> u64 {
+    let scaled: f64 = (v + 1.0) * 99.5;
+    if (scaled <= 0.0) {
+        return 0;
+    }
+    if (scaled >= 199.0) {
+        return 199;
+    }
+    return f2u(scaled);
+}
+
+// 16 hypercube/mesh nodes with congestion-modulated 4D rotation & projection.
+fn emit_mesh_frame(tick: u64) {
+    let phase_id: u64 = (tick / 4) % 4;
+    let prev_phase: u64 = phase_transition(phase_id);
+    let seq: u64 = phase_read(10) + 1;
+    phase_write(10, seq);
+
+    // Relay telemetry: congestion spikes periodically, driving hop count & retry fold.
+    let cong: u64 = ((tick * 3 + (seq % 5)) % 8);
+    let hops: u64 = 1 + ((cong + (tick % 4)) % 6);
+    let key: u64 = (tick % 89) + 1;
+
+    let payload_f: f64 = 10.0 + u64_to_f64((seq * 17 + cong * 31) % 256);
+    let folded: u64 = fold_scalar(payload_f, key);
+    let obs: f64 = folded_observe(folded);
+    let unfolded: f64 = unfold_scalar(folded, key);
+    let mut fold_ok: u64 = 1;
+    let diff: f64 = unfolded - payload_f;
+    if (diff > 0.001) {
+        fold_ok = 0;
+    }
+    if (diff < (0.0 - 0.001)) {
+        fold_ok = 0;
+    }
+
+    // GA rotor check tying relay congestion & phase into a scalar weight.
+    let tf: f64 = u64_to_f64(tick);
+    let cf: f64 = u64_to_f64(cong);
+    let half_ang: f64 = (tf * 0.11 + cf * 0.19) * 0.5;
+    let r_s = multivector(0.0, 0.0, 0.0, 0.0, tcos(half_ang));
+    let r_b = multivector(tsin(half_ang), obs * 0.25, 0.0, 0.0, 0.0);
+    let rotor = geo_product(r_s, r_b);
+    let spun = geo_product(rotor, mv_reverse(rotor));
+    let ga_val: u64 = f2u(mv_project_scalar(spun) * 16.0) % 16;
+
+    // 4D rotation angles modulated by congestion & hop count.
+    let axw: f64 = tf * 0.09 + cf * 0.14;
+    let azw: f64 = tf * 0.06 - u64_to_f64(hops) * 0.08;
+    let ayw: f64 = tf * 0.04 + obs * 0.20;
+    let cxw: f64 = tcos(axw);
+    let sxw: f64 = tsin(axw);
+    let czw: f64 = tcos(azw);
+    let szw: f64 = tsin(azw);
+    let cyw: f64 = tcos(ayw);
+    let syw: f64 = tsin(ayw);
+
+    // Frame header marker (matches >= 144016 protocol).
+    emit_u64(144016 + phase_id * 4 + (tick % 4));
+
+    let mut idx: u64 = 0;
+    while (idx < 16) {
+        let mut bx: f64 = 0.0 - 0.65;
+        if (((idx / 1) % 2) == 1) { bx = 0.65; }
+        let mut by: f64 = 0.0 - 0.65;
+        if (((idx / 2) % 2) == 1) { by = 0.65; }
+        let mut bz: f64 = 0.0 - 0.65;
+        if (((idx / 4) % 2) == 1) { bz = 0.65; }
+        let mut bw: f64 = 0.0 - 0.65;
+        if (((idx / 8) % 2) == 1) { bw = 0.65; }
+
+        // Congestion warps outer/inner shell tension slightly.
+        let warp: f64 = 1.0 + (cf * 0.03);
+        bx = bx * warp;
+        by = by * warp;
+
+        let nx1: f64 = bx * cxw - bw * sxw;
+        let nw1: f64 = bx * sxw + bw * cxw;
+        bx = nx1;
+        bw = nw1;
+
+        let nz1: f64 = bz * czw - bw * szw;
+        let nw2: f64 = bz * szw + bw * czw;
+        bz = nz1;
+        bw = nw2;
+
+        let ny1: f64 = by * cyw - bw * syw;
+        let nw3: f64 = by * syw + bw * cyw;
+        by = ny1;
+        bw = nw3;
+
+        let w_denom: f64 = 2.6 - bw;
+        let w_scale: f64 = 1.6 / w_denom;
+        let x3: f64 = bx * w_scale;
+        let y3: f64 = by * w_scale;
+        let z3: f64 = bz * w_scale;
+
+        let z_denom: f64 = 3.2 - z3;
+        let z_scale: f64 = 1.7 / z_denom;
+        let px: u64 = clamp_coord(x3 * z_scale);
+        let py: u64 = clamp_coord(y3 * z_scale);
+
+        let lane_col: u64 = (idx + cong + phase_id) % 4;
+        let z_bucket: u64 = clamp_coord(z3) % 8;
+        let edge_word: u64 = z_bucket * 32768 + lane_col * 4096 + idx * 16 + prev_phase;
+
+        emit_u64(px * 200 + py);
+        emit_u64(edge_word);
+
+        idx = idx + 1;
+    }
+
+    // Telemetry word: seq(0..15) | hops(16..127) | cong(128..2047) | ga_val/fold_ok(2048..)
+    let telem: u64 = (seq % 16) + (hops * 16) + (cong * 128) + ((ga_val % 8) * 2048) + (fold_ok * 16384);
+    emit_u64(telem);
+    emit_u64(9000);
+}
+
+fn main_fn() -> u64 {
+    let mut tick: u64 = 0;
+    while (tick < 120) {
+        emit_mesh_frame(tick);
+        tick = tick + 1;
+    }
+    phase_transition(0);
+    return 0;
+}

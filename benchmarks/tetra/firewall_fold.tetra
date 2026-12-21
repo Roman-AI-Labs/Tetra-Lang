@@ -1,0 +1,205 @@
+// ============================================================================
+// firewall_fold.tetra — EXPERIMENTAL phase-opacity demo (research PoC only)
+// ============================================================================
+//
+// WHAT THIS IS
+// ------------
+// A LANGUAGE-LEVEL demonstration of Tetra's phase/fold primitives, running
+// entirely inside the Tetra sandbox (the self-contained, thread-local phase
+// runtime that tetra_c emits inline into the generated Rust). It illustrates
+// the "folded firewall crossing" idea:
+//
+//   1. A payload exists in PHASE A (here, phase 7).
+//   2. We FOLD it with a shared key into an opaque, phase-local form.
+//   3. The only thing crossing the "wire" is the folded PROJECTION — bits
+//      decorrelated from the payload that look like noise to a 3D observer.
+//   4. The folded handle also sits in PHASE-LOCAL memory, which reads as 0
+//      (invisible) from any other phase — that phase boundary is the
+//      sandbox "firewall" in this demo.
+//   5. A receiver UNFOLDS with the same key. Per the runtime semantics, the
+//      fold is keyed by BOTH the key and the phase it was folded in, so an
+//      unfold attempt in the WRONG phase yields garbage, and only the keyed
+//      phase recovers the payload exactly.
+//
+// WHAT THIS IS NOT
+// ----------------
+// This is a proof-of-concept about PHASE-BASED OPACITY OF DATA. It is NOT a
+// firewall bypass, network-evasion technique, or cryptographic scheme. There
+// is NO socket, packet, or network code of any kind here: the "firewall" is
+// the phase boundary inside the Tetra runtime, and the "wire" is plain stdout
+// via emit_u64. Do not interpret this as a claim of real-world firewall
+// traversal, and do not use it as one.
+//
+// CONSTRAINT NOTES (see LLM_Guide.md sec 2 / sec 4)
+// -------------------------------------------------
+// Uses ONLY the verified self-contained builtins:
+//   phase_get / phase_transition / phase_write / phase_read  (phase runtime)
+//   fold_scalar / unfold_scalar / folded_observe             (scalar fold)
+//   multivector / fold_mv / unfold_mv / mv_project_scalar    (MV carrier fold)
+//   emit_u64                                                 (only output)
+// No import, no println!, no arrays, no struct literals, no for, no `as` cast.
+// u64<->f64 conversions use the power-of-two rebuild helpers below.
+
+// ---- f64 (non-negative, integral, < 2^53) -> u64 (exact, no `as` cast) ----
+// Tetra has no cast or bit-shift, so rebuild the integer by DESCENDING greedy
+// subtraction of powers of two (exact; the ascending-subtract benchmark idiom
+// is only for hash-mixing, not faithful integer display).
+fn f2u(x: f64) -> u64 {
+    // Find the highest set bit: topf = 2^top, top = bit index.
+    let mut topf = 1.0;
+    let mut top: u64 = 0;
+    while (topf * 2.0 <= x) {
+        topf = topf * 2.0;
+        top = top + 1;
+    }
+    // Walk a u64 power (pku) up to 2^top in lockstep with topf (no bit-shift).
+    let mut pku: u64 = 1;
+    let mut i: u64 = 0;
+    while (i < top) { pku = pku * 2; i = i + 1; }
+    // Descend from 2^top to 2^0, greedily subtracting and setting each bit.
+    // Counter counts the remaining steps (top+1) so the loop terminates.
+    let mut out: u64 = 0;
+    let mut rem = x;
+    let mut pk = topf;          // f64 power 2^k, starts at 2^top
+    let mut steps: u64 = top + 1;
+    while (steps > 0) {
+        if (rem >= pk) { out = out + pku; rem = rem - pk; }
+        pk = pk / 2.0;
+        pku = pku / 2;
+        steps = steps - 1;
+    }
+    return out;
+}
+
+// ---- u64 (< 2^53) -> f64 (power-of-two rebuild, no cast) --------------------
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;   // 2^53
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) { out = out + bit; m = m - ib; }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+// ---- |x| for f64 (no abs builtin) -------------------------------------------
+fn iabs(v: f64) -> f64 {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+// ============================================================================
+// Demo driver.
+//
+// OUTPUT PROTOCOL: every line is `tag * 1000000 + value`
+//   decode: tag = line / 1000000, value = line % 1000000
+//
+//   tag 1 : phase banner           value = current phase id
+//   tag 2 : original payload       value = 84 ('T'), sender side only
+//   tag 3 : folded handle sample   value = folded bits mod 1e6 (opaque)
+//   tag 4 : 3D projection          value = noise-like view in [0, 999999]
+//   tag 5 : phase-local read       value = stored handle, read in SAME phase
+//   tag 6 : phase-local read       value = 0 => INVISIBLE from phase 3
+//   tag 7 : wrong-phase unfold     value = garbage payload attempt (phase 3)
+//   tag 8 : correct unfold         value = recovered payload (should be 84)
+//   tag 9 : scalar verify          value = 1 iff unfolded == original
+//   tag 10: folded-MV projection   value = noise-like scalar sample mod 1e6
+//   tag 11: MV verify              value = 1 iff MV scalar part recovered
+//   sentinel 99999999              end of demo
+// ============================================================================
+fn main_fn() -> u64 {
+    // Shared fold key: both sides must agree on it (like a pre-shared secret).
+    let key: u64 = 419;
+
+    // The payload: one "byte" of a message, modelled as its codepoint.
+    // 'T' = 84. Kept as u64, viewed as f64 for the scalar fold builtin.
+    let payload: u64 = 84;
+    let payload_f = u64_to_f64(payload);
+
+    // ---------------- PHASE A (7): fold ------------------------------------
+    phase_transition(7);
+    emit_u64(1000000 + phase_get());        // tag 1: now in phase 7
+    emit_u64(2000000 + payload);            // tag 2: original payload (sender)
+
+    // fold_scalar: payload bits XOR mix64(key ^ mix64(current_phase=7)).
+    // The folded form's bits are decorrelated from the payload.
+    let folded = fold_scalar(payload_f, key);
+
+    // tag 3: what actually "crosses the boundary" - the opaque folded handle.
+    emit_u64(3000000 + (folded % 1000000));
+
+    // tag 4: the 3D PROJECTION a 3D observer / firewall would see: a
+    // de-correlated float in [1,2). Rescaled to [0, 999999] for the protocol.
+    // It is deliberately UNLIKE the payload 84.
+    let observed = folded_observe(folded);
+    emit_u64(4000000 + f2u((observed - 1.0) * 1000000.0));
+
+    // Phase-local store: stash the folded handle in slot 0 under CURRENT
+    // phase (7). Readable ONLY while the current phase is 7.
+    phase_write(0, folded % 1000000);
+    emit_u64(5000000 + phase_read(0));      // tag 5: visible here (phase 7)
+
+    // ---------------- "WIRE": only folded handle + noise cross -------------
+    // No plaintext crosses a boundary that any other phase could observe;
+    // phase-local memory is not visible to other phases.
+
+    // ---------------- PHASE B (3): observer / receiver arrival -------------
+    phase_transition(3);
+    emit_u64(1000000 + phase_get());        // tag 1: now in phase 3
+
+    // tag 6: a phase-3 reader sees NOTHING in the phase-local store -
+    // phase_read returns 0 on phase mismatch. This IS the firewall boundary.
+    emit_u64(6000000 + phase_read(0));      // -> 6000000 (0 = invisible)
+
+    // tag 7: even if phase 3 somehow had the folded handle AND the key,
+    // unfolding in the WRONG phase yields garbage (fold is phase-keyed).
+    let wrong = unfold_scalar(folded, key);
+    emit_u64(7000000 + (f2u(iabs(wrong)) % 1000000));
+    let mut wrong_ok: u64 = 0;
+    if (f2u(iabs(wrong)) == payload) { wrong_ok = 1; }
+    // wrong_ok stays 0: wrong-phase unfold does NOT recover the payload.
+
+    // ---------------- return to keyed phase: correct unfold ----------------
+    phase_transition(7);
+    emit_u64(1000000 + phase_get());        // tag 1: back in phase 7
+
+    // Unfold with the SAME key in the SAME phase => exact bit-level recovery
+    // (XOR mixing is its own inverse).
+    let unfolded = unfold_scalar(folded, key);
+    emit_u64(8000000 + f2u(unfolded));      // tag 8: recovered payload (84)
+
+    // tag 9: verify bit-exact round-trip.
+    let mut ok: u64 = 0;
+    if (unfolded == payload_f) { ok = 1; }
+    emit_u64(9000000 + ok);                 // -> 9000001 (1 = recovered)
+
+    // ---------------- MultiVector carrier (same idea, grade-split) ---------
+    // Fold the payload inside a Cl(4,0) multivector. The 3D-observable part
+    // (scalar + vector) is de-correlated; fold is keyed into the phase-local
+    // higher grades, so the projection a 3D observer sees is noise-like.
+    let mv = multivector(0.0, 0.0, 0.0, 0.0, payload_f);  // scalar part = payload
+    let keyf = u64_to_f64(key);
+    let fmv = fold_mv(mv, keyf);
+
+    // tag 10: what the folded MV's observable scalar looks like (noise-like).
+    let mv_proj = mv_project_scalar(fmv);
+    emit_u64(10000000 + (f2u(iabs(mv_proj)) % 1000000));
+
+    // Unfold and confirm the scalar part returns to the payload.
+    let rmv = unfold_mv(fmv, keyf);
+    let mut mv_ok: u64 = 0;
+    if (mv_project_scalar(rmv) == payload_f) { mv_ok = 1; }
+    emit_u64(11000000 + mv_ok);             // tag 11: -> 11000001 (1 = ok)
+
+    // ---------------- teardown ---------------------------------------------
+    phase_transition(0);                    // back to base phase
+    emit_u64(99999999);                     // end-of-demo sentinel
+
+    // Return 1 only if both round-trips recovered the payload AND the
+    // wrong-phase attempt failed to (i.e. opacity held).
+    if (ok == 1 && mv_ok == 1 && wrong_ok == 0) { return 1; }
+    return 0;
+}

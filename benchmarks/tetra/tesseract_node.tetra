@@ -1,0 +1,240 @@
+// tesseract_node.tetra — 4D Tesseract Node
+//
+// A node that runs a 4D tesseract simulation inside the Tetra language itself
+// and streams structured frame data over stdout for benchmarks/node.sh to
+// render into an ANSI/Braille/ASCII terminal frame.
+//
+//   * Geometry   : 16 tesseract vertices (±1,±1,±1,±1); the 32 edges are the
+//                  pairs of vertices whose indices differ in exactly one bit.
+//   * Rotations  : analytic plane rotations in the 4D XW, ZW, YW planes plus
+//                  the 3D XY and XZ planes — five simultaneous rotations. A
+//                  geometric-algebra rotor (Cl(4,0) multivector built with the
+//                  compiler's self-contained MultiVector carrier) is applied to
+//                  a vertex each frame as a genuine rotor sandwich product.
+//   * Projection : perspective w-divide 4D->3D, then perspective 3D->2D screen
+//                  coordinates.
+//   * Node state : a two-state phase machine (rest <-> active) and phase-local
+//                  memory stats are advanced each frame, with a folded+observed
+//                  relay beacon driving the hop count.
+//
+// Tetra has no strings/formatting/ANSI and no arrays, so the node emits one
+// unsigned integer per line (emit_u64 — the language's only output channel).
+// The shell harness maps these into terminal cells (it does no 4D math).
+//
+// Protocol per frame:
+//   144016 + phase*4 + tick%4           frame-start marker (9001 << 4)
+//   then 16 vertex pairs:
+//     x*200 + y                         screen coord (span 200)
+//     dx<<15 | color<<12 | z<<4 | plane edge/telemetry bits
+//   <telemetry word>                    cycles | hops | entropy | congestion
+//   9000                                end-of-frame
+//
+// Frames repeat in a long stream; the harness reads one frame (|--once|) or
+// paces them at its --fps budget, stopping at the end-of-frame marker.
+
+// ─── Numeric helpers (no casts; f64 -> u64 via power-of-two rebuild) ────────
+
+fn iabs(v: f64) -> f64 {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+fn f2u(x: f64) -> u64 {
+    let mut m = x;
+    let mut out: u64 = 0;
+    let mut bit = 1.0;
+    let mut ib: u64 = 1;
+    while (ib <= 9007199254740992) {
+        if (m >= bit) { out = out + ib; m = m - bit; }
+        bit = bit * 2.0;
+        ib = ib * 2;
+    }
+    return out;
+}
+
+fn f2u_mag(x: f64) -> u64 { return f2u(iabs(x)); }
+
+// Reduce an angle into [-pi, pi] so the Taylor series converge quickly.
+fn wrap_pi(x: f64) -> f64 {
+    let PI = 3.141592653589793;
+    let TAU = 6.283185307179586;
+    let mut r = x % TAU;
+    if (r > PI) { r = r - TAU; }
+    if (r < (0.0 - PI)) { r = r + TAU; }
+    return r;
+}
+
+fn tsin(x: f64) -> f64 {
+    let r = wrap_pi(x);
+    let x2 = r * r;
+    return r - (r * x2 / 6.0) + (r * x2 * x2 / 120.0) - (r * x2 * x2 * x2 / 5040.0);
+}
+
+fn tcos(x: f64) -> f64 {
+    let r = wrap_pi(x);
+    let x2 = r * r;
+    return 1.0 - (x2 / 2.0) + (x2 * x2 / 24.0) - (x2 * x2 * x2 / 720.0) + (x2 * x2 * x2 * x2 / 40320.0);
+}
+
+// Scale a screen coordinate in ~[-1.6, 1.6] into [0, 199].
+fn scale01(v: f64) -> u64 {
+    let r = ((v + 1.6) / 3.2) * 200.0 + 0.5;
+    if (r <= 0.0) { return 0; }
+    if (r >= 200.0) { return 199; }
+    return f2u(r);
+}
+
+// ─── Tesseract vertices ────────────────────────────────────────────────────
+
+// Coordinate `comp` of vertex `i` is ±1 from bit `comp` of i (i in [0,16)).
+fn vtx_comp(i: u64, comp: u64) -> f64 {
+    let mut b = i;
+    let mut sh = comp;
+    while (sh > 0) { b = b / 2; sh = sh - 1; }
+    if ((b % 2) == 1) { return 1.0; }
+    return 0.0 - 1.0;
+}
+
+// ─── Node state / phase ticks ──────────────────────────────────────────────
+
+// Advance the rest<->active phase machine; returns the active phase id.
+fn node_state_tick(tick: u64) -> u64 {
+    let cur = phase_get();
+    let state = phase_read(0);
+    if (state == 0) {
+        if ((tick % 2) == 0) { phase_transition(2); }
+        phase_write(0, 1);
+        return cur;
+    }
+    phase_transition(0);
+    phase_write(0, 0);
+    return 2;
+}
+
+// Per-frame stats word (cycles | hops | entropy | congestion) built from
+// phase-local memory and a folded+observed relay beacon.
+fn node_stats_tick(tick: u64) -> u64 {
+    let cycles = phase_read(1) + 1;
+    phase_write(1, cycles);
+    let key = (tick % 89) + 1;
+    let folded = fold_scalar(cycles, key);
+    let hops = 1 + (f2u(folded_observe(folded) * 13.0) % 6);
+    phase_write(2, hops);
+    let mut entropy = phase_read(3) + (hops * 3) + (tick % 5);
+    if (entropy > 100) { entropy = 1; }
+    phase_write(3, entropy);
+    let congestion = (hops + entropy) % 8;
+    return (cycles % 16) + (hops * 16) + ((entropy % 16) * 128) + (congestion * 2048);
+}
+
+// ─── Frame assembly ────────────────────────────────────────────────────────
+
+fn emit_frame(tick: u64, axw: f64, azw: f64, ayw: f64, axy: f64, axz: f64, phase: u64, tele: u64) {
+    // Frame-start marker.
+    emit_u64(144016 + phase * 4 + (tick % 4));
+
+    // Geometric-algebra rotor in the XW plane, R = cos(h) + sin(h) e1e4,
+    // applied to a vertex as R v R~ (genuine Cl(4,0) sandwich product).
+    let h = axw * 0.5;
+    let rscal = multivector(0.0, 0.0, 0.0, 0.0, tcos(h));
+    let rbive = multivector(tsin(h), 0.0, 0.0, 0.0, 0.0);
+    let rotor = geo_product(rscal, rbive);
+    let spun = geo_product(rotor, multivector(1.0, 1.0, 1.0, 1.0, 0.0));
+    let restored = geo_product(spun, mv_reverse(rotor));
+    // Fold the rotor's observable scalar into the color spread to keep GA live.
+    let ga_term = f2u_mag(mv_project_scalar(restored) * 97.0);
+
+    // Frame-wide cos/sin for the five rotation planes.
+    let cxw = tcos(axw); let sxw = tsin(axw);
+    let czw = tcos(azw); let szw = tsin(azw);
+    let cyw = tcos(ayw); let syw = tsin(ayw);
+    let cxy = tcos(axy); let sxy = tsin(axy);
+    let cxz = tcos(axz); let sxz = tsin(axz);
+
+    // Emit all 16 vertices.
+    let mut i: u64 = 0;
+    while (i < 16) {
+        // Forward transform: XW, ZW, YW, XY, XZ then two perspective divides.
+        let mut x = vtx_comp(i, 0);
+        let mut y = vtx_comp(i, 1);
+        let mut z = vtx_comp(i, 2);
+        let mut w = vtx_comp(i, 3);
+        let nx1 = x * cxw - w * sxw; let nw1 = x * sxw + w * cxw; x = nx1; w = nw1;
+        let nz1 = z * czw - w * szw; let nw2 = z * szw + w * czw; z = nz1; w = nw2;
+        let ny1 = y * cyw - w * syw; let nw3 = y * syw + w * cyw; y = ny1; w = nw3;
+        let nx2 = x * cxy - y * sxy; let ny2 = x * sxy + y * cxy; x = nx2; y = ny2;
+        let nx3 = x * cxz - z * sxz; let nz3 = x * sxz + z * cxz; x = nx3; z = nz3;
+        let wper = 2.5 / (2.5 - w);
+        let x3 = x * wper; let y3 = y * wper; let z3 = z * wper;
+        let zper = 3.0 / (3.0 - z3);
+        let xp = scale01(x3 * zper);
+        let yp = scale01(y3 * zper);
+        emit_u64(xp * 200 + yp);
+
+        // Edge telemetry vs. the next-index vertex: signed dx, color, z-depth,
+        // and the rotation-plane family of the connecting edge.
+        let mut nx = i + 1;
+        if (nx > 15) { nx = 0; }
+        let mut qx = vtx_comp(nx, 0);
+        let mut qy = vtx_comp(nx, 1);
+        let mut qz = vtx_comp(nx, 2);
+        let mut qw = vtx_comp(nx, 3);
+        let a1 = qx * cxw - qw * sxw; let b1 = qx * sxw + qw * cxw; qx = a1; qw = b1;
+        let c1 = qz * czw - qw * szw; let d1 = qz * szw + qw * czw; qz = c1; qw = d1;
+        let e1 = qy * cyw - qw * syw; let f1 = qy * syw + qw * cyw; qy = e1; qw = f1;
+        let g1 = qx * cxy - qy * sxy; let h1 = qx * sxy + qy * cxy; qx = g1; qy = h1;
+        let k1 = qx * cxz - qz * sxz; let l1 = qx * sxz + qz * cxz; qx = k1; qz = l1;
+        let qwp = 2.5 / (2.5 - qw);
+        let qz3 = qz * qwp;
+        let qzp = 3.0 / (3.0 - qz3);
+        let xp2 = scale01(qx * qwp * qzp);
+        // signed screen-x delta, biased then taken mod 16 for the word
+        let mut dx = 512;
+        if (xp >= xp2) { dx = 512 + (xp - xp2); } else { dx = 512 - (xp2 - xp); }
+        dx = dx % 16;
+        // z-depth of the neighbour into [0,255]
+        let z8 = scale01(qz3 * qzp);
+        // plane family from the differing axis bit between i and nx
+        let mut diff = i - nx;
+        if (nx > i) { diff = nx - i; }
+        let mut plane = 1;                 // W axis default
+        if (diff == 1) { plane = 2; }
+        if (diff == 2) { plane = 3; }
+        if (diff == 4) { plane = 4; }
+        let color = (i + tick + ga_term) % 4;
+        // zword = dx(4b <<15) | color(2b <<12) | z(8b <<4) | plane(4b)
+        emit_u64(dx * 32768 + color * 4096 + z8 * 16 + plane);
+        i = i + 1;
+    }
+
+    emit_u64(tele);
+    emit_u64(9000);
+}
+
+// ─── Entry point ───────────────────────────────────────────────────────────
+
+fn main_fn() -> u64 {
+    // Long frame stream; the harness clips at --once / its --fps budget.
+    let steps: u64 = 3600;
+
+    let mut axw = 0.0;
+    let mut azw = 0.0;
+    let mut ayw = 0.0;
+    let mut axy = 0.0;
+    let mut axz = 0.0;
+
+    let mut tick: u64 = 0;
+    while (tick < steps) {
+        axw = axw + 0.030;
+        azw = azw + 0.021;
+        ayw = ayw + 0.017;
+        axy = axy + 0.027;
+        axz = axz + 0.023;
+
+        let phase = node_state_tick(tick);
+        let tele = node_stats_tick(tick);
+        emit_frame(tick, axw, azw, ayw, axy, axz, phase, tele);
+        tick = tick + 1;
+    }
+    return 0;
+}

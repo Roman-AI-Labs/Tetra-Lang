@@ -1,0 +1,10 @@
+// Tetra HTTP Server - Main server definition
+phase http_server {
+    import "routes.tetra";
+    
+    fn main() -> i32 {
+        let server = HttpServer::new("0.0.0.0", 8080);
+        server.listen();
+        return 0;
+    }
+}

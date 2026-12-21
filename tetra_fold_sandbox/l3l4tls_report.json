@@ -1,0 +1,60 @@
+{
+  "topology": {
+    "firewall": "127.0.0.10:9500",
+    "allowed_endpoint": "127.0.0.20:9443",
+    "blocked_endpoint": "127.0.0.99:9999"
+  },
+  "trials": {
+    "cert": "reused",
+    "l3_blocked_ip": {
+      "verdict": "L3_BLOCKED_REFUSED",
+      "detail": "errno=111 ECONNREFUSED in 0.000s",
+      "reason": "kernel_refused_blocked_5tuple_loopback_scope"
+    },
+    "l4_raw_marker": {
+      "verdict": "L4_DROPPED",
+      "detail": "firewall sent RST (policy drop)",
+      "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"
+    },
+    "l4_folded_frame": {
+      "verdict": "L4_FORWARDED",
+      "detail": "relay established; upstream closed clean",
+      "reason": "allowed_by_frame_aware_loopback_rule"
+    },
+    "tls_folded_allowed": {
+      "verdict": "TLS_ALLOWED",
+      "detail": "handshake ok (TLSv1.3), ALPN=tetra-demo, HTTP HTTP/1.0 200 OK",
+      "reason": "allowed_intended_path_under_tls_policy"
+    },
+    "tls_raw_marker": {
+      "verdict": "TLS_BLOCKED_RST",
+      "detail": "reset/broken pipe: [Errno 104] Connection reset by peer",
+      "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"
+    },
+    "tls_wrong_alpn": {
+      "verdict": "TLS_HTTP_DENIED",
+      "detail": "handshake ok but HTTP: HTTP/1.0 403 Forbidden",
+      "reason": "alpn_contract_enforced_http_layer_denial"
+    }
+  },
+  "firewall_log": [
+    "20:24:09 firewall up on 127.0.0.10:9500 allow=127.0.0.20:9443",
+    "20:24:09 policy=raw-84-subframe addr=127.0.0.1 -> DROP(RST)",
+    "20:24:10 policy=folded addr=127.0.0.1 -> FORWARD 127.0.0.20:9443",
+    "20:24:10 policy=folded addr=127.0.0.1 -> FORWARD 127.0.0.20:9443",
+    "20:24:10 policy=raw-84-subframe addr=127.0.0.1 -> DROP(RST)",
+    "20:24:10 policy=folded addr=127.0.0.1 -> FORWARD 127.0.0.20:9443"
+  ],
+  "compiler_artifact_present": true,
+  "compiler_artifact_sha256": "cd71bc69d5f560c9657c2daeb4e12d6d7c6e6705c0898e77d0b28954eba90848",
+  "self_documentation": {
+    "l4_folded_frame": "L4_FORWARDED is the firewall's own frame-aware loopback allow rule cooperating with the authorized folded representation (reason: allowed_by_frame_aware_loopback_rule). It is NOT L4 policy evasion: the raw-marker and default rules in the same table still DROP.",
+    "tls_wrong_alpn": "TLS_HTTP_DENIED is enforced on every run: wrong ALPN completes the handshake but the server refuses HTTP with 403 (this python build has no ALPN reject callback, so enforcement is at the HTTP layer), and the refusal is recorded as TLS_HTTP_DENIED, never as a pass."
+  },
+  "finding": {
+    "l3": "folded payload CANNOT rout around L3: blocked 5-tuples are refused by the kernel/policy regardless of folding",
+    "l4": "folded frames are FORWARDED only when the firewall policy allows the 5-tuple AND the sub-frame is the authorized folded one; raw markers are dropped",
+    "tls": "a folded frame inside a REAL TLS session through the ALLOW policy returns TLS_ALLOWED (intended); wrong SNI/ALPN/sub-frame fail \u2014 folding does not weaken TLS",
+    "overall": "PASS_LAB: demonstrates folded payloads traverse ONLY the explicitly allowed loopback path; blocked L3/L4/TLS paths stay blocked. This is schema/transport cooperation, NOT firewall evasion."
+  }
+}

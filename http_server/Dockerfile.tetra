@@ -1,0 +1,6 @@
+# Tetra HTTP Server - Docker-like container definition
+FROM tetra:base
+COPY server.tetra /app/
+COPY routes.tetra /app/
+EXPOSE 8080
+CMD ["tetra", "run", "server.tetra"]

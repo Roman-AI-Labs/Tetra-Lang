@@ -1,0 +1,174 @@
+// Utilities for 4D Operations Demo
+// Demonstrates the general utilities in Tetra
+
+module utilities_demo;
+
+import std::utilities::{ExecutionContext, TimeUtils, DataUtils, ConfigUtils, ErrorUtils, ConcurrentUtils, DebugUtils, MathUtils, ResourceUtils};
+import std::tetra_rt::{PhaseId, PhaseRange, Superposition};
+import std::memory::PhaseMemoryManager;
+
+struct@Phase(*) DemoData {
+    id: u32,
+    name: String,
+    values: Vec<f64>,
+}
+
+fn@Phase(0) demo_execution_context() -> Result<(), String> {
+    let phase = Phase(1);
+    let range = PhaseRange(Phase(0), Phase(5));
+    let mut context = ExecutionContext::new(phase, range);
+    
+    context.add_metadata("demo".to_string(), "execution_context".to_string());
+    context.add_metadata("version".to_string(), "1.0".to_string());
+    
+    println!("Execution context demo:");
+    println!("  Current phase: {:?}", context.current_phase);
+    println!("  Phase range: {:?}", context.phase_range);
+    println!("  Timestamp: {}", context.timestamp);
+    
+    if let Some(demo_meta) = context.get_metadata("demo") {
+        println!("  Demo metadata: {}", demo_meta);
+    }
+    
+    Ok(())
+}
+
+fn@Phase(0) demo_time_utils() -> Result<(), String> {
+    println!("\nTime utilities demo:");
+    
+    // Measure execution time
+    let (result, duration) = TimeUtils::measure_time(|| {
+        // Simulate some work
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        42
+    });
+    
+    println!("  Measured function returned: {} in {:?}", result, duration);
+    
+    Ok(())
+}
+
+fn@Phase(0) demo_data_utils() -> Result<(), String> {
+    let demo_data = DemoData {
+        id: 12345,
+        name: "Test Data".to_string(),
+        values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+    };
+    
+    println!("\nData utilities demo:");
+    
+    // Binary serialization
+    let serialized = DataUtils::serialize(&demo_data)?;
+    println!("  Serialized to {} bytes", serialized.len());
+    
+    let deserialized: DemoData = DataUtils::deserialize(&serialized)?;
+    println!("  Deserialized data ID: {}", deserialized.id);
+    println!("  Deserialized data name: {}", deserialized.name);
+    
+    // JSON serialization
+    let json_string = DataUtils::serialize_json(&demo_data)?;
+    println!("  JSON serialized to {} characters", json_string.len());
+    
+    let parsed: DemoData = DataUtils::deserialize_json(&json_string)?;
+    println!("  Parsed from JSON ID: {}", parsed.id);
+    
+    // Compression
+    let compressed = DataUtils::compress(&serialized)?;
+    println!("  Compressed to {} bytes ({:.1}% of original)", 
+             compressed.len(), (compressed.len() as f64 / serialized.len() as f64) * 100.0);
+    
+    let decompressed = DataUtils::decompress(&compressed)?;
+    println!("  Decompressed successfully: {}", decompressed.len() == serialized.len());
+    
+    Ok(())
+}
+
+fn@Phase(0) demo_config_utils() -> Result<(), String> {
+    println!("\nConfiguration utilities demo:");
+    
+    // Create base configuration
+    let mut base_config = std::collections::HashMap::new();
+    base_config.insert("max_connections".to_string(), "100".to_string());
+    base_config.insert("timeout_ms".to_string(), "5000".to_string());
+    
+    // Create override configuration
+    let mut override_config = std::collections::HashMap::new();
+    override_config.insert("timeout_ms".to_string(), "10000".to_string());
+    override_config.insert("log_level".to_string(), "debug".to_string());
+    
+    // Merge configurations
+    let merged_config = ConfigUtils::merge_configs(&base_config, &override_config);
+    
+    println!("  Base config entries: {}", base_config.len());
+    println!("  Override config entries: {}", override_config.len());
+    println!("  Merged config entries: {}", merged_config.len());
+    
+    if let Some(timeout) = merged_config.get("timeout_ms") {
+        println!("  Merged timeout value: {}", timeout);
+    }
+    
+    Ok(())
+}
+
+fn@Phase(0) demo_error_utils() -> Result<(), String> {
+    println!("\nError handling utilities demo:");
+    
+    // Error with phase context
+    let result: Result<i32, String> = Err("Sample error".to_string());
+    let phased_result = ErrorUtils::with_phase_context(result, Phase(1));
+    
+    if let Err(e) = phased_result {
+        println!("  Error with phase context: {}", e);
+    }
+    
+    // Function with fallback
+    let fallback_value = 999;
+    let result_with_fallback = ErrorUtils::with_fallback(
+        || -> Result<i32, String> { Err("Always fails".to_string()) },
+        fallback_value
+    );
+    
+    println!("  Result with fallback: {}", result_with_fallback);
+    
+    Ok(())
+}
+
+fn@Phase(0) demo_math_utils() -> Result<(), String> {
+    println!("\nMathematical utilities demo:");
+    
+    // Clamping
+    println!("  clamp(1.5, 0.0, 1.0) = {}", MathUtils::clamp(1.5, 0.0, 1.0));
+    println!("  clamp(-0.5, 0.0, 1.0) = {}", MathUtils::clamp(-0.5, 0.0, 1.0));
+    
+    // Interpolation
+    println!("  lerp(0.0, 10.0, 0.5) = {}", MathUtils::lerp(0.0, 10.0, 0.5));
+    println!("  smoothstep(0.0, 1.0, 0.3) = {:.3}", MathUtils::smoothstep(0.0, 1.0, 0.3));
+    
+    // Modulo
+    println!("  modulo(-3, 5) = {}", MathUtils::modulo(-3, 5));
+    
+    // Phase-aware hashing
+    let data = b"test data";
+    let hash_phase_0 = MathUtils::phase_hash(data, Phase(0));
+    let hash_phase_1 = MathUtils::phase_hash(data, Phase(1));
+    println!("  Hash of 'test data' in Phase 0: {}", hash_phase_0);
+    println!("  Hash of 'test data' in Phase 1: {}", hash_phase_1);
+    println!("  Hashes are different: {}", hash_phase_0 != hash_phase_1);
+    
+    Ok(())
+}
+
+fn@Phase(0) main() -> Result<(), String> {
+    println!("Utilities for 4D Operations Demo");
+    println!("=================================");
+    
+    demo_execution_context()?;
+    demo_time_utils()?;
+    demo_data_utils()?;
+    demo_config_utils()?;
+    demo_error_utils()?;
+    demo_math_utils()?;
+    
+    println!("\nDemo completed successfully!");
+    Ok(())
+}

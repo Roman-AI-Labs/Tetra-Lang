@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Tetra 4D Viewer</title>
+<style>
+body{margin:0;background:#0a0a0a;color:#eee;font-family:monospace;overflow:hidden}
+canvas{display:block}
+#hud{position:absolute;top:10px;left:10px;background:rgba(0,0,0,0.7);padding:8px 12px;border:1px solid #0ff}
+#controls{position:absolute;top:10px;right:10px;background:rgba(0,0,0,0.7);padding:10px;border:1px solid #f0f}
+input[type=range]{width:120px}
+button{margin:2px;padding:4px 8px;background:#222;color:#0ff;border:1px solid #0ff;cursor:pointer}
+#info{font-size:11px;margin-top:6px;color:#aaa}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<div id="hud">
+  <div id="meta"></div>
+  <div id="info">XY XZ YZ XW YW ZW | W-slice</div>
+</div>
+<div id="controls">
+  <div>XY <input type="range" id="r_xy" min="-180" max="180" value="20"> <span id="v_xy">20</span></div>
+  <div>XZ <input type="range" id="r_xz" min="-180" max="180" value="30"> <span id="v_xz">30</span></div>
+  <div>YZ <input type="range" id="r_yz" min="-180" max="180" value="10"> <span id="v_yz">10</span></div>
+  <div>XW <input type="range" id="r_xw" min="-180" max="180" value="45"> <span id="v_xw">45</span></div>
+  <div>YW <input type="range" id="r_yw" min="-180" max="180" value="15"> <span id="v_yw">15</span></div>
+  <div>ZW <input type="range" id="r_zw" min="-180" max="180" value="25"> <span id="v_zw">25</span></div>
+  <div style="margin-top:8px">W-cam <input type="range" id="r_wcam" min="1" max="8" step="0.1" value="3.5"> <span id="v_wcam">3.5</span></div>
+  <div>W-slice <input type="range" id="r_wslice" min="-2" max="2" step="0.05" value="0"> <span id="v_wslice">0</span></div>
+  <div>Thickness <input type="range" id="r_thick" min="0.05" max="0.6" step="0.01" value="0.2"> <span id="v_thick">0.2</span></div>
+  <div style="margin-top:8px">
+    <button id="btn_load">Load JSON</button>
+    <button id="btn_reset">Reset</button>
+    <button id="btn_pause">Pause</button>
+    <button id="btn_export">Export Frame</button>
+  </div>
+  <input type="file" id="file" style="display:none" accept=".json">
+</div>
+<script>
+// Pure JS 4D->3D->2D tesseract viewer (no external deps)
+// 16 vertices, 32 edges. Explicit 4D rotation matrices + W-division projection.
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', {alpha:true});
+let W = canvas.width, H = canvas.height;
+
+let state = null;
+let angles = {xy:20,xz:30,yz:10,xw:45,yw:15,zw:25};
+let wCam = 3.5, wSlice = 0, wThick = 0.2;
+let paused = false;
+let animAngle = 0;
+
+function loadDefault() {
+  // Embedded sample (guarantees immediate rendering even via file://)
+  state = {
+    "metadata":{"phase":0,"tick":0,"cycles":5,"hops":4,"entropy":7,"cong":3},
+    "vertices":[
+      {"id":0,"coords":[1,1,1,1]},{"id":1,"coords":[1,1,1,-1]},{"id":2,"coords":[1,1,-1,1]},{"id":3,"coords":[1,1,-1,-1]},
+      {"id":4,"coords":[1,-1,1,1]},{"id":5,"coords":[1,-1,1,-1]},{"id":6,"coords":[1,-1,-1,1]},{"id":7,"coords":[1,-1,-1,-1]},
+      {"id":8,"coords":[-1,1,1,1]},{"id":9,"coords":[-1,1,1,-1]},{"id":10,"coords":[-1,1,-1,1]},{"id":11,"coords":[-1,1,-1,-1]},
+      {"id":12,"coords":[-1,-1,1,1]},{"id":13,"coords":[-1,-1,1,-1]},{"id":14,"coords":[-1,-1,-1,1]},{"id":15,"coords":[-1,-1,-1,-1]}
+    ],
+    "edges":[[0,1],[0,2],[0,4],[0,8],[1,3],[1,5],[1,9],[2,3],[2,6],[2,10],[3,7],[3,11],[4,5],[4,6],[4,12],[5,7],[5,13],[6,7],[6,14],[7,15],[8,9],[8,10],[8,12],[9,11],[9,13],[10,11],[10,14],[11,15],[12,13],[12,14],[13,15],[14,15]]
+  };
+  updateHUD();
+}
+
+function updateHUD() {
+  if(!state) return;
+  const m = state.metadata;
+  document.getElementById('meta').innerHTML = `phase=${m.phase} tick=${m.tick} cycles=${m.cycles} hops=${m.hops}<br>entropy=${m.entropy} cong=${m.cong} | W-slice=${wSlice.toFixed(2)}`;
+}
+
+function rot4(xy,xz,yz,xw,yw,zw) {
+  const cxy=Math.cos(xy), sxy=Math.sin(xy);
+  const cxz=Math.cos(xz), sxz=Math.sin(xz);
+  const cyz=Math.cos(yz), syz=Math.sin(yz);
+  const cxw=Math.cos(xw), sxw=Math.sin(xw);
+  const cyw=Math.cos(yw), syw=Math.sin(yw);
+  const czw=Math.cos(zw), szw=Math.sin(zw);
+  // 4D rotation matrix composition (XY * XZ * YZ * XW * YW * ZW)
+  return function(v) {
+    let x=v[0],y=v[1],z=v[2],w=v[3];
+    // XY
+    let nx = x*cxy - y*sxy; let ny = x*sxy + y*cxy; x=nx; y=ny;
+    // XZ
+    nx = x*cxz - z*sxz; let nz = x*sxz + z*cxz; x=nx; z=nz;
+    // YZ
+    ny = y*cyz - z*syz; nz = y*syz + z*cyz; y=ny; z=nz;
+    // XW
+    nx = x*cxw - w*sxw; let nw = x*sxw + w*cxw; x=nx; w=nw;
+    // YW
+    ny = y*cyw - w*syw; nw = y*syw + w*cyw; y=ny; w=nw;
+    // ZW
+    nz = z*czw - w*szw; nw = z*szw + w*czw; z=nz; w=nw;
+    return [x,y,z,w];
+  };
+}
+
+function project4to2(v4, wCamDist) {
+  // Perspective divide on W then orthographic on resulting XYZ
+  const w = v4[3];
+  const denom = Math.max(0.3, wCamDist - w);
+  const s = 1.0 / denom;
+  const x = v4[0] * s;
+  const y = v4[1] * s;
+  const z = v4[2] * s; // depth for painter
+  const px = x * 180 + W/2;
+  const py = -y * 180 + H/2;
+  return {x:px, y:py, z:z, w:w, screenDist:Math.hypot(px-W/2,py-H/2)};
+}
+
+function isNearSlice(w, slice, thick) {
+  return Math.abs(w - slice) <= thick;
+}
+
+function draw() {
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0,0,W,H);
+
+  if(!state) { requestAnimationFrame(draw); return; }
+
+  const rot = rot4(
+    angles.xy*Math.PI/180, angles.xz*Math.PI/180, angles.yz*Math.PI/180,
+    angles.xw*Math.PI/180, angles.yw*Math.PI/180, angles.zw*Math.PI/180
+  );
+
+  // Transform all vertices
+  const proj = [];
+  for(let i=0;i<state.vertices.length;i++){
+    const v4 = state.vertices[i].coords;
+    const vR = rot(v4);
+    const p = project4to2(vR, wCam);
+    const near = isNearSlice(vR[3], wSlice, wThick);
+    proj.push({id:i, p:p, near:near, w:vR[3]});
+  }
+
+  // Edges
+  ctx.lineWidth = 1.2;
+  for(const e of state.edges){
+    const a=proj[e[0]], b=proj[e[1]];
+    const nearEdge = a.near || b.near;
+    const entropy = state.metadata.entropy;
+    const cong = state.metadata.cong;
+    // cyan base, magenta near-slice, orange congestion tint
+    let r=0,g=200,b=220,aCol=0.55;
+    if(nearEdge){ r=220;g=60;b=200;aCol=0.9; }
+    if(cong>4){ r=255;g=140;b=0;aCol=0.75; }
+    ctx.strokeStyle = `rgba(${r},${g},${b},${aCol})`;
+    ctx.beginPath();
+    ctx.moveTo(a.p.x,a.p.y);
+    ctx.lineTo(b.p.x,b.p.y);
+    ctx.stroke();
+  }
+
+  // Vertices (phase/entropy coloring)
+  for(const v of proj){
+    const entropy = state.metadata.entropy;
+    let size = v.near ? 5.5 : 3.5;
+    let r=0,g=220,b=255;
+    if(v.near){ r=255;g=0;b=180; }
+    if(entropy>8){ r=255;g=120;b=40; }
+    ctx.fillStyle = `rgba(${r},${g},${b},0.95)`;
+    ctx.beginPath();
+    ctx.arc(v.p.x,v.p.y,size,0,Math.PI*2);
+    ctx.fill();
+  }
+
+  // HUD text
+  updateHUD();
+  if(!paused) animAngle = (animAngle+0.2)%360;
+  requestAnimationFrame(draw);
+}
+
+function bindControls(){
+  const ids = ['xy','xz','yz','xw','yw','zw'];
+  ids.forEach(id=>{
+    const r = document.getElementById('r_'+id);
+    const v = document.getElementById('v_'+id);
+    r.oninput = ()=>{ angles[id]=parseFloat(r.value); v.textContent=r.value; };
+    v.textContent = r.value;
+  });
+  const map = [
+    ['r_wcam','v_wcam',v=>wCam=parseFloat(v)],
+    ['r_wslice','v_wslice',v=>wSlice=parseFloat(v)],
+    ['r_thick','v_thick',v=>wThick=parseFloat(v)]
+  ];
+  map.forEach(([rid,vid,fn])=>{
+    const r=document.getElementById(rid),v=document.getElementById(vid);
+    r.oninput=()=>{fn(r.value);v.textContent=parseFloat(r.value).toFixed(2);};
+    v.textContent=parseFloat(r.value).toFixed(2);
+  });
+  document.getElementById('btn_reset').onclick=()=>{
+    angles={xy:20,xz:30,yz:10,xw:45,yw:15,zw:25};
+    wCam=3.5;wSlice=0;wThick=0.2;
+    ['xy','xz','yz','xw','yw','zw'].forEach(id=>{
+      document.getElementById('r_'+id).value=angles[id];
+      document.getElementById('v_'+id).textContent=angles[id];
+    });
+    document.getElementById('r_wcam').value=3.5;document.getElementById('v_wcam').textContent='3.5';
+    document.getElementById('r_wslice').value=0;document.getElementById('v_wslice').textContent='0';
+    document.getElementById('r_thick').value=0.2;document.getElementById('v_thick').textContent='0.2';
+  };
+  document.getElementById('btn_pause').onclick=()=>{
+    paused=!paused;
+    document.getElementById('btn_pause').textContent=paused?'Play':'Pause';
+  };
+  document.getElementById('btn_export').onclick=()=>{
+    const a=document.createElement('a');
+    a.download='tetra_frame.png';
+    a.href=canvas.toDataURL('image/png');
+    a.click();
+  };
+  const fileIn=document.getElementById('file');
+  document.getElementById('btn_load').onclick=()=>fileIn.click();
+  fileIn.onchange=e=>{
+    const f=e.target.files[0];
+    const rdr=new FileReader();
+    rdr.onload=ev=>{try{state=JSON.parse(ev.target.result);updateHUD();}catch(_){}};
+    rdr.readAsText(f);
+  };
+}
+
+function start(){
+  bindControls();
+  loadDefault();
+  draw();
+}
+start();
+</script>
+</body>
+</html>

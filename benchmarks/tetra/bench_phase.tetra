@@ -1,0 +1,89 @@
+// bench_phase.tetra — 4D phase micro-benchmarks (Tetra-only)
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) { out = out + bit; m = m - ib; }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn bench_phase_transition(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut tgt: u64 = 1;
+    let mut i = 0;
+    while (i < 1000) {
+        let prev = phase_transition(tgt);
+        acc = acc + prev;
+        tgt = 1 - prev;
+        i = i + 1;
+    }
+    return unfold_scalar(fold_scalar(0.0, acc), acc) + seed * 0.0000001;
+}
+
+fn bench_scalar_fold_unfold(seed: f64) -> f64 {
+    let mut acc = 0.0;
+    let mut i = 0;
+    let key: u64 = 13;
+    while (i < 1000) {
+        let v = (u64_to_f64(i % 97) * 0.5) + 1.0;
+        let f = fold_scalar(v, key);
+        let r = unfold_scalar(f, key);
+        acc = acc + r;
+        i = i + 1;
+    }
+    return acc + seed * 0.0000001;
+}
+
+fn bench_mv_fold_unfold(seed: f64) -> f64 {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while (i < 1000) {
+        let mv = multivector(1.0, 2.0, 3.0, 4.0, 1.0);
+        let key = (u64_to_f64(i % 89) * 0.25) + 1.0;
+        let fm = fold_mv(mv, key);
+        let rm = unfold_mv(fm, key);
+        acc = acc + mv_project_scalar(rm);
+        i = i + 1;
+    }
+    return acc + seed * 0.0000001;
+}
+
+fn bench_phase_mem_write_read(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    phase_transition(1);
+    while (i < 1000) {
+        phase_write(5, i);
+        acc = acc + phase_read(5);
+        i = i + 1;
+    }
+    phase_transition(0);
+    return unfold_scalar(fold_scalar(0.0, acc), acc) + seed * 0.0000001;
+}
+
+fn main_fn() {
+    let warmup = 50;
+    let timed = 500;
+    let mut i = 0;
+    while (i < warmup) { bench_phase_transition(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_phase_transition(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_scalar_fold_unfold(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_scalar_fold_unfold(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_mv_fold_unfold(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_mv_fold_unfold(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_phase_mem_write_read(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_phase_mem_write_read(0.0); i = i + 1; }
+}

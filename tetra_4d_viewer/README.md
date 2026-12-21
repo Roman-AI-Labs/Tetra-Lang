@@ -1,0 +1,3 @@
+This is a standalone 4D-to-3D projection and slicing viewer for Tetra hypercube telemetry.
+It renders the 16-vertex tesseract using explicit 4D rotation matrices (XY/XZ/YZ/XW/YW/ZW), perspective W-division, and interactive W-slice culling.
+It is a mathematical visualization only — not literal 4D perception. Open index.html directly in any modern browser (file:// or local server). Drag-and-drop or Load JSON accepts Tetra state snapshots matching the sample format. No build step or external dependencies required.

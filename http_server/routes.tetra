@@ -1,0 +1,12 @@
+// Tetra HTTP Server - Route definitions
+phase routes {
+    fn handle_get(path: string) -> Response {
+        if path == "/" {
+            return Response::ok("Hello from Tetra HTTP Server");
+        }
+        if path == "/health" {
+            return Response::ok("healthy");
+        }
+        return Response::not_found();
+    }
+}

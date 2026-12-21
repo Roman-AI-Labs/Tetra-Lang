@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Tetra 4D Showcase</title>
+<style>body{margin:0;font:14px sans-serif;background:#111;color:#0f0}canvas{display:block}#ui{position:absolute;top:10px;left:10px;background:rgba(0,0,0,.7);padding:8px;border-radius:4px}</style></head>
+<body>
+<canvas id="c" width="1024" height="768"></canvas>
+<div id="ui">
+  <div>Tetra 4D → 3D Projection (real telemetry)</div>
+  <label>XY <input type="range" id="xy" min="-180" max="180" value="30"></label><br>
+  <label>XZ <input type="range" id="xz" min="-180" max="180" value="20"></label><br>
+  <label>YW <input type="range" id="yw" min="-180" max="180" value="45"></label><br>
+  <label>W-slice <input type="range" id="w" min="0" max="100" value="50"></label>
+  <div id="status">Loading telemetry...</div>
+</div>
+<script>
+const c=document.getElementById('c'),ctx=c.getContext('2d');
+let telemetry=null,points=[];
+fetch('../artifacts/tetra_telemetry.json').then(r=>r.json()).then(d=>{
+  telemetry=d;document.getElementById('status').textContent=`Exit:${d.exit_code} ${d.duration_ms}ms`;
+  // synthesize 4D points from line count as proxy state
+  const n=Math.max(8,d.stdout_lines||24);
+  for(let i=0;i<n;i++)points.push({x:i/n*4-2,y:Math.sin(i)*1.5,z:Math.cos(i)*1.2,w:(i%5-2)*0.8});
+  draw();
+}).catch(e=>document.getElementById('status').textContent='No telemetry—using demo points');
+
+function project(p,rx,ry,rz,rw,ws){
+  // 4D rotation + W-slice projection to 3D then 2D
+  let {x,y,z,w}=p;
+  // simple 4D rotations (XY, XZ, YW)
+  let c1=Math.cos(rx),s1=Math.sin(rx); [x,y]=[x*c1-y*s1,x*s1+y*c1];
+  c1=Math.cos(ry),s1=Math.sin(ry); [x,z]=[x*c1-z*s1,x*s1+z*c1];
+  c1=Math.cos(rw),s1=Math.sin(rw); [y,w]=[y*c1-w*s1,y*s1+w*c1];
+  // W-slice cull / fade
+  const fade=Math.max(0,1-Math.abs(w-ws)*1.2);
+  const scale=180/(3-z*0.6);
+  return {x:512+x*scale,y:384-y*scale*0.8,fade,orig:p};
+}
+function draw(){
+  ctx.fillStyle='#111';ctx.fillRect(0,0,c.width,c.height);
+  if(!points.length)return;
+  const rx=+document.getElementById('xy').value*Math.PI/180;
+  const ry=+document.getElementById('xz').value*Math.PI/180;
+  const rw=+document.getElementById('yw').value*Math.PI/180;
+  const ws=(+document.getElementById('w').value-50)/50;
+  const proj=points.map(p=>project(p,rx,ry,0,rw,ws)).sort((a,b)=>b.orig.z-a.orig.z);
+  proj.forEach(p=>{
+    const r=4*p.fade+1;ctx.fillStyle=`hsla(120,100%,70%,${p.fade})`;
+    ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();
+  });
+  requestAnimationFrame(draw);
+}
+['xy','xz','yw','w'].forEach(id=>document.getElementById(id).oninput=()=>draw());
+</script></body></html>

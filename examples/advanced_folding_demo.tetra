@@ -1,0 +1,186 @@
+// Tetra Advanced Folding Engine Demonstration
+//
+// This example shows how to use the advanced folding algorithms for enhanced security
+// and performance in Tetra's 4D execution model.
+
+module advanced_folding_demo;
+
+import std::phase::{PhaseId, PhaseRange};
+import std::network::{transmit, receive};
+import std::security::{encrypt, decrypt};
+
+// Example data structure to be folded
+struct@Phase(0) SecureMessage {
+    content: String,
+    timestamp: u64,
+    sender: String,
+    priority: u8,
+}
+
+// Function to demonstrate cryptographically secure folding
+fn@Phase(0) send_crypto_secure_message(message: SecureMessage) -> Result<(), String> {
+    // Create a cryptographically secure folding configuration
+    let config = FoldingConfig {
+        encryption_method: EncryptionMethod::CryptoSecureAES,
+        padding_strategy: PaddingStrategy::VariableRange(256, 2048),
+        obfuscation_level: ObfuscationLevel::CryptoSecure,
+        crypto_secure: true,
+    };
+    
+    // Fold the message with cryptographic security for transmission to Phase(1)
+    let folded_data = fold(message, Phase(1), config);
+    
+    // Transmit the cryptographically secure folded data
+    transmit(folded_data);
+    
+    Ok(())
+}
+
+// Function to demonstrate adaptive folding based on traffic analysis
+fn@Phase(0) send_adaptive_message(message: SecureMessage) -> Result<(), String> {
+    // Perform traffic analysis to adapt folding parameters
+    let traffic_data = analyze_network_traffic();
+    
+    // Create an adaptive folding configuration
+    let config = FoldingConfig {
+        encryption_method: EncryptionMethod::ChaCha20,
+        padding_strategy: PaddingStrategy::Adaptive(traffic_data),
+        obfuscation_level: ObfuscationLevel::High,
+        crypto_secure: false,
+    };
+    
+    // Fold the message with adaptive parameters
+    let folded_data = fold(message, Phase(1), config);
+    
+    // Transmit the adaptively folded data
+    transmit(folded_data);
+    
+    Ok(())
+}
+
+// Function to demonstrate multi-phase folding operations
+fn@Phase(0) broadcast_to_multiple_phases(message: SecureMessage) -> Result<(), String> {
+    // Fold data for transmission to multiple phases simultaneously
+    let target_phases = vec![Phase(1), Phase(2), Phase(3)];
+    let folded_data = fold_multi_phase(message, target_phases);
+    
+    // Single transmission that can be unfolded by multiple phases
+    transmit(folded_data);
+    
+    Ok(())
+}
+
+// Function to demonstrate performance optimized folding
+fn@Phase(0) send_batch_messages(messages: Vec<SecureMessage>) -> Result<(), String> {
+    // Batch process multiple messages with optimized folding
+    let folded_batch = fold_optimized(messages, Phase(1));
+    
+    // Transmit all folded messages
+    for folded in folded_batch {
+        transmit(folded);
+    }
+    
+    Ok(())
+}
+
+// Function to demonstrate receiving cryptographically secure data
+fn@Phase(1) receive_crypto_secure_message() -> Result<SecureMessage, String> {
+    // Receive folded data from the network
+    let folded_data = receive();
+    
+    // Unfold the cryptographically secure data
+    let message = unfold(folded_data);
+    
+    Ok(message)
+}
+
+// Function to demonstrate receiving multi-phase folded data
+fn@Phase(2) receive_multi_phase_message() -> Result<SecureMessage, String> {
+    // Receive folded data that was intended for multiple phases
+    let folded_data = receive();
+    
+    // Verify this phase is in the target phases list
+    if !folded_data.target_phases.contains(Phase(2)) {
+        return Err("This data is not intended for this phase".to_string());
+    }
+    
+    // Unfold the multi-phase data
+    let message = unfold(folded_data);
+    
+    Ok(message)
+}
+
+// Entry point demonstrating advanced folding engine usage
+fn@Phase(0) main() -> Result<(), String> {
+    // Create a sample secure message
+    let message = SecureMessage {
+        content: "This is a highly confidential message requiring maximum security.".to_string(),
+        timestamp: current_time(),
+        sender: "Alice".to_string(),
+        priority: 5,
+    };
+    
+    // Demonstrate cryptographically secure folding
+    println("Sending message with cryptographic security...");
+    send_crypto_secure_message(message.clone())?;
+    
+    // Demonstrate adaptive folding
+    println("Sending message with adaptive folding...");
+    send_adaptive_message(message.clone())?;
+    
+    // Demonstrate multi-phase folding
+    println("Broadcasting message to multiple phases...");
+    broadcast_to_multiple_phases(message.clone())?;
+    
+    // Demonstrate performance optimized folding
+    let messages = vec![
+        message.clone(),
+        message.clone(),
+        message.clone(),
+    ];
+    println("Sending batch of messages with optimized folding...");
+    send_batch_messages(messages)?;
+    
+    println("All advanced folding demonstrations completed successfully!");
+    
+    Ok(())
+}
+
+// Helper function to get current time
+fn@Phase(*) current_time() -> u64 {
+    // In a real implementation, this would return actual timestamp
+    1632456789
+}
+
+// Helper function to analyze network traffic for adaptive folding
+fn@Phase(0) analyze_network_traffic() -> TrafficAnalysis {
+    // In a real implementation, this would analyze actual network traffic
+    TrafficAnalysis {
+        avg_packet_size: 512,
+        packets_per_second: 25.5,
+        detected_patterns: vec!["bursty".to_string(), "periodic".to_string()],
+        last_analysis: get_current_time(),
+    }
+}
+
+// Helper function to get current time for traffic analysis
+fn@Phase(*) get_current_time() -> u64 {
+    // In a real implementation, this would return actual timestamp
+    1632456789
+}
+
+// Helper functions for processing data
+fn@Phase(0) encrypt(data: String) -> String {
+    // Simplified encryption for demonstration
+    format!("ENCRYPTED:{}", data)
+}
+
+fn@Phase(1) compress(data: String) -> String {
+    // Simplified compression for demonstration
+    format!("COMPRESSED({} chars)", data.len())
+}
+
+fn@Phase(2) hash(data: String) -> String {
+    // Simplified hashing for demonstration
+    format!("HASH:{}...", &data[..4])
+}

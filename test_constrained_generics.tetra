@@ -1,0 +1,28 @@
+// Test file for constrained generics in Tetra
+
+// Function with constrained generic type parameter
+fn display_value<T: Display>(value: T) -> String {
+    format!("{}", value)
+}
+
+// Function with multiple constraints on a generic type parameter
+fn debug_display_value<T: Display + Debug>(value: T) -> String {
+    format!("{:?}", value)
+}
+
+// Function with multiple generic type parameters with constraints
+fn process_values<T: Display, U: Clone + Debug>(t: T, u: U) -> String {
+    format!("{} {:?}", t, u)
+}
+
+// Struct with constrained generic field
+struct Wrapper<T: Clone> {
+    value: T,
+}
+
+// Implementation with constrained generics
+impl<T: Display> Wrapper<T> {
+    fn to_string(&self) -> String {
+        format!("{}", self.value)
+    }
+}

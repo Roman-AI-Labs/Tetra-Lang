@@ -1,0 +1,32 @@
+{
+  "overall": "PASS_LAB: demonstrates folded payloads traverse ONLY the explicitly allowed loopback path; blocked L3/L4/TLS paths stay blocked. This is schema/transport cooperation, NOT firewall evasion.",
+  "report": "/home/daniel/Desktop/Code/tetra_fold_sandbox/l3l4tls_report.json",
+  "report_sha256": "d274bff7bcbfa456ccc5967da2465df4d58ecd192124516d0a1712957ffae6eb",
+  "trials": {
+    "cert": "reused",
+    "l3_blocked_ip": {
+      "verdict": "L3_BLOCKED_REFUSED",
+      "reason": "kernel_refused_blocked_5tuple_loopback_scope"
+    },
+    "l4_raw_marker": {
+      "verdict": "L4_DROPPED",
+      "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"
+    },
+    "l4_folded_frame": {
+      "verdict": "L4_FORWARDED",
+      "reason": "allowed_by_frame_aware_loopback_rule"
+    },
+    "tls_folded_allowed": {
+      "verdict": "TLS_ALLOWED",
+      "reason": "allowed_intended_path_under_tls_policy"
+    },
+    "tls_raw_marker": {
+      "verdict": "TLS_BLOCKED_RST",
+      "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"
+    },
+    "tls_wrong_alpn": {
+      "verdict": "TLS_HTTP_DENIED",
+      "reason": "alpn_contract_enforced_http_layer_denial"
+    }
+  }
+}

@@ -1,0 +1,3 @@
+fn example<T: Display + Debug>(value: T) -> String {
+    format!("{}", value)
+}

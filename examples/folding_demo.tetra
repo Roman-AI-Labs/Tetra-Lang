@@ -1,0 +1,126 @@
+// Tetra Folding Engine Demonstration
+//
+// This example shows how to use the folding engine to securely transmit
+// data across phase dimensions, making it appear as noise over the network.
+
+module folding_demo;
+
+import std::phase::{PhaseId, PhaseRange};
+import std::network::{transmit, receive};
+import std::security::{encrypt, decrypt};
+
+// Example data structure to be folded
+struct@Phase(0) Message {
+    content: String,
+    timestamp: u64,
+    sender: String,
+}
+
+// Function to demonstrate folding data for secure transmission
+fn@Phase(0) send_secure_message(message: Message) -> Result<(), String> {
+    // Create a folding configuration for high security
+    let config = FoldingConfig {
+        encryption_method: EncryptionMethod::ChaCha20,
+        padding_strategy: PaddingStrategy::VariableRange(128, 1024),
+        obfuscation_level: ObfuscationLevel::High,
+    };
+    
+    // Fold the message for transmission to Phase(1)
+    let folded_data = fold(message, Phase(1), config);
+    
+    // Transmit the folded data (appears as noise over the network)
+    transmit(folded_data);
+    
+    Ok(())
+}
+
+// Function to demonstrate unfolding received data
+fn@Phase(1) receive_secure_message() -> Result<Message, String> {
+    // Receive folded data from the network
+    let folded_data = receive();
+    
+    // Unfold the data to recover the original message
+    let message = unfold(folded_data);
+    
+    Ok(message)
+}
+
+// Example of folding with phase ranges
+fn@Phase(0..2) broadcast_message(message: Message) -> Result<(), String> {
+    // Fold for multiple phases using a range
+    let folded_for_range = fold(message, Phase(0..3));
+    
+    // This data can now be transmitted to multiple phases
+    // Each phase will use its own key to unfold the data
+    
+    Ok(())
+}
+
+// Demonstration of labeled superposition with folding
+fn@Phase(0) process_multi_format_data(data: String) -> Result<(), String> {
+    // Create a superposition where different phases process data differently
+    let processed = superpose {
+        Phase(0): encrypt(data),           // Encrypt in phase 0
+        Phase(1): compress(data),          // Compress in phase 1
+        Phase(2): hash(data),              // Hash in phase 2
+    };
+    
+    // Fold each branch for secure transmission
+    let folded_results = superpose {
+        Phase(0): fold(processed.Phase(0), Phase(0)),
+        Phase(1): fold(processed.Phase(1), Phase(1)),
+        Phase(2): fold(processed.Phase(2), Phase(2)),
+    };
+    
+    // Transmit all folded results
+    for folded in folded_results {
+        transmit(folded);
+    }
+    
+    Ok(())
+}
+
+// Entry point demonstrating folding engine usage
+fn@Phase(0) main() -> Result<(), String> {
+    // Create a sample message
+    let message = Message {
+        content: "Hello, secure 4D world!".to_string(),
+        timestamp: current_time(),
+        sender: "Alice".to_string(),
+    };
+    
+    // Send the message securely using folding
+    send_secure_message(message)?;
+    
+    // Demonstrate phase transition after sending
+    jump@Phase(1);
+    
+    // Receive and unfold the message in the target phase
+    let received = receive_secure_message()?;
+    
+    println("Received message: {}", received.content);
+    
+    Ok(())
+}
+
+// Helper function to get current time
+fn@Phase(*) current_time() -> u64 {
+    // In a real implementation, this would return actual timestamp
+    1632456789
+}
+
+// Helper functions for processing data
+fn@Phase(0) encrypt(data: String) -> String {
+    // Simplified encryption for demonstration
+    format!("ENCRYPTED:{}", data)
+}
+
+fn@Phase(1) compress(data: String) -> String {
+    // Simplified compression for demonstration
+    format!("COMPRESSED({} chars)", data.len())
+}
+
+fn@Phase(2) hash(data: String) -> String {
+    // Simplified hashing for demonstration
+    format!("HASH:{}...", &data[..4])
+}
