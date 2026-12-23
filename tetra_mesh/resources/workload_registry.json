@@ -1,0 +1,669 @@
+{
+  "augment_image": {
+    "category": "ImageProcessing",
+    "description": "Deterministic flip/rotate/crop image augmentation",
+    "display_name": "Augment Image",
+    "id": "augment_image",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "batch_pad": {
+    "category": "AIMLPreprocessing",
+    "description": "Pad variable-length sequences into a dense batch",
+    "display_name": "Batch Pad",
+    "id": "batch_pad",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "blake3": {
+    "category": "Cryptography",
+    "description": "Calculate BLAKE3 hash of input data",
+    "display_name": "BLAKE3 Hash",
+    "id": "blake3",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        150
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        10485760
+      ],
+      "estimated_output_bytes": [
+        32,
+        32
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "checksum_verify": {
+    "category": "Cryptography",
+    "description": "Verify data integrity using checksum",
+    "display_name": "Checksum Verification",
+    "id": "checksum_verify",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        50
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        10485760
+      ],
+      "estimated_output_bytes": [
+        1,
+        1
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "gzip_compress": {
+    "category": "Compression",
+    "description": "Compress data using GZIP algorithm",
+    "display_name": "GZIP Compression",
+    "id": "gzip_compress",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "gzip_decompress": {
+    "category": "Compression",
+    "description": "Decompress data using GZIP algorithm",
+    "display_name": "GZIP Decompression",
+    "id": "gzip_decompress",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "image_filter": {
+    "category": "ImageProcessing",
+    "description": "Apply grayscale/invert/blur filter",
+    "display_name": "Image Filter",
+    "id": "image_filter",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "image_resize": {
+    "category": "ImageProcessing",
+    "description": "Resize an image (nearest neighbour)",
+    "display_name": "Image Resize",
+    "id": "image_resize",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "image_to_tensor": {
+    "category": "AIMLPreprocessing",
+    "description": "Convert an image to a CHW f64 tensor",
+    "display_name": "Image to Tensor",
+    "id": "image_to_tensor",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        268435456
+      ],
+      "estimated_output_bytes": [
+        1024,
+        134217744
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 33554432,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "matrix_add": {
+    "category": "LinearAlgebra",
+    "description": "Add two matrices",
+    "display_name": "Matrix Addition",
+    "id": "matrix_add",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "matrix_mul": {
+    "category": "LinearAlgebra",
+    "description": "Multiply two matrices",
+    "display_name": "Matrix Multiplication",
+    "id": "matrix_mul",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        10,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "normalize_minmax": {
+    "category": "AIMLPreprocessing",
+    "description": "Min-Max normalisation",
+    "display_name": "Min-Max Normalise",
+    "id": "normalize_minmax",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "normalize_zscore": {
+    "category": "AIMLPreprocessing",
+    "description": "Z-score standardisation",
+    "display_name": "Z-Score Normalise",
+    "id": "normalize_zscore",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "sha256": {
+    "category": "Cryptography",
+    "description": "Calculate SHA-256 hash of input data",
+    "display_name": "SHA-256 Hash",
+    "id": "sha256",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        200
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        10485760
+      ],
+      "estimated_output_bytes": [
+        32,
+        32
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "sha256_batch": {
+    "category": "Cryptography",
+    "description": "Calculate SHA-256 hashes for multiple inputs",
+    "display_name": "Batch SHA-256 Hash",
+    "id": "sha256_batch",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": true,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        1000
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        32,
+        3200
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "tensor_normalize": {
+    "category": "AIMLPreprocessing",
+    "description": "L2 normalisation of a tensor",
+    "display_name": "Tensor L2 Normalise",
+    "id": "tensor_normalize",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "tensor_reshape": {
+    "category": "AIMLPreprocessing",
+    "description": "Reshape tensor dimensions",
+    "display_name": "Tensor Reshape",
+    "id": "tensor_reshape",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        100
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "tensor_slice": {
+    "category": "AIMLPreprocessing",
+    "description": "Extract a tensor slice",
+    "display_name": "Tensor Slice",
+    "id": "tensor_slice",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        200
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "tokenize_text": {
+    "category": "AIMLPreprocessing",
+    "description": "Deterministic whitespace or byte-pair tokenisation",
+    "display_name": "Tokenize Text",
+    "id": "tokenize_text",
+    "mvp": false,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        20971520
+      ],
+      "estimated_output_bytes": [
+        4,
+        10485764
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": false,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "vector_dot": {
+    "category": "LinearAlgebra",
+    "description": "Calculate dot product of two vectors",
+    "display_name": "Vector Dot Product",
+    "id": "vector_dot",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        100
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        10485760
+      ],
+      "estimated_output_bytes": [
+        8,
+        8
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "vector_norm": {
+    "category": "LinearAlgebra",
+    "description": "Calculate norm of a vector",
+    "display_name": "Vector Norm",
+    "id": "vector_norm",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        1,
+        50
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        10485760
+      ],
+      "estimated_output_bytes": [
+        8,
+        8
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 10485760,
+      "parallelizable": false,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "zlib_compress": {
+    "category": "Compression",
+    "description": "Compress data using ZLIB algorithm",
+    "display_name": "ZLIB Compression",
+    "id": "zlib_compress",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  },
+  "zlib_decompress": {
+    "category": "Compression",
+    "description": "Decompress data using ZLIB algorithm",
+    "display_name": "ZLIB Decompression",
+    "id": "zlib_decompress",
+    "mvp": true,
+    "requires_shizuku": false,
+    "requires_tetrakernel": false,
+    "resource_profile": {
+      "estimated_cpu_ms": [
+        5,
+        500
+      ],
+      "estimated_memory_bytes": [
+        1024,
+        104857600
+      ],
+      "estimated_output_bytes": [
+        1024,
+        104857600
+      ],
+      "is_cpu_bound": true,
+      "is_io_bound": false,
+      "max_input_size_bytes": 104857600,
+      "parallelizable": true,
+      "scales_with_input": true
+    },
+    "version": "1.0.0"
+  }
+}

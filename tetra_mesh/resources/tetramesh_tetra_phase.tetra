@@ -1,0 +1,149 @@
+// TetraMesh phase-orchestration kernel written in genuine Tetra-Lang.
+//
+// Compiled by the Tetra-Lang compiler (parser -> typechecker -> Rust codegen)
+// at build time into `tetramesh-core`. These functions are the compiler-supported
+// subset: phase transitions, phase-local memory, phase-bound scalar folding,
+// and labeled superposition across phase contexts.
+
+module tetramesh_tetra_phase;
+
+fn tm_phase_enter(target: u64) -> u64 {
+    return phase_transition(target);
+}
+
+fn tm_phase_current() -> u64 {
+    return phase_get();
+}
+
+fn tm_fold_scalar(value: f64, key: u64) -> u64 {
+    return fold_scalar(value, key);
+}
+
+fn tm_unfold_scalar(folded: u64, key: u64) -> f64 {
+    return unfold_scalar(folded, key);
+}
+
+fn tm_folded_observe(folded: u64) -> f64 {
+    return folded_observe(folded);
+}
+
+fn tm_phase_write(slot: u64, value: u64) -> u64 {
+    return phase_write(slot, value);
+}
+
+fn tm_phase_read(slot: u64) -> u64 {
+    return phase_read(slot);
+}
+
+fn tm_phase_has(slot: u64) -> u64 {
+    return phase_has(slot);
+}
+
+fn tm_phase_clear(slot: u64) -> u64 {
+    return phase_clear(slot);
+}
+
+fn tm_phase_reset() -> u64 {
+    return phase_reset();
+}
+
+// ---------------------------------------------------------------------------
+// Genuine Tetra-Lang lifecycle transition declarations (Architecture 4.3).
+// Each declaration validates its source phase (debug builds) and persists the
+// target phase for the caller. TetraMesh invokes these from advance_phase
+// after its Rust-side transition validation succeeds.
+// ---------------------------------------------------------------------------
+
+transition tm_idle_to_discovery@Phase(0)->@Phase(1)() -> u64 {
+    return phase_get();
+}
+
+transition tm_discovery_to_authentication@Phase(1)->@Phase(2)() -> u64 {
+    return phase_get();
+}
+
+transition tm_discovery_to_idle@Phase(1)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+transition tm_authentication_to_capability@Phase(2)->@Phase(3)() -> u64 {
+    return phase_get();
+}
+
+transition tm_authentication_to_idle@Phase(2)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+transition tm_capability_to_preparation@Phase(3)->@Phase(4)() -> u64 {
+    return phase_get();
+}
+
+transition tm_capability_to_idle@Phase(3)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+transition tm_preparation_to_distribution@Phase(4)->@Phase(5)() -> u64 {
+    return phase_get();
+}
+
+transition tm_preparation_to_idle@Phase(4)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+transition tm_distribution_to_execution@Phase(5)->@Phase(6)() -> u64 {
+    return phase_get();
+}
+
+transition tm_distribution_to_recovery@Phase(5)->@Phase(9)() -> u64 {
+    return phase_get();
+}
+
+transition tm_execution_to_verification@Phase(6)->@Phase(7)() -> u64 {
+    return phase_get();
+}
+
+transition tm_execution_to_recovery@Phase(6)->@Phase(9)() -> u64 {
+    return phase_get();
+}
+
+transition tm_verification_to_completion@Phase(7)->@Phase(8)() -> u64 {
+    return phase_get();
+}
+
+transition tm_verification_to_recovery@Phase(7)->@Phase(9)() -> u64 {
+    return phase_get();
+}
+
+transition tm_completion_to_idle@Phase(8)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+transition tm_recovery_to_distribution@Phase(9)->@Phase(5)() -> u64 {
+    return phase_get();
+}
+
+transition tm_recovery_to_idle@Phase(9)->@Phase(0)() -> u64 {
+    return phase_get();
+}
+
+// Labeled superposition over the TetraMesh distribution/execution/verification
+// phase contexts (phases 5, 6, 7). The generated runtime transitions into each
+// declared phase, evaluates the branch, restores the prior phase, and collapses
+// the branches with `+`.
+fn tm_superpose_phase_sum(a: u64, b: u64, c: u64) -> u64 {
+    return superpose {
+        Phase(5): a,
+        Phase(6): b,
+        Phase(7): c
+    };
+}
+
+// Returns the sum of the current phase ids observed inside each labeled branch.
+// Expected result: 5 + 6 + 7 = 18.
+fn tm_superpose_phase_ids() -> u64 {
+    return superpose {
+        Phase(5): phase_get(),
+        Phase(6): phase_get(),
+        Phase(7): phase_get()
+    };
+}

@@ -9,4 +9,4 @@
 
 pub mod generator;
 
-pub use generator::CodeGenerator;
+pub use generator::{phase_runtime_source, CodeGenerator, CodegenConfig, RuntimeMode};

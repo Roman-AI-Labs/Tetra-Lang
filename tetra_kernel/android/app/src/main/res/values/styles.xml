@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TetraKernel" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#00d266</item>
+        <item name="colorPrimaryDark">#00994d</item>
+        <item name="colorAccent">#00ff88</item>
+        <item name="android:windowBackground">#0a0a14</item>
+        <item name="android:statusBarColor">#050510</item>
+        <item name="android:navigationBarColor">#050510</item>
+        <item name="android:textColorPrimary">#cccccc</item>
+        <item name="android:textColorSecondary">#888888</item>
+    </style>
+</resources>

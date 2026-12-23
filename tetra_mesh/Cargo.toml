@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tetramesh-core",
+    "crates/tetramesh-transport",
+    "crates/tetramesh-scheduler",
+    "crates/tetramesh-runtime",
+    "crates/tetramesh-android",
+    "crates/tetramesh-desktop",
+    "crates/tetramesh-bench",
+    "crates/tetramesh-fuzz",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace.package]
+edition = "2021"

@@ -805,9 +805,13 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::KwFor)?;
         self.expect(TokenKind::LParen)?;
         let name = self.parse_identifier()?;
-        // TODO: Implement proper "in" keyword parsing in lexer
-        // For now, we expect the identifier to be followed by the iterator expression directly
-        // This is a temporary solution until we add KwIn token support to the lexer
+        // Accept the conventional `for (item in collection)` form even though
+        // `in` is currently lexed as an identifier rather than a keyword.
+        if let TokenKind::Identifier(word) = &self.current_token.kind {
+            if word == "in" {
+                self.advance();
+            }
+        }
         let iterator = self.parse_expression()?;
         self.expect(TokenKind::RParen)?;
         let body = self.parse_block()?;

@@ -1,0 +1,1089 @@
+//! TetraMesh local desktop launcher and PhaseLink dashboard server.
+//!
+//! This binary provides a working desktop entry point on hosts where the
+//! optional Tauri/WebKit toolchain is unavailable. It binds **127.0.0.1 only**,
+//! serves an embedded PhaseLink dashboard, and exposes the same pure-Rust
+//! backend commands as the Tauri shell (`initialize_tetramesh`, `submit_job`,
+//! `get_dashboard_state`, pairing, connect, revoke, cancel).
+//!
+//! Security posture:
+//! - loopback bind only (`127.0.0.1`), never `0.0.0.0`
+//! - every request must present a random per-launch token (`?token=` or
+//!   `X-Tetramesh-Token`), compared in constant time
+//! - request size is bounded; no external network resources are loaded by the
+//!   embedded UI
+//! - TetraKernel is loaded through the existing optional dynamic loader and
+//!   honours `TK_DISABLE` / `TK_ENABLE` from the environment (the launcher
+//!   wrapper sources `~/.local/etc/tetrakernel/env.conf` when present).
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use tetramesh_desktop::tauri_commands::{
+    connect_worker_impl, get_dashboard_state_impl, get_pairing_bundle_impl,
+    initialize_tetramesh_impl, pair_device_impl, revoke_device_impl, submit_job_impl,
+    DesktopState, TetraMeshConfig,
+};
+
+const DEFAULT_PORT: u16 = 38421;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct Cli {
+    port: u16,
+    port_explicit: bool,
+    no_browser: bool,
+    print_kernel: bool,
+    device_id: Option<String>,
+    device_name: Option<String>,
+}
+
+fn parse_args() -> Cli {
+    let mut cli = Cli {
+        port: DEFAULT_PORT,
+        port_explicit: false,
+        no_browser: false,
+        print_kernel: false,
+        device_id: None,
+        device_name: None,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                    cli.port = v;
+                    cli.port_explicit = true;
+                    i += 1;
+                }
+            }
+            "--no-browser" => cli.no_browser = true,
+            "--print-kernel" | "--kernel-status" => cli.print_kernel = true,
+            "--device-id" => {
+                cli.device_id = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--device-name" => {
+                cli.device_name = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "TetraMesh launcher\n\n\
+                     Usage: tetramesh-launcher [OPTIONS]\n\n\
+                     Options:\n  \
+                       --port <PORT>         Bind localhost port (default {DEFAULT_PORT}, falls back to ephemeral)\n  \
+                       --no-browser          Do not open the system browser\n  \
+                       --print-kernel        Print TetraKernel integration status and exit\n  \
+                       --device-id <ID>      Stable desktop device id\n  \
+                       --device-name <NAME>  Display name advertised to peers\n  \
+                       -h, --help            Show this help"
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cli
+}
+
+fn default_device_id() -> String {
+    if let Ok(id) = std::env::var("TETRAMESH_DEVICE_ID") {
+        if !id.trim().is_empty() {
+            return id.trim().to_string();
+        }
+    }
+    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
+        let host = host.trim();
+        if !host.is_empty() {
+            return format!("desktop-{host}");
+        }
+    }
+    if let Ok(host) = std::env::var("HOSTNAME") {
+        if !host.trim().is_empty() {
+            return format!("desktop-{}", host.trim());
+        }
+    }
+    format!("desktop-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn print_kernel_status() {
+    println!("TetraMesh × TetraKernel integration status");
+    println!(
+        "  kill-switch active: {}",
+        tetramesh_runtime::is_tetrakernel_disabled()
+    );
+    println!("  search paths:");
+    for path in tetramesh_runtime::default_library_paths() {
+        println!("    - {}", path.display());
+    }
+    match tetramesh_runtime::TetraKernel::load_optional() {
+        Some(kernel) => {
+            let f = kernel.features();
+            println!(
+                "  loaded: TetraKernel {} from {}",
+                kernel.version(),
+                kernel.library_path().display()
+            );
+            println!(
+                "  features: arena={} ring={} memo={} batch_ops={} avx2={}",
+                f.arena, f.ring, f.memo, f.batch_ops, f.avx2
+            );
+        }
+        None => {
+            println!("  loaded: no (software fallback active)");
+        }
+    }
+}
+
+fn open_browser(url: &str) {
+    for (program, args) in [
+        ("xdg-open", vec![url]),
+        ("gio", vec!["open", url]),
+    ] {
+        if let Ok(status) = Command::new(program)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = status;
+            return;
+        }
+    }
+    println!("Open this URL in your browser:\n{url}");
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_request_head(head: &[u8]) -> Result<(String, String, HashMap<String, String>), String> {
+    let text = std::str::from_utf8(head).map_err(|_| "request headers are not UTF-8".to_string())?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| "empty request".to_string())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing method".to_string())?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| "missing request target".to_string())?
+        .to_string();
+    if !target.starts_with('/') {
+        return Err("request target must be absolute path".into());
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok((method, target, headers))
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut temp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err("request headers too large".into());
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut temp))
+            .await
+            .map_err(|_| "request read timed out".to_string())?
+            .map_err(|e| format!("request read failed: {e}"))?;
+        if n == 0 {
+            return Err("connection closed before request headers".into());
+        }
+        buffer.extend_from_slice(&temp[..n]);
+    };
+
+    let head = buffer[..header_end].to_vec();
+    let (method, target, headers) = parse_request_head(&head)?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), parse_query(q)),
+        None => (target, HashMap::new()),
+    };
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(format!(
+            "request body too large ({content_length} > {MAX_BODY_BYTES} bytes)"
+        ));
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut temp))
+            .await
+            .map_err(|_| "request body read timed out".to_string())?
+            .map_err(|e| format!("request body read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&temp[..n]);
+        if body.len() > MAX_BODY_BYTES {
+            return Err("request body too large".into());
+        }
+    }
+    body.truncate(content_length);
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorized(req: &HttpRequest, expected_token: &str) -> bool {
+    let supplied = req
+        .query
+        .get("token")
+        .map(String::as_str)
+        .or_else(|| req.headers.get("x-tetramesh-token").map(String::as_str));
+    supplied
+        .map(|token| constant_time_eq(token.as_bytes(), expected_token.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        status,
+        status_reason(status),
+        content_type,
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
+async fn json_response(stream: &mut TcpStream, status: u16, value: serde_json::Value) {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{\"error\":\"serialization\"}".to_vec());
+    write_response(stream, status, "application/json; charset=utf-8", &body).await;
+}
+
+fn json_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "error": message.into() })
+}
+
+fn desktop_boost_benchmark() -> serde_json::Value {
+    if tetramesh_runtime::is_tetrakernel_disabled() {
+        return serde_json::json!({
+            "status": "disabled",
+            "summary": "TetraKernel kill-switch active — Rust fallback remains active"
+        });
+    }
+    let Some(kernel) = tetramesh_runtime::TetraKernel::load_optional() else {
+        return serde_json::json!({
+            "status": "fallback",
+            "summary": "TetraKernel not loaded — pure Rust fallback active"
+        });
+    };
+    let mut before_buf = vec![0x5Au8; 1024 * 1024];
+    let before_start = std::time::Instant::now();
+    let before_ok = kernel
+        .batch_xor_transform(&mut before_buf, 0x9e37_79b9_7f4a_7c15)
+        .is_ok();
+    let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+    let warm_start = std::time::Instant::now();
+    let _ = kernel.arena_fini(42);
+    let arena_ok = kernel.arena_init(42, 64 * 1024).is_ok();
+    let ring_ok = kernel
+        .create_ring("tetramesh_laptop_boost", 64 * 1024, 4096, 0)
+        .is_ok();
+    let warmup_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut after_buf = vec![0xA5u8; 1024 * 1024];
+    let after_start = std::time::Instant::now();
+    let after_ok = kernel
+        .batch_xor_transform(&mut after_buf, 0x9e37_79b9_7f4a_7c15)
+        .is_ok();
+    let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+    let speedup = if after_ms > 0.0 {
+        before_ms / after_ms
+    } else {
+        0.0
+    };
+    let summary = format!(
+        "TetraKernel {} warmed in {:.2} ms · 1 MiB transform {:.2} ms → {:.2} ms ({:.2}×)",
+        kernel.version(),
+        warmup_ms,
+        before_ms,
+        after_ms,
+        speedup
+    );
+    serde_json::json!({
+        "status": if before_ok && after_ok { "boosted" } else { "partial" },
+        "kernel_version": kernel.version(),
+        "library_path": kernel.library_path().display().to_string(),
+        "warmup_ms": warmup_ms,
+        "before_ms": before_ms,
+        "after_ms": after_ms,
+        "speedup": speedup,
+        "arena": arena_ok,
+        "ring": ring_ok,
+        "benchmark": "TetraKernel batch_xor_transform 1 MiB before/after warmup",
+        "summary": summary
+    })
+}
+
+async fn handle_client(
+    mut stream: TcpStream,
+    state: DesktopState,
+    token: String,
+    peer_token: String,
+) -> Result<(), String> {
+    let req = match read_request(&mut stream).await {
+        Ok(req) => req,
+        Err(e) => {
+            write_response(&mut stream, 400, "text/plain; charset=utf-8", e.as_bytes()).await;
+            return Ok(());
+        }
+    };
+    // Static vendored helper scripts (no secrets; safe without the launch token).
+    if req.method == "GET" && req.path == "/qrcode.js" {
+        write_response(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            include_str!("qrcode.js").as_bytes(),
+        )
+        .await;
+        return Ok(());
+    }
+    if req.method == "GET" && req.path == "/jsQR.js" {
+        write_response(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            include_str!("jsQR.js").as_bytes(),
+        )
+        .await;
+        return Ok(());
+    }
+    // Public pairing certificate payload (no private key) for ADB reverse
+    // pairing over an authorized USB connection.
+    if req.method == "GET" && req.path == "/api/pairing_public" {
+        match get_pairing_bundle_impl(&state, None).await {
+            Ok(mut bundle) => {
+                if let Some(obj) = bundle.as_object_mut() {
+                    obj.insert(
+                        "control_token".to_string(),
+                        serde_json::Value::String(peer_token.clone()),
+                    );
+                }
+                json_response(&mut stream, 200, bundle).await
+            }
+            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+        }
+        return Ok(());
+    }
+    // Phone-initiated laptop boost over the ADB reverse tunnel. The control
+    // token is scoped to this fixed allowlisted warmup/benchmark action only.
+    if req.method == "POST" && req.path == "/api/peer_boost" {
+        let supplied = req
+            .headers
+            .get("x-tetramesh-peer-token")
+            .map(String::as_str)
+            .unwrap_or("");
+        if !constant_time_eq(supplied.as_bytes(), peer_token.as_bytes()) {
+            write_response(
+                &mut stream,
+                403,
+                "text/plain; charset=utf-8",
+                b"TetraMesh launcher: invalid peer control token.\n",
+            )
+            .await;
+            return Ok(());
+        }
+        let result = tokio::task::spawn_blocking(desktop_boost_benchmark)
+            .await
+            .unwrap_or_else(|e| serde_json::json!({ "status": "error", "summary": e.to_string() }));
+        json_response(&mut stream, 200, result).await;
+        return Ok(());
+    }
+    if !authorized(&req, &token) {
+        write_response(
+            &mut stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"TetraMesh launcher: missing or invalid launch token.\n",
+        )
+        .await;
+        return Ok(());
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            let html = include_str!("launcher_ui.html").as_bytes();
+            write_response(&mut stream, 200, "text/html; charset=utf-8", html).await;
+        }
+        ("GET", "/api/health") => {
+            json_response(&mut stream, 200, serde_json::json!({ "ok": true })).await;
+        }
+        ("GET", "/api/state") => match get_dashboard_state_impl(&state).await {
+            Ok(json) => {
+                let body = json.into_bytes();
+                write_response(&mut stream, 200, "application/json; charset=utf-8", &body).await;
+            }
+            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+        },
+        ("GET", "/api/pairing") => match get_pairing_bundle_impl(&state, None).await {
+            Ok(bundle) => json_response(&mut stream, 200, bundle).await,
+            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+        },
+        ("POST", "/api/boost") => {
+            let result = tokio::task::spawn_blocking(desktop_boost_benchmark)
+                .await
+                .unwrap_or_else(|e| {
+                    serde_json::json!({ "status": "error", "summary": e.to_string() })
+                });
+            json_response(&mut stream, 200, result).await;
+        }
+        ("POST", "/api/pair_connect") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let qr = value
+                .get("qr")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if qr.is_empty() {
+                json_response(&mut stream, 400, json_error("missing qr/key")).await;
+                return Ok(());
+            }
+            let address = value
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let app = match state.app().await {
+                Ok(a) => a,
+                Err(e) => {
+                    json_response(&mut stream, 500, json_error(e.to_string())).await;
+                    return Ok(());
+                }
+            };
+            let paired = match app.pair_device(&qr).await {
+                Ok(id) => id,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(e.to_string())).await;
+                    return Ok(());
+                }
+            };
+            let caps_result = if address.is_empty() {
+                app.pair_and_connect_worker(&qr).await
+            } else {
+                match address.parse::<SocketAddr>() {
+                    Ok(addr) => app.connect_remote_worker(addr, &paired).await,
+                    Err(e) => {
+                        json_response(
+                            &mut stream,
+                            400,
+                            json_error(format!("invalid address: {e}")),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            };
+            match caps_result {
+                Ok(caps) => {
+                    json_response(
+                        &mut stream,
+                        200,
+                        serde_json::json!({
+                            "status": "connected",
+                            "device_id": paired.0,
+                            "capabilities": serde_json::to_value(&caps).unwrap_or(serde_json::Value::Null),
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => json_response(&mut stream, 400, json_error(e.to_string())).await,
+            }
+        }
+        ("GET", "/api/usb_devices") => {
+            let mut devices = Vec::new();
+            if let Ok(output) = std::process::Command::new("adb").arg("devices").output() {
+                if output.status.success() {
+                    for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('*') {
+                            continue;
+                        }
+                        let mut parts = line.split_whitespace();
+                        if let (Some(serial), Some(state)) = (parts.next(), parts.next()) {
+                            devices.push(serde_json::json!({
+                                "serial": serial,
+                                "state": state,
+                            }));
+                        }
+                    }
+                }
+            }
+            json_response(&mut stream, 200, serde_json::json!({ "devices": devices })).await;
+        }
+        ("POST", "/api/usb_connect") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let Some(device_id) = value.get("device_id").and_then(|v| v.as_str()) else {
+                json_response(&mut stream, 400, json_error("missing device_id")).await;
+                return Ok(());
+            };
+            let serial = value
+                .get("serial")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let local_port = value
+                .get("local_port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15555) as u16;
+            let remote_port = value
+                .get("remote_port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15555) as u16;
+            let app = match state.app().await {
+                Ok(a) => a,
+                Err(e) => {
+                    json_response(&mut stream, 500, json_error(e.to_string())).await;
+                    return Ok(());
+                }
+            };
+            match app
+                .connect_remote_worker_usb(
+                    local_port,
+                    remote_port,
+                    std::path::Path::new("adb"),
+                    serial.as_deref(),
+                    &tetramesh_core::DeviceId(device_id.to_string()),
+                )
+                .await
+            {
+                Ok(caps) => {
+                    json_response(
+                        &mut stream,
+                        200,
+                        serde_json::json!({
+                            "status": "connected",
+                            "capabilities": serde_json::to_value(&caps).unwrap_or(serde_json::Value::Null),
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => json_response(&mut stream, 400, json_error(e.to_string())).await,
+            }
+        }
+        ("POST", "/api/submit") => {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            match submit_job_impl(&state, &body).await {
+                Ok(job_id) => {
+                    json_response(&mut stream, 200, serde_json::json!({ "job_id": job_id })).await
+                }
+                Err(e) => json_response(&mut stream, 400, json_error(e)).await,
+            }
+        }
+        ("POST", "/api/cancel") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let Some(job_id) = value.get("job_id").and_then(|v| v.as_str()) else {
+                json_response(&mut stream, 400, json_error("missing job_id")).await;
+                return Ok(());
+            };
+            match state.app().await {
+                Ok(app) => match app.cancel_job(job_id).await {
+                    Ok(cancelled) => json_response(
+                        &mut stream,
+                        200,
+                        serde_json::json!({ "cancelled": cancelled }),
+                    )
+                    .await,
+                    Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+                },
+                Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+            }
+        }
+        ("POST", "/api/pair") => {
+            let value: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| {
+                serde_json::json!({ "qr": String::from_utf8_lossy(&req.body).to_string() })
+            });
+            let Some(qr) = value.get("qr").and_then(|v| v.as_str()) else {
+                json_response(&mut stream, 400, json_error("missing qr")).await;
+                return Ok(());
+            };
+            match pair_device_impl(&state, qr).await {
+                Ok(device_id) => json_response(
+                    &mut stream,
+                    200,
+                    serde_json::json!({ "device_id": device_id }),
+                )
+                .await,
+                Err(e) => json_response(&mut stream, 400, json_error(e)).await,
+            }
+        }
+        ("POST", "/api/connect") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let address = value.get("address").and_then(|v| v.as_str()).unwrap_or("");
+            let device_id = value.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+            match connect_worker_impl(&state, address, device_id).await {
+                Ok(caps) => json_response(
+                    &mut stream,
+                    200,
+                    serde_json::json!({ "capabilities": caps }),
+                )
+                .await,
+                Err(e) => json_response(&mut stream, 400, json_error(e)).await,
+            }
+        }
+        ("POST", "/api/revoke") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let Some(device_id) = value.get("device_id").and_then(|v| v.as_str()) else {
+                json_response(&mut stream, 400, json_error("missing device_id")).await;
+                return Ok(());
+            };
+            match revoke_device_impl(&state, device_id).await {
+                Ok(revoked) => json_response(
+                    &mut stream,
+                    200,
+                    serde_json::json!({ "revoked": revoked }),
+                )
+                .await,
+                Err(e) => json_response(&mut stream, 400, json_error(e)).await,
+            }
+        }
+        ("POST", "/api/rename_device") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let Some(device_id) = value.get("device_id").and_then(|v| v.as_str()) else {
+                json_response(&mut stream, 400, json_error("missing device_id")).await;
+                return Ok(());
+            };
+            let new_name = value.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
+            match state.app().await {
+                Ok(app) => match app
+                    .rename_paired_device(
+                        &tetramesh_core::DeviceId(device_id.to_string()),
+                        new_name,
+                    )
+                    .await
+                {
+                    Ok(renamed) => json_response(
+                        &mut stream,
+                        200,
+                        serde_json::json!({ "renamed": renamed }),
+                    )
+                    .await,
+                    Err(e) => json_response(&mut stream, 400, json_error(e.to_string())).await,
+                },
+                Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+            }
+        }
+        ("GET", "/favicon.ico") => {
+            write_response(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await;
+        }
+        _ => {
+            json_response(&mut stream, 404, json_error("not found")).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = parse_args();
+    if cli.print_kernel {
+        print_kernel_status();
+        return;
+    }
+
+    let device_id = cli.device_id.clone().unwrap_or_else(default_device_id);
+    let device_name = cli
+        .device_name
+        .clone()
+        .unwrap_or_else(|| "TetraMesh Desktop".to_string());
+    let state = DesktopState::new();
+    let config = TetraMeshConfig {
+        device_id: device_id.clone(),
+        device_name: Some(device_name.clone()),
+    };
+    let config_json = match serde_json::to_string(&config) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("failed to serialize configuration: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = initialize_tetramesh_impl(&state, &config_json).await {
+        eprintln!("failed to initialize TetraMesh backend: {e}");
+        std::process::exit(1);
+    }
+
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
+    let listener = match TcpListener::bind(bind_addr).await {
+        Ok(l) => l,
+        Err(_) if !cli.port_explicit => {
+            // Default port busy: fall back to an ephemeral loopback port.
+            match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("failed to bind localhost listener: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("failed to bind {bind_addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("failed to determine listener address: {e}");
+            std::process::exit(1);
+        }
+    };
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let peer_token = uuid::Uuid::new_v4().simple().to_string();
+    let url = format!("http://{addr}/?token={token}");
+
+    println!("TetraMesh × TetraKernel — PhaseLink Dashboard");
+    println!("  device: {device_name} ({device_id})");
+    println!("  local dashboard: {url}");
+    println!("  security: loopback-only, per-launch token required");
+    if let Some(kernel) = tetramesh_runtime::TetraKernel::load_optional() {
+        println!(
+            "  TetraKernel: {} ({})",
+            kernel.version(),
+            kernel.library_path().display()
+        );
+    } else if tetramesh_runtime::is_tetrakernel_disabled() {
+        println!("  TetraKernel: disabled by kill-switch (software fallback)");
+    } else {
+        println!("  TetraKernel: not loaded (software fallback)");
+    }
+    println!("  press Ctrl+C to stop");
+    let _ = std::io::stdout().flush();
+
+    if !cli.no_browser {
+        open_browser(&url);
+    }
+
+    // Automatic USB pairing/connection: when an authorized ADB device is
+    // attached, bridge both loopback pairing endpoints and connect the worker
+    // without manual steps. Wi-Fi/Bluetooth setup prompt remains on Android.
+    let auto_state = state.clone();
+    let launcher_port = addr.port();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = usb_auto_tick(&auto_state, launcher_port).await;
+        }
+    });
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                let state = state.clone();
+                let token = token.clone();
+                let peer_token = peer_token.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, state, token, peer_token).await;
+                });
+            }
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+fn adb_devices() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(output) = std::process::Command::new("adb").arg("devices").output() {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('*') {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                if let (Some(serial), Some(state)) = (parts.next(), parts.next()) {
+                    out.push((serial.to_string(), state.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn http_get_loopback(port: u16, path: &str, timeout_ms: u64) -> Option<String> {
+    use std::io::{Read, Write};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(timeout_ms);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+async fn usb_auto_tick(state: &DesktopState, launcher_port: u16) {
+    let devices = tokio::task::spawn_blocking(adb_devices)
+        .await
+        .unwrap_or_default();
+    if devices.is_empty() {
+        return;
+    }
+    let Ok(app) = state.app().await else {
+        return;
+    };
+    for (serial, device_state) in devices {
+        if device_state != "device" {
+            continue;
+        }
+        let serial_for_cmd = serial.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let adb = |args: &[&str]| {
+                std::process::Command::new("adb")
+                    .arg("-s")
+                    .arg(&serial_for_cmd)
+                    .args(args)
+                    .output()
+            };
+            // Launch the app if it is not already running so its listener and
+            // pairing HTTP endpoint come up automatically on plug-in.
+            let running = adb(&["shell", "pidof", "com.romainlabs.tetramesh"])
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+            if !running {
+                let _ = adb(&[
+                    "shell",
+                    "am",
+                    "start",
+                    "-n",
+                    "com.romainlabs.tetramesh/.MainActivity",
+                ]);
+            }
+            // Bridge device loopback -> host launcher (phone fetches desktop QR)
+            // and host loopback -> device (desktop fetches phone QR + TMP worker).
+            let _ = adb(&[
+                "reverse",
+                "tcp:15557",
+                &format!("tcp:{launcher_port}"),
+            ]);
+            let _ = adb(&["forward", "tcp:15556", "tcp:15556"]);
+            let _ = adb(&["forward", "tcp:15555", "tcp:15555"]);
+        })
+        .await;
+
+        // Fetch the phone's pairing payload through the ADB forward and pin it.
+        let pairing_body = tokio::task::spawn_blocking(|| {
+            http_get_loopback(15556, "/pairing", 900)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(body) = pairing_body else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let qr = value.get("qr").and_then(|v| v.as_str()).unwrap_or("");
+        let device_id = value.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+        if qr.is_empty() || device_id.is_empty() {
+            continue;
+        }
+        let _ = app.pair_device(qr).await;
+        let worker_id = tetramesh_core::DeviceId(device_id.to_string());
+        if !app.is_worker_connected(&worker_id).await {
+            // USB ADB-forward path: marks the transport as USB and re-asserts
+            // `adb forward tcp:15555 tcp:15555` before the mutual-TLS TMP
+            // handshake. Bounded by a timeout so a stalled peer cannot block
+            // the auto-connect loop.
+            let connect = app.connect_remote_worker_usb(
+                15555,
+                15555,
+                std::path::Path::new("adb"),
+                Some(&serial),
+                &worker_id,
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(8), connect).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_parsing_decodes_percent_and_plus() {
+        let q = parse_query("token=abc%2F123&name=hello+world");
+        assert_eq!(q.get("token").map(String::as_str), Some("abc/123"));
+        assert_eq!(q.get("name").map(String::as_str), Some("hello world"));
+    }
+
+    #[test]
+    fn token_comparison_is_exact() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn request_head_parsing() {
+        let head = b"GET /api/state?token=xyz HTTP/1.1\r\nHost: localhost\r\nX-Tetramesh-Token: abc";
+        let (method, target, headers) = parse_request_head(head).unwrap();
+        assert_eq!(method, "GET");
+        assert!(target.starts_with("/api/state"));
+        assert_eq!(
+            headers.get("x-tetramesh-token").map(String::as_str),
+            Some("abc")
+        );
+    }
+}

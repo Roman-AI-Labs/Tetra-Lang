@@ -9,6 +9,17 @@
 use crate::compiler::parser::ast::*;
 use std::collections::{HashMap, HashSet};
 
+/// How the self-contained phase runtime is provided to generated code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMode {
+    /// Inline the phase/emit runtime into each generated file (default,
+    /// backwards compatible for standalone programs).
+    Embedded,
+    /// Omit inline runtime; generated code imports `runtime_path::*`.
+    /// Hosts provide the runtime once via [`phase_runtime_source`].
+    External,
+}
+
 /// Configuration options for code generation.
 #[derive(Debug, Clone)]
 pub struct CodegenConfig {
@@ -20,6 +31,11 @@ pub struct CodegenConfig {
     pub runtime_module: String,
     /// Additional Rust source files to include
     pub extra_includes: Vec<String>,
+    /// Whether the self-contained phase/emit runtime is inlined or external.
+    pub runtime_mode: RuntimeMode,
+    /// Module path used for the self-contained runtime when
+    /// `runtime_mode == RuntimeMode::External`.
+    pub runtime_path: String,
 }
 
 impl Default for CodegenConfig {
@@ -29,6 +45,8 @@ impl Default for CodegenConfig {
             pretty_print: true,
             runtime_module: "tetra_rt".to_string(),
             extra_includes: Vec::new(),
+            runtime_mode: RuntimeMode::Embedded,
+            runtime_path: "tetra_runtime".to_string(),
         }
     }
 }
@@ -71,6 +89,9 @@ pub struct CodeGenerator {
     /// Function name → returns an unsigned integer type. Lets call results be
     /// treated as unsigned without a full type-inference pass.
     fn_returns_unsigned: HashMap<String, bool>,
+    /// Whether the shared `sincos_taylor` helper has been emitted for the
+    /// current compilation (per-generator state, not a global static).
+    sincos_emitted: bool,
 }
 
 impl CodeGenerator {
@@ -90,6 +111,7 @@ impl CodeGenerator {
             uses_http_rt: false,
             unsigned_vars: HashSet::new(),
             fn_returns_unsigned: HashMap::new(),
+            sincos_emitted: false,
         }
     }
 
@@ -109,6 +131,7 @@ impl CodeGenerator {
             uses_http_rt: false,
             unsigned_vars: HashSet::new(),
             fn_returns_unsigned: HashMap::new(),
+            sincos_emitted: false,
         }
     }
 
@@ -136,6 +159,7 @@ impl CodeGenerator {
         self.uses_http_rt = false;
         self.unsigned_vars.clear();
         self.fn_returns_unsigned.clear();
+        self.sincos_emitted = false;
     }
 
     // ========================================================================
@@ -193,13 +217,23 @@ impl CodeGenerator {
         }
     }
 
-    /// Generate a Rust expression for a PhaseId literal.
+    /// Generate a Rust expression for a PhaseId literal (external runtime form).
     fn phase_id_expr(&self, phase_id: &PhaseId) -> String {
         match phase_id {
-            PhaseId::Single(n) => format!("tetra_rt::PhaseId::Single({})", n),
-            PhaseId::Range(start, end) => {
-                format!("tetra_rt::PhaseRange::new({}, {})", start, end)
-            }
+            PhaseId::Single(n) => format!("tetra_rt::PhaseId({}u32)", n),
+            PhaseId::Range(start, end) => format!(
+                "tetra_rt::PhaseRange::new(tetra_rt::PhaseId({}u32), tetra_rt::PhaseId({}u32))",
+                start, end
+            ),
+        }
+    }
+
+    /// Convert a PhaseId literal to its numeric phase id for the inline
+    /// self-contained phase runtime (`mv_phase_*`).
+    fn phase_id_u64(phase_id: &PhaseId) -> u64 {
+        match phase_id {
+            PhaseId::Single(n) => *n as u64,
+            PhaseId::Range(start, _) => *start as u64,
         }
     }
 
@@ -296,23 +330,34 @@ impl CodeGenerator {
             self.writeln("");
         }
 
-        // MultiVector support: emitted only when the program uses the carrier,
-        // so scalar-only programs (and the hot benchmark paths) are unaffected.
-        if self.uses_multivector {
-            self.write_multivector_support();
+        // External self-contained runtime: import the host-provided runtime once
+        // instead of inlining duplicate thread-local state into this file.
+        let uses_self_contained_rt =
+            self.uses_phase_rt || self.uses_emit || self.uses_multivector;
+        if self.config.runtime_mode == RuntimeMode::External && uses_self_contained_rt {
+            self.writeln(&format!("use {}::*;", self.config.runtime_path));
+            self.writeln("");
         }
 
-        // Self-contained 4D phase runtime: phase state, phase-local memory,
-        // fold/unfold. Emitted inline so micro-benchmarks compile standalone.
-        if self.uses_phase_rt {
-            self.write_phase_runtime_support();
-        }
+        if self.config.runtime_mode == RuntimeMode::Embedded {
+            // MultiVector support: emitted only when the program uses the carrier,
+            // so scalar-only programs (and the hot benchmark paths) are unaffected.
+            if self.uses_multivector {
+                self.write_multivector_support();
+            }
 
-        // Minimal stdout primitive: emit_u64 streams one decimal integer + '\n'
-        // per call. This is the only structured-output channel (the language
-        // has no string-formatting builtins); an external harness renders.
-        if self.uses_emit {
-            self.write_emit_support();
+            // Self-contained 4D phase runtime: phase state, phase-local memory,
+            // fold/unfold. Emitted inline so micro-benchmarks compile standalone.
+            if self.uses_phase_rt {
+                self.write_phase_runtime_support();
+            }
+
+            // Minimal stdout primitive: emit_u64 streams one decimal integer + '\n'
+            // per call. This is the only structured-output channel (the language
+            // has no string-formatting builtins); an external harness renders.
+            if self.uses_emit {
+                self.write_emit_support();
+            }
         }
 
         // Experimental localhost-only HTTP accept loop primitives. Framing and
@@ -467,7 +512,9 @@ pub fn mv_emit_u64(v: u64) {
             // Phase support may already have been written earlier in the header.
             // If the program only called http_* without phase_*, emit phase now.
             self.uses_phase_rt = true;
-            self.write_phase_runtime_support();
+            if self.config.runtime_mode == RuntimeMode::Embedded {
+                self.write_phase_runtime_support();
+            }
         }
         self.writeln(
             r#"// ─── Experimental localhost HTTP framing (PhaseServer) ───────────
@@ -878,6 +925,98 @@ pub fn mv_phase_read(slot: u64) -> u64 {
         }
         0
     })
+}
+
+/// Assert the current phase equals `expected`; panics with a clear message.
+pub fn mv_phase_assert(expected: u64) -> u64 {
+    let current = mv_phase_get();
+    assert_eq!(
+        current, expected,
+        "phase assertion failed: expected phase {}, current phase {}",
+        expected, current
+    );
+    current
+}
+
+/// Whether the current phase has a stored value for `slot` (1/0).
+pub fn mv_phase_has(slot: u64) -> u64 {
+    let ph = mv_phase_get();
+    MV_PHASE_STORE.with(|s| {
+        s.borrow()
+            .iter()
+            .any(|entry| entry.0 == ph && entry.1 == slot) as u64
+    })
+}
+
+/// Remove one slot from the current phase; returns 1 if removed, 0 if absent.
+pub fn mv_phase_clear(slot: u64) -> u64 {
+    let ph = mv_phase_get();
+    MV_PHASE_STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        let before = store.len();
+        store.retain(|entry| !(entry.0 == ph && entry.1 == slot));
+        (store.len() < before) as u64
+    })
+}
+
+/// Remove all phase-local slots for the current phase; returns removed count.
+pub fn mv_phase_reset() -> u64 {
+    let ph = mv_phase_get();
+    MV_PHASE_STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        let before = store.len();
+        store.retain(|entry| entry.0 != ph);
+        (before - store.len()) as u64
+    })
+}
+
+/// Phase-bound generic value carrier for `fold(value, Phase(n))` and
+/// `unfold(folded)`. Binding is enforced at unfold time; scalar opacity is
+/// provided by `mv_fold_scalar`. This is phase binding, not encryption.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MvFolded<T> {
+    value: T,
+    bound_phase: u64,
+}
+
+/// Bind a value to `target_phase` (generic fold form).
+pub fn mv_fold_value<T>(value: T, target_phase: u64) -> MvFolded<T> {
+    MvFolded {
+        value,
+        bound_phase: target_phase,
+    }
+}
+
+/// Unfold a phase-bound value; panics on phase mismatch.
+pub fn mv_unfold_value<T>(folded: MvFolded<T>) -> T {
+    assert_eq!(
+        mv_phase_get(),
+        folded.bound_phase,
+        "phase mismatch on unfold: value bound to phase {}, current phase {}",
+        folded.bound_phase,
+        mv_phase_get()
+    );
+    folded.value
+}
+
+/// RAII phase guard: transitions to `to` and restores the previous phase on
+/// drop, so generated transition functions cannot leak their working phase.
+pub struct MvPhaseGuard {
+    prev: u64,
+}
+
+impl MvPhaseGuard {
+    pub fn enter(to: u64) -> Self {
+        Self {
+            prev: mv_phase_transition(to),
+        }
+    }
+}
+
+impl Drop for MvPhaseGuard {
+    fn drop(&mut self) {
+        let _ = mv_phase_transition(self.prev);
+    }
 }
 
 /// SplitMix64-style key spread, as a cheap integer bijection (no external deps).
@@ -1411,7 +1550,7 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
     /// management. They check the current phase, perform the transition logic,
     /// and update the phase context.
     fn generate_transition(&mut self, transition_decl: &TransitionDecl) {
-        self.use_runtime_feature("phase_transition");
+        self.uses_phase_rt = true;
         self.debug_comment(&format!(
             "Transition: {} from {:?} to {:?}",
             transition_decl.name.name,
@@ -1436,13 +1575,6 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
             None => String::new(),
         };
 
-        // Transition attribute with phase info
-        self.indent_line(&format!(
-            "#[tetra_transition(from = {}, to = {})]",
-            self.phase_id_expr(&transition_decl.from_phase),
-            self.phase_id_expr(&transition_decl.to_phase),
-        ));
-
         // Function signature
         self.indent_line(&format!(
             "pub fn {}_{}_to_{}({}){} {{",
@@ -1454,18 +1586,17 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
         ));
         self.push_indent();
 
-        // Phase context setup
+        // Self-contained phase transition: validate the source phase (debug
+        // builds) and persist the target phase for the caller.
+        let from_phase = Self::phase_id_u64(&transition_decl.from_phase);
+        let to_phase = Self::phase_id_u64(&transition_decl.to_phase);
         self.indent_line(&format!(
-            "let _phase_ctx = tetra_rt::PhaseTransition::new(
-                {},
-                {},
-            );",
-            self.phase_id_expr(&transition_decl.from_phase),
-            self.phase_id_expr(&transition_decl.to_phase),
+            "debug_assert_eq!(mv_phase_get(), {from_phase}u64, \"transition {} called from wrong phase\");",
+            transition_decl.name.name
         ));
-
-        // Enter target phase context
-        self.indent_line("let _guard = _phase_ctx.enter();");
+        self.indent_line(&format!(
+            "let _ = mv_phase_transition({to_phase}u64);"
+        ));
         self.writeln("");
 
         // Body
@@ -1490,11 +1621,10 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
 
     /// Emit the shared `sincos_taylor` helper once per codegen session.
     fn emit_sincos_taylor_helper(&mut self) {
-        static mut SINCOS_EMITTED: bool = false;
-        if unsafe { SINCOS_EMITTED } {
+        if self.sincos_emitted {
             return;
         }
-        unsafe { SINCOS_EMITTED = true };
+        self.sincos_emitted = true;
         self.indent_line("#[inline(always)]");
         self.indent_line("fn sincos_taylor(x: f64) -> (f64, f64) {");
         self.push_indent();
@@ -1956,66 +2086,77 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
 
     // ─── 4D-Specific Statement Generation ───
 
-    /// Generate `fold_phase` as a runtime call.
+    /// Generate `fold(expr, Phase(n))` as a self-contained phase-bound carrier.
     fn generate_fold_phase_stmt(&mut self, fold: &FoldPhaseStmt) {
-        self.use_runtime_feature("fold");
+        self.uses_phase_rt = true;
         self.indent();
-        self.write("tetra_rt::fold(");
+        self.write("let _ = mv_fold_value(");
         self.generate_expr(&fold.source.node);
-        self.write(&format!(", {})", self.phase_id_expr(&fold.target_phase)));
-        self.writeln(";");
+        self.write(&format!(
+            ", {}u64);",
+            Self::phase_id_u64(&fold.target_phase)
+        ));
+        self.writeln("");
     }
 
-    /// Generate `unfold_phase` as a runtime call.
+    /// Generate `unfold(expr)` as a self-contained phase-bound unfold.
     fn generate_unfold_phase_stmt(&mut self, unfold: &UnfoldPhaseStmt) {
-        self.use_runtime_feature("unfold");
+        self.uses_phase_rt = true;
 
         if let Some(target_var) = &unfold.target_var {
             self.indent();
-            self.write(&format!("let {} = tetra_rt::unfold(", target_var.name));
+            self.write(&format!("let {} = mv_unfold_value(", target_var.name));
             self.generate_expr(&unfold.folded_expr.node);
             self.writeln(");");
         } else {
             self.indent();
-            self.write("tetra_rt::unfold(");
+            self.write("let _ = mv_unfold_value(");
             self.generate_expr(&unfold.folded_expr.node);
             self.writeln(");");
         }
     }
 
-    /// Generate `jump@Phase(n)` as a runtime call.
+    /// Generate `jump@Phase(n)` using the self-contained phase runtime.
     fn generate_jump_phase_stmt(&mut self, jump: &JumpPhaseStmt) {
-        self.use_runtime_feature("jump_phase");
+        self.uses_phase_rt = true;
 
-        let phase_expr = self.phase_id_expr(&jump.target_phase);
-
+        let target = Self::phase_id_u64(&jump.target_phase);
         if let Some(condition) = &jump.condition {
             self.indent();
             self.write("if ");
             self.generate_expr(&condition.node);
-            self.writeln(&format!(" {{ tetra_rt::jump_phase({}); }}", phase_expr));
+            self.writeln(&format!(
+                " {{ let _ = mv_phase_transition({}u64); }}",
+                target
+            ));
         } else {
-            self.indent_line(&format!("tetra_rt::jump_phase({});", phase_expr));
+            self.indent_line(&format!(
+                "let _ = mv_phase_transition({}u64);",
+                target
+            ));
         }
     }
 
-    /// Generate `continue@Phase(n)` as a runtime call.
+    /// Generate `continue@Phase(n)`: assert the current phase matches.
     fn generate_continue_phase_stmt(&mut self, cont: &ContinuePhaseStmt) {
-        self.use_runtime_feature("continue_phase");
+        self.uses_phase_rt = true;
         self.indent_line(&format!(
-            "tetra_rt::continue_phase({});",
-            self.phase_id_expr(&cont.target_phase)
+            "let _ = mv_phase_assert({}u64);",
+            Self::phase_id_u64(&cont.target_phase)
         ));
     }
 
-    /// Generate `assert_phase` as a runtime call.
+    /// Generate `assert_phase(condition, Phase(n))`.
     fn generate_assert_phase_stmt(&mut self, assert: &AssertPhaseStmt) {
-        self.use_runtime_feature("assert_phase");
+        self.uses_phase_rt = true;
         self.indent();
-        self.write("tetra_rt::assert_phase(");
+        self.write("assert!(");
         self.generate_expr(&assert.condition.node);
-        self.write(&format!(", {})", self.phase_id_expr(&assert.expected_phase)));
-        self.writeln(";");
+        self.writeln(", \"assert_phase condition failed\");");
+        self.indent_line(&format!(
+            "let _ = mv_phase_assert({}u64);",
+            Self::phase_id_u64(&assert.expected_phase)
+        ));
     }
 
     // ========================================================================
@@ -2337,8 +2478,8 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
             Expr::Unfold(unfold) => self.generate_unfold_expr(unfold),
             Expr::TransitionExpr(transition) => self.generate_transition_expr(transition),
             Expr::CurrentPhase => {
-                self.use_runtime_feature("current_phase");
-                self.write("tetra_rt::current_phase()");
+                self.uses_phase_rt = true;
+                self.write("(mv_phase_get() as u32)");
             }
         }
     }
@@ -2679,6 +2820,34 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     self.write(")");
                     return;
                 }
+                "phase_has" => {
+                    // phase_has(slot) -> 1 if the current phase has a value, else 0
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_has(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "phase_clear" => {
+                    // phase_clear(slot) -> 1 if removed, 0 if absent
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_clear(");
+                    let saved = std::mem::take(&mut self.output);
+                    self.generate_expr(&call.args[0].node);
+                    let rendered = std::mem::replace(&mut self.output, saved);
+                    self.write(&format!("{} as u64", rendered));
+                    self.write(")");
+                    return;
+                }
+                "phase_reset" => {
+                    // phase_reset() -> number of slots removed from current phase
+                    self.uses_phase_rt = true;
+                    self.write("mv_phase_reset()");
+                    return;
+                }
                 "fold_scalar" => {
                     // fold_scalar(value, key) -> folded u64
                     self.uses_phase_rt = true;
@@ -2961,26 +3130,33 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
 
     /// Generate a fold expression: `fold(data, Phase(n))`
     fn generate_fold_expr(&mut self, fold: &FoldExpr) {
-        self.use_runtime_feature("fold");
-        self.write("tetra_rt::fold(");
+        self.uses_phase_rt = true;
+        self.write("mv_fold_value(");
         self.generate_expr(&fold.data.node);
-        self.write(&format!(", {})", self.phase_id_expr(&fold.target_phase)));
+        self.write(&format!(
+            ", {}u64)",
+            Self::phase_id_u64(&fold.target_phase)
+        ));
     }
 
     /// Generate an unfold expression: `unfold(folded_data)`
     fn generate_unfold_expr(&mut self, unfold: &UnfoldExpr) {
-        self.use_runtime_feature("unfold");
-        self.write("tetra_rt::unfold(");
+        self.uses_phase_rt = true;
+        self.write("mv_unfold_value(");
         self.generate_expr(&unfold.folded_data.node);
         self.write(")");
     }
 
-    /// Generate a transition expression: `expr ->@Phase(n)`
+    /// Generate a transition expression: `expr ->@Phase(n)`.
+    /// Evaluates `expr` in the target phase and restores the prior phase.
     fn generate_transition_expr(&mut self, transition: &TransitionExpr) {
-        self.use_runtime_feature("phase_transition");
-        self.write("tetra_rt::phase_transition(");
+        self.uses_phase_rt = true;
+        let target = Self::phase_id_u64(&transition.target_phase);
+        self.write("{ let __tetra_prev_phase = mv_phase_get(); let _ = mv_phase_transition(");
+        self.write(&format!("{}u64);", target));
+        self.write(" let __tetra_transition_value = (");
         self.generate_expr(&transition.expr.node);
-        self.write(&format!(", {})", self.phase_id_expr(&transition.target_phase)));
+        self.write("); let _ = mv_phase_transition(__tetra_prev_phase); __tetra_transition_value }");
     }
 
     // ========================================================================
@@ -3152,6 +3328,18 @@ impl Default for CodeGenerator {
 // ============================================================================
 // Tests
 // ============================================================================
+
+/// Return the complete self-contained runtime source (MultiVector + phase
+/// runtime + emit helper) for hosts that compile generated code with
+/// [`RuntimeMode::External`] and want to include the runtime once.
+pub fn phase_runtime_source() -> String {
+    let mut generator = CodeGenerator::new();
+    generator.uses_multivector = true;
+    generator.write_multivector_support();
+    generator.write_phase_runtime_support();
+    generator.write_emit_support();
+    generator.output
+}
 
 #[cfg(test)]
 mod tests {
@@ -3427,7 +3615,7 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("if x > 10"));
+        assert!(output.contains("(x > 10)"));
         assert!(output.contains("} else {"));
     }
 
@@ -3456,7 +3644,7 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("while n > 0"));
+        assert!(output.contains("while (n > 0)"));
     }
 
     #[test]
@@ -3503,7 +3691,10 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("a + b * 2"));
+        // Binary expressions are intentionally fully parenthesized.
+        assert!(output.contains("a +"));
+        assert!(output.contains("b * 2"));
+        assert!(output.contains('('));
     }
 
     #[test]
@@ -3561,10 +3752,13 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("#[tetra_transition("));
         assert!(output.contains("fn encrypt_phase_0_to_phase_1("));
-        assert!(output.contains("let _phase_ctx = tetra_rt::PhaseTransition::new("));
-        assert!(output.contains("let _guard = _phase_ctx.enter();"));
+        assert!(output.contains("let _ = mv_phase_transition(1u64);"));
+        assert!(output.contains("debug_assert_eq!(mv_phase_get(), 0u64"));
+        assert!(!output.contains("#[tetra_transition("));
+        assert!(!output.contains("tetra_rt::PhaseTransition"));
+        assert!(!output.contains("tetra_rt::PhaseId::Single"));
+        assert!(output.contains("pub struct MvPhaseGuard"));
     }
 
     #[test]
@@ -3600,24 +3794,27 @@ mod tests {
     #[test]
     fn test_generate_fold_expr() {
         let source = r#"
-        fn secure(data: Vec<u8>) -> Folded<Vec<u8>> {
-            return fold(data, Phase(0));
+        fn secure(data: u64) -> u64 {
+            let folded = fold(data, Phase(0));
+            return 0;
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::fold("));
-        assert!(output.contains("PhaseId::Single(0)"));
+        assert!(output.contains("mv_fold_value("));
+        assert!(output.contains("0u64)"));
+        assert!(!output.contains("tetra_rt::fold("));
     }
 
     #[test]
     fn test_generate_unfold_expr() {
         let source = r#"
-        fn recover(folded: Folded<Vec<u8>>) -> Vec<u8> {
+        fn recover(folded: MvFolded<u64>) -> u64 {
             return unfold(folded);
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::unfold("));
+        assert!(output.contains("mv_unfold_value("));
+        assert!(!output.contains("tetra_rt::unfold("));
     }
 
     #[test]
@@ -3629,8 +3826,8 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::jump_phase(tetra_rt::PhaseId::Single(2));"));
-        assert!(output.contains("if flag { tetra_rt::jump_phase("));
+        assert!(output.contains("let _ = mv_phase_transition(2u64);"));
+        assert!(output.contains("if flag { let _ = mv_phase_transition(0u64); }"));
     }
 
     #[test]
@@ -3643,8 +3840,7 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::continue_phase("));
-        assert!(output.contains("PhaseId::Single(0)"));
+        assert!(output.contains("let _ = mv_phase_assert(0u64);"));
     }
 
     #[test]
@@ -3655,18 +3851,20 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::current_phase()"));
+        assert!(output.contains("(mv_phase_get() as u32)"));
     }
 
     #[test]
     fn test_generate_phase_transition_expr() {
         let source = r#"
-        fn shift(data: Vec<u8>) -> Vec<u8>@Phase(1) {
+        fn shift(data: u64) -> u64 {
             return data->@Phase(1);
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("tetra_rt::phase_transition("));
+        assert!(output.contains("mv_phase_transition(1u64);"));
+        assert!(output.contains("__tetra_transition_value"));
+        assert!(output.contains("mv_phase_transition(__tetra_prev_phase);"));
     }
 
     #[test]
@@ -3706,8 +3904,8 @@ mod tests {
 
         let mut generator = CodeGenerator::new();
         let output = generator.generate(&program);
-        assert!(output.contains("tetra_rt::assert_phase("));
-        assert!(output.contains("tetra_rt::PhaseId::Single(0)"));
+        assert!(output.contains("assert!("));
+        assert!(output.contains("let _ = mv_phase_assert(0u64);"));
     }
 
     // ─── Complete Programs ───
@@ -3734,10 +3932,11 @@ mod tests {
         assert!(output.contains("#[tetra_phase("));
         assert!(output.contains("struct Message"));
         assert!(output.contains("fn process"));
-        // Uses 4D constructs, so runtime imports must be emitted
+        // Phase-annotated struct keeps the external phase annotation import,
+        // while fold/unfold use the self-contained runtime.
         assert!(output.contains("use tetra_rt::*;"));
-        assert!(output.contains("tetra_rt::fold("));
-        assert!(output.contains("tetra_rt::unfold("));
+        assert!(output.contains("mv_fold_value("));
+        assert!(output.contains("mv_unfold_value("));
     }
 
     #[test]
@@ -3755,8 +3954,8 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("if n > 10"));
-        assert!(output.contains("} else if n > 5 {"));
+        assert!(output.contains("(n > 10)"));
+        assert!(output.contains("} else if (n > 5) {"));
         assert!(output.contains("} else {"));
     }
 
@@ -3829,7 +4028,158 @@ mod tests {
 
         let mut generator = CodeGenerator::new();
         let output = generator.generate(&program);
-        assert!(output.contains("|x, y| x + y"));
+        assert!(output.contains("|x, y|"));
+        assert!(output.contains("(x + y)"));
+    }
+
+    fn compile_rust_file(name: &str, source: &str) {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!(
+            "tetra_codegen_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("generated.rs");
+        std::fs::write(&file, source).unwrap();
+        let output_path = dir.join("libgenerated.rlib");
+        let status = Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-o"])
+            .arg(&output_path)
+            .arg(&file)
+            .output()
+            .expect("rustc should be available for generated-code compile tests");
+        let ok = status.status.success();
+        let stderr = String::from_utf8_lossy(&status.stderr).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ok,
+            "generated Rust failed to compile ({name}):\n{stderr}\n--- source ---\n{source}"
+        );
+    }
+
+    #[test]
+    fn test_generated_phase_kernel_compiles_standalone() {
+        let source = r#"
+        module phase_kernel;
+
+        transition advance@Phase(0)->@Phase(1)(value: u64) -> u64 {
+            let written = phase_write(0, value);
+            let read_back = phase_read(0);
+            let has_value = phase_has(0);
+            let cleared = phase_clear(0);
+            let reset = phase_reset();
+            return read_back + written + has_value + cleared + reset;
+        }
+
+        fn run(input: u64) -> u64 {
+            let prev = phase_transition(0);
+            let folded = fold_scalar(u64_to_f64(input), 7);
+            let observed = folded_observe(folded);
+            let unfolded = unfold_scalar(folded, 7);
+            let next = phase_transition(5);
+            let current = current_phase();
+            let sum = superpose { Phase(5): 1, Phase(6): 2 };
+            let generic = fold(input, Phase(5));
+            let unfolded_generic = unfold(generic);
+            jump@Phase(1);
+            continue@Phase(1);
+            return input + prev + next + sum + unfolded_generic;
+        }
+        "#;
+        let mut parser = crate::compiler::parser::Parser::new(source);
+        let program = parser.parse_program().expect("phase kernel should parse");
+        let mut checker = crate::compiler::typechecker::TypeChecker::new();
+        checker
+            .check_program(&program)
+            .expect("phase kernel should typecheck");
+        let mut generator = CodeGenerator::new();
+        let output = generator.generate(&program);
+        assert!(output.contains("mv_phase_transition(1u64)"));
+        assert!(output.contains("mv_phase_clear("));
+        assert!(output.contains("mv_phase_reset()"));
+        assert!(output.contains("mv_phase_has("));
+        assert!(!output.contains("tetra_rt::PhaseTransition"));
+        compile_rust_file("phase_kernel", &output);
+    }
+
+    #[test]
+    fn test_external_runtime_mode_compiles_shared_runtime() {
+        use std::process::Command;
+        let source = r#"
+        transition advance@Phase(0)->@Phase(1)(value: u64) -> u64 {
+            let written = phase_write(0, value);
+            return phase_read(0) + written;
+        }
+
+        fn run(input: u64) -> u64 {
+            let prev = phase_transition(0);
+            let folded = fold_scalar(u64_to_f64(input), 7);
+            let unfolded = unfold_scalar(folded, 7);
+            return input + prev;
+        }
+        "#;
+        let mut parser = crate::compiler::parser::Parser::new(source);
+        let program = parser.parse_program().unwrap();
+        let mut config = CodegenConfig::default();
+        config.runtime_mode = RuntimeMode::External;
+        config.runtime_path = "crate::tetra_runtime".to_string();
+        let mut generator = CodeGenerator::with_config(config);
+        let output = generator.generate(&program);
+        assert!(output.contains("use crate::tetra_runtime::*;"));
+        assert!(!output.contains("thread_local!"));
+        assert!(output.contains("mv_phase_transition"));
+
+        let runtime = phase_runtime_source();
+        let dir = std::env::temp_dir().join(format!(
+            "tetra_codegen_external_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tetra_runtime.rs"), runtime).unwrap();
+        std::fs::write(dir.join("generated.rs"), &output).unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "pub mod tetra_runtime;\npub mod generated;\n",
+        )
+        .unwrap();
+        let status = Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "-o",
+            ])
+            .arg(dir.join("libgenerated.rlib"))
+            .arg(dir.join("lib.rs"))
+            .output()
+            .expect("rustc should be available");
+        let ok = status.status.success();
+        let stderr = String::from_utf8_lossy(&status.stderr).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "external runtime build failed:\n{stderr}");
+    }
+
+    #[test]
+    fn test_sincos_state_resets_between_generations() {
+        let source = r#"
+        fn sin_taylor(x: f64) -> f64 {
+            return x;
+        }
+        "#;
+        let mut parser = crate::compiler::parser::Parser::new(source);
+        let program = parser.parse_program().unwrap();
+        let mut generator = CodeGenerator::new();
+        let first = generator.generate(&program);
+        let second = generator.generate(&program);
+        assert_eq!(first.matches("fn sincos_taylor").count(), 1);
+        assert_eq!(second.matches("fn sincos_taylor").count(), 1);
+        compile_rust_file("sincos_first", &first);
+        compile_rust_file("sincos_second", &second);
     }
 
     #[test]

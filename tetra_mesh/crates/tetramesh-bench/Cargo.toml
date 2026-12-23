@@ -1,0 +1,13 @@
+[package]
+name = "tetramesh-bench"
+version = "0.1.0"
+edition.workspace = true
+description = "Measured benchmark harness for TetraMesh workloads (Section 38)"
+license = "MIT"
+
+[dependencies]
+tetramesh-core = { path = "../tetramesh-core" }
+tetramesh-runtime = { path = "../tetramesh-runtime" }
+tetramesh-transport = { path = "../tetramesh-transport" }
+chrono = "0.4"
+uuid = { version = "1.0", features = ["v4"] }

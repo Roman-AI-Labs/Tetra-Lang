@@ -1,0 +1,534 @@
+/* PhaseLink Dashboard styles. Dark, high-contrast, data-dense (Section 26). */
+
+:root {
+  --bg: #0e1116;
+  --panel: #161b22;
+  --panel-border: #232a33;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --err: #f85149;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+}
+
+.app {
+  padding: 16px;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+.app__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--panel-border);
+  padding-bottom: 8px;
+  margin-bottom: 16px;
+}
+
+.app__title {
+  font-size: 20px;
+  margin: 0;
+}
+
+.app__phase {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+.app__error,
+.panel .error {
+  color: var(--err);
+}
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+
+.panel__title {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.panel__subtitle {
+  margin: 16px 0 6px;
+  font-size: 13px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.unknown {
+  color: var(--warn);
+  font-style: italic;
+}
+
+/* Metrics */
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.metric {
+  background: rgba(255, 255, 255, 0.02);
+  padding: 6px 8px;
+  border-radius: 4px;
+}
+
+.metric__label {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.metric__value {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Headline */
+.headline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.headline__value {
+  font-size: 32px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.headline__label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.headline__meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--muted);
+}
+
+.session-footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Hex slots */
+.hex-slots {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hex-slot {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.hex-slot--on {
+  background: var(--accent);
+  color: #06121f;
+}
+
+.hex-slot--off {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--muted);
+}
+
+/* Phase explorer */
+.phase-current {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.phase-current__id {
+  font-size: 28px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.phase-current__name {
+  font-family: ui-monospace, monospace;
+}
+
+.phase-trail {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+}
+
+.phase-trail__entry {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.phase-trail__duration {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.phase-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.phase-list__item {
+  display: grid;
+  grid-template-columns: 24px 1fr auto;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.phase-list__id {
+  color: var(--muted);
+}
+
+.phase-list__timing {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.phase-list__errors {
+  grid-column: 1 / -1;
+  list-style: none;
+  margin: 2px 0 6px;
+  padding: 0 0 0 12px;
+}
+
+.phase-list__error {
+  color: var(--err);
+  font-size: 12px;
+}
+
+/* Job form */
+.job-form {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.job-form__field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.job-form__field--wide {
+  grid-column: 1 / -1;
+}
+
+.job-form select,
+.job-form input,
+.job-form textarea {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  padding: 5px 6px;
+  font: inherit;
+}
+
+.job-form button {
+  grid-column: 1 / -1;
+  background: var(--accent);
+  color: #06121f;
+  border: none;
+  border-radius: 4px;
+  padding: 7px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.job-form button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.job-form__status {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+}
+
+/* Tables */
+.job-table,
+.pairing-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.job-table th,
+.job-table td,
+.pairing-table th,
+.pairing-table td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.job-table th,
+.pairing-table th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.job-table button {
+  background: transparent;
+  border: 1px solid var(--err);
+  color: var(--err);
+  border-radius: 3px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+/* Peers */
+.peer-list,
+.failover-list,
+.remote-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.peer-list__item,
+.remote-list__item {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  align-items: center;
+}
+
+.peer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.peer-dot--online {
+  background: var(--ok);
+}
+
+.peer-dot--off {
+  background: var(--muted);
+}
+
+.peer-list__rtt {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.trust--trusted {
+  color: var(--ok);
+}
+
+.trust--revoked {
+  color: var(--err);
+}
+
+/* Transport */
+.transport-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.transport-card {
+  background: rgba(255, 255, 255, 0.02);
+  border-radius: 4px;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.transport-card__title {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.health--healthy {
+  color: var(--ok);
+}
+
+.health--degraded {
+  color: var(--warn);
+}
+
+.health--failed {
+  color: var(--err);
+}
+
+.prefs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  font-size: 12px;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.failover-list__item {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+/* Charts */
+.speedup-chart {
+  background: rgba(255, 255, 255, 0.02);
+  border-radius: 4px;
+}
+
+.chart-line {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.chart-point {
+  fill: var(--accent);
+}
+
+.chart-baseline {
+  stroke: var(--muted);
+  stroke-dasharray: 3 3;
+}
+
+.chart-axis text {
+  fill: var(--muted);
+  font-size: 9px;
+}
+
+.chart-axis path,
+.chart-axis line {
+  stroke: var(--panel-border);
+}
+
+.chart-empty {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+/* M12: Recovery history + connection management + responsive layout */
+.table-scroll {
+  overflow-x: auto;
+}
+
+.recovery-table,
+.pairing-table,
+.job-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.recovery-table th,
+.recovery-table td,
+.pairing-table th,
+.pairing-table td,
+.job-table th,
+.job-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.trust--trusted {
+  color: var(--ok);
+}
+
+.trust--revoked {
+  color: var(--err);
+}
+
+.button--danger {
+  background: transparent;
+  border: 1px solid var(--err);
+  color: var(--err);
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.button--danger:hover {
+  background: rgba(248, 81, 73, 0.15);
+}
+
+@media (max-width: 720px) {
+  .app {
+    padding: 8px;
+  }
+
+  .dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .job-form {
+    grid-template-columns: 1fr;
+  }
+
+  .headline {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .headline__meta {
+    align-items: flex-start;
+  }
+}

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive launcher icon foreground: the TetraMesh tetrahedron glyph. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:scaleX="2.4" android:scaleY="2.4"
+        android:translateX="25.5" android:translateY="25.5">
+        <path
+            android:pathData="M12,4 L20,18 L4,18 Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="1.4"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M12,4 L12,13 M12,13 L20,18 M12,13 L4,18"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="1.4" />
+    </group>
+</vector>

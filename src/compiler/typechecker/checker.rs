@@ -853,7 +853,8 @@ impl TypeChecker {
                     return Type::F64;
                 }
                 // ─── Self-contained 4D phase-runtime builtins ───
-                "phase_transition" | "phase_write" | "phase_read" | "phase_get" => {
+                "phase_transition" | "phase_write" | "phase_read" | "phase_get"
+                | "phase_has" | "phase_clear" | "phase_reset" => {
                     for arg in &call.args {
                         let _ = self.check_expr(&arg.node);
                     }
@@ -876,6 +877,12 @@ impl TypeChecker {
                         let _ = self.check_expr(&arg.node);
                     }
                     return Type::Named("MultiVector".to_string());
+                }
+                "u64_to_f64" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::F64;
                 }
                 // ─── Minimal stdout primitive ───
                 "emit_u64" => {

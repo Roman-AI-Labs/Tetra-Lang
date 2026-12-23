@@ -1,0 +1,20 @@
+[package]
+name = "tetramesh-desktop-tauri"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri shell for the TetraMesh PhaseLink Dashboard (Section 41)"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+tetramesh-desktop = { path = "../../crates/tetramesh-desktop", features = ["tauri-app"] }
+tauri = { version = "2.1", features = [] }
+tauri-plugin-shell = "2.0"
+serde = { version = "=1.0.217", features = ["derive"] }
+serde_json = "=1.0.134"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

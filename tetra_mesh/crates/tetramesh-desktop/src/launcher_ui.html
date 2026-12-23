@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:">
+<title>TetraMesh × TetraKernel — PhaseLink Dashboard</title>
+<script src="/qrcode.js"></script>
+<script src="/jsQR.js"></script>
+<style>
+  :root {
+    --bg: #080b12;
+    --panel: #111827;
+    --panel-2: #0f172a;
+    --border: #243044;
+    --text: #e5e7eb;
+    --muted: #94a3b8;
+    --green: #00d266;
+    --green-dim: #0b3b2a;
+    --blue: #38bdf8;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 700px at 15% -10%, #10261f 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  header.app-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 24px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(8, 11, 18, 0.82);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 38px; height: 38px; border-radius: 10px;
+    background: linear-gradient(145deg, #0a0a14, #10261f);
+    border: 1px solid #1f6f4a;
+    display: grid; place-items: center;
+    color: var(--green); font-weight: 800; font-size: 18px;
+    box-shadow: 0 0 24px rgba(0, 210, 102, 0.22);
+  }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+  .brand small { color: var(--muted); display: block; font-weight: 400; margin-top: 2px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 6px 11px; font-size: 12px; color: var(--muted);
+    background: var(--panel-2);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.ok { border-color: #1f6f4a; color: #8ff0bd; background: var(--green-dim); }
+  .pill.warn { border-color: #7c5a12; color: #fbd38d; background: #2a1f0b; }
+  .pill.bad { border-color: #7f1d1d; color: #fca5a5; background: #2a1212; }
+  .connected-banner {
+    display: none;
+    margin: 16px 24px 0;
+    padding: 12px 16px;
+    border: 1px solid #1f6f4a;
+    border-radius: 12px;
+    background: linear-gradient(90deg, rgba(11,59,42,0.95), rgba(10,25,20,0.95));
+    color: #8ff0bd;
+    box-shadow: 0 0 24px rgba(0, 210, 102, 0.12);
+  }
+  .connected-banner .row { width: 100%; justify-content: space-between; }
+  .connected-banner strong { color: #d1fae5; font-size: 14px; }
+  main { padding: 20px 24px 48px; max-width: 1500px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
+  .panel {
+    grid-column: span 12;
+    background: linear-gradient(180deg, rgba(17,24,39,0.95), rgba(15,23,42,0.95));
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  }
+  .panel.span-6 { grid-column: span 6; }
+  .panel.span-4 { grid-column: span 4; }
+  .panel.span-8 { grid-column: span 8; }
+  @media (max-width: 1000px) {
+    .panel.span-6, .panel.span-4, .panel.span-8 { grid-column: span 12; }
+  }
+  .panel h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 1.2px; color: #cbd5e1; }
+  .panel h3 { margin: 14px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .metric { background: rgba(8,11,18,0.55); border: 1px solid #1c2739; border-radius: 10px; padding: 10px 12px; }
+  .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px; }
+  .metric .value { font-size: 17px; margin-top: 4px; font-family: var(--mono); }
+  .headline { display: flex; gap: 20px; align-items: baseline; flex-wrap: wrap; margin-bottom: 14px; }
+  .headline .big { font-size: 38px; font-family: var(--mono); color: var(--green); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #1c2739; vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .scroll { overflow-x: auto; }
+  form.job-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  input, select, textarea {
+    background: #0a0f1a; color: var(--text); border: 1px solid #2a3a52;
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+  }
+  textarea { min-height: 84px; resize: vertical; font-family: var(--mono); }
+  .full { grid-column: 1 / -1; }
+  button {
+    background: linear-gradient(180deg, #00d266, #00a651);
+    color: #04130b; border: 0; border-radius: 8px; padding: 8px 13px;
+    font-weight: 700; cursor: pointer; font-size: 12px;
+  }
+  button:hover { filter: brightness(1.08); }
+  button.secondary { background: #1e293b; color: var(--text); border: 1px solid #334155; }
+  button.danger { background: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; }
+  button.small { padding: 4px 8px; font-size: 11px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .list li {
+    background: rgba(8,11,18,0.5); border: 1px solid #1c2739; border-radius: 8px;
+    padding: 8px 10px; display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between; font-size: 12px;
+  }
+  pre.qr {
+    background: #070a10; border: 1px solid #1c2739; border-radius: 8px;
+    padding: 10px; max-height: 150px; overflow: auto; white-space: pre-wrap;
+    word-break: break-all; font-size: 11px; color: #a7f3d0;
+  }
+  .badge { border-radius: 6px; padding: 2px 6px; font-size: 10px; font-family: var(--mono); }
+  .badge.completed { background: #0b3b2a; color: #6ee7b7; }
+  .badge.failed { background: #3b1111; color: #fca5a5; }
+  .badge.executing, .badge.dispatched { background: #102a43; color: #7dd3fc; }
+  .badge.queued, .badge.cancelled { background: #1f2937; color: #cbd5e1; }
+  #toast {
+    position: fixed; bottom: 18px; right: 18px; max-width: 460px;
+    background: #111827; border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; font-size: 12px; display: none; z-index: 50;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.4);
+  }
+  #toast.show { display: block; }
+  #toast.error { border-color: #7f1d1d; color: #fecaca; }
+  .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
+  footer.app-footer { color: var(--muted); font-size: 11px; padding: 0 24px 24px; max-width: 1500px; margin: 0 auto; }
+</style>
+</head>
+<body>
+<header class="app-header">
+  <div class="brand">
+    <div class="brand-mark">T</div>
+    <div>
+      <h1>TetraMesh <span class="muted">×</span> TetraKernel</h1>
+      <small>PhaseLink Dashboard — local-only distributed compute fabric</small>
+    </div>
+  </div>
+  <div class="pills" id="headerPills">
+    <span class="pill">Phase: <strong id="phasePill">—</strong></span>
+    <span class="pill" id="kernelPill">TetraKernel: —</span>
+    <span class="pill">Snapshot: <strong id="snapshotPill">—</strong></span>
+  </div>
+</header>
+
+<main>
+  <div id="connectedBanner" class="connected-banner">
+    <div class="row">
+      <div>
+        <strong id="connectedTitle">Connected to device</strong>
+        <span class="muted" id="connectedMeta"></span>
+      </div>
+      <div class="row">
+        <input id="renameDeviceInput" placeholder="Rename device" style="width:190px">
+        <button type="button" class="small" id="renameDeviceBtn">Rename</button>
+      </div>
+    </div>
+  </div>
+  <div class="grid">
+    <section class="panel span-8">
+      <h2>Session</h2>
+      <div class="headline">
+        <div>
+          <div class="muted">Measured speedup</div>
+          <div class="big" id="avgSpeedup">Unknown</div>
+        </div>
+        <div class="muted" id="sessionMeta">—</div>
+      </div>
+      <div class="metrics" id="sessionMetrics"></div>
+    </section>
+
+    <section class="panel span-4">
+      <h2>TetraKernel Integration</h2>
+      <div class="metrics" id="kernelMetrics"></div>
+      <h3>Active features</h3>
+      <div id="kernelFeatures" class="empty">—</div>
+      <h3>Boost &amp; benchmark</h3>
+      <div class="row">
+        <button type="button" class="small" id="boostBenchBtn">Boost desktop + benchmark</button>
+        <span class="muted" id="boostBenchResult">Idle</span>
+      </div>
+    </section>
+
+    <section class="panel span-8">
+      <h2>Workload Control Centre</h2>
+      <form class="job-form" id="jobForm">
+        <label class="field">Operation
+          <select id="opSelect" required></select>
+        </label>
+        <label class="field">Execution mode
+          <select id="modeSelect">
+            <option value="Auto">Auto</option>
+            <option value="LocalOnly">LocalOnly</option>
+            <option value="RemoteOnly">RemoteOnly</option>
+            <option value="Balanced">Balanced</option>
+            <option value="Performance">Performance</option>
+            <option value="BatterySaver">BatterySaver</option>
+            <option value="ThermalSafe">ThermalSafe</option>
+          </select>
+        </label>
+        <label class="field">Priority (0–255)
+          <input id="priorityInput" type="number" min="0" max="255" value="128">
+        </label>
+        <label class="field">Input source
+          <select id="inputKind">
+            <option value="text">Text</option>
+            <option value="data_uri">Data URI (base64)</option>
+          </select>
+        </label>
+        <label class="field full">Input payload
+          <textarea id="inputValue" placeholder="e.g. hello tetramesh" required></textarea>
+        </label>
+        <div class="full row">
+          <button type="submit">Submit job</button>
+          <button type="button" class="secondary" id="refreshBtn">Refresh now</button>
+          <span class="muted" id="submitStatus"></span>
+        </div>
+      </form>
+      <h3>Live queue</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Job</th><th>Operation</th><th>Mode</th><th>Status</th><th>Worker</th><th>Duration</th><th>Speedup</th><th>Verified</th><th></th></tr></thead>
+        <tbody id="queueBody"></tbody>
+      </table></div>
+      <h3>History (last 50)</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Job</th><th>Operation</th><th>Mode</th><th>Status</th><th>Worker</th><th>Duration</th><th>Speedup</th><th>Verified</th></tr></thead>
+        <tbody id="historyBody"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel span-4">
+      <h2>Phase Explorer</h2>
+      <div id="phaseNow" class="mono" style="font-size:15px;color:var(--green)">—</div>
+      <h3>Transition trail</h3>
+      <ul class="list" id="phaseTrail"></ul>
+      <h3>Per-phase state</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>ID</th><th>Phase</th><th>Fold handles</th><th>Errors</th></tr></thead>
+        <tbody id="phaseTable"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel span-6">
+      <h2>Resource Monitor</h2>
+      <h3>This machine</h3>
+      <div class="metrics" id="localMetrics"></div>
+      <h3>Remote workers</h3>
+      <ul class="list" id="remoteList"></ul>
+    </section>
+
+    <section class="panel span-6">
+      <h2>Connection &amp; Topology</h2>
+      <h3>Connected peers</h3>
+      <ul class="list" id="peerList"></ul>
+      <h3>Topology</h3>
+      <ul class="list" id="topologyList"></ul>
+      <h3>Pairing — QR, IP + key, USB auto</h3>
+      <div class="row">
+        <button type="button" class="secondary small" id="pairingBtn">Show pairing QR &amp; key</button>
+        <span class="muted">Scan this with the TetraMesh phone app, or paste the phone's QR/key here.</span>
+      </div>
+      <div id="myQrBox" style="margin-top:8px;background:#fff;border-radius:8px;padding:10px;display:none;width:420px;height:420px"></div>
+      <pre class="qr" id="pairingPayload" style="display:none"></pre>
+      <h3>Pair from QR / key + IP</h3>
+      <div class="row">
+        <textarea id="pairQr" placeholder="Paste phone QR payload or tm1: pairing key" style="min-height:56px;flex:1"></textarea>
+        <input id="pairAddress" placeholder="Phone IP:port (required with a key if payload has no endpoint)" style="flex:1">
+        <button type="button" class="small" id="pairBtn">Pair &amp; Connect</button>
+        <button type="button" class="secondary small" id="scanQrBtn">Scan QR with camera</button>
+      </div>
+      <div id="qrScanBox" style="display:none;margin-top:8px">
+        <video id="qrVideo" playsinline muted style="width:260px;border-radius:8px;background:#000"></video>
+        <div class="muted">Hold the phone QR in front of the camera…</div>
+      </div>
+      <h3>USB auto-connect</h3>
+      <div class="row">
+        <button type="button" class="secondary small" id="usbScanBtn">Detect USB devices</button>
+        <select id="usbPairedSelect"></select>
+        <button type="button" class="small" id="usbConnectBtn">Connect USB</button>
+      </div>
+      <ul class="list" id="usbList"></ul>
+      <h3>Connect to paired worker (Wi-Fi / manual IP)</h3>
+      <div class="row">
+        <input id="connectAddr" placeholder="IP:port" style="flex:1">
+        <input id="connectDevice" placeholder="worker device id" style="flex:1">
+        <button type="button" class="small" id="connectBtn">Connect</button>
+      </div>
+      <h3>Pairing history</h3>
+      <ul class="list" id="pairingHistory"></ul>
+    </section>
+
+    <section class="panel span-6">
+      <h2>Adaptive Transport</h2>
+      <div id="transportSummary" class="muted">—</div>
+      <h3>Failover history</h3>
+      <ul class="list" id="failoverList"></ul>
+    </section>
+
+    <section class="panel span-6">
+      <h2>Recovery History</h2>
+      <ul class="list" id="recoveryList"></ul>
+    </section>
+  </div>
+</main>
+<footer class="app-footer">
+  TetraMesh local launcher — loopback-only with per-launch token. TetraKernel is optional and
+  falls back cleanly to pure Rust when unavailable or disabled via TK_DISABLE/TK_ENABLE.
+</footer>
+<div id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const token = new URLSearchParams(location.search).get("token") || "";
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+  const fmtBytes = (n) => {
+    if (n === null || n === undefined) return "Unknown";
+    n = Number(n);
+    if (!Number.isFinite(n)) return "Unknown";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return n.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+  };
+  const fmtMs = (n) => (n === null || n === undefined ? "Unknown" : Number(n).toFixed(1) + " ms");
+  const fmtPct = (n) => (n === null || n === undefined ? "Unknown" : Number(n).toFixed(1) + "%");
+  const fmtRate = (n) => (n === null || n === undefined ? "Unknown" : fmtBytes(n) + "/s");
+  const fmtSpeedup = (n) => (n === null || n === undefined ? "Unknown" : Number(n).toFixed(2) + "×");
+  const fmtDuration = (ms) => {
+    if (ms === null || ms === undefined) return "Unknown";
+    ms = Number(ms);
+    if (ms < 1000) return Math.round(ms) + " ms";
+    const s = ms / 1000;
+    if (s < 60) return s.toFixed(1) + " s";
+    const m = Math.floor(s / 60);
+    return m + "m " + Math.round(s - m * 60) + "s";
+  };
+  let toastTimer = null;
+  function toast(message, isError) {
+    const el = $("toast");
+    el.textContent = message;
+    el.className = "show" + (isError ? " error" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = ""; }, 5000);
+  }
+  async function api(path, options) {
+    const sep = path.includes("?") ? "&" : "?";
+    const res = await fetch(path + sep + "token=" + encodeURIComponent(token), {
+      headers: { "Content-Type": "application/json" },
+      ...(options || {})
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    if (!res.ok) {
+      const msg = data && data.error ? data.error : text;
+      throw new Error(msg || ("HTTP " + res.status));
+    }
+    return data;
+  }
+  function metric(label, value) {
+    return `<div class="metric"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`;
+  }
+  function renderState(state) {
+    $("snapshotPill").textContent = "#" + state.snapshot_seq;
+    $("phasePill").textContent = state.phase.current_phase + " " + state.phase.current_phase_name;
+    const tk = state.tetrakernel || { available: false, features: [], kill_switch_active: false };
+    const kp = $("kernelPill");
+    if (tk.available) {
+      kp.textContent = "TetraKernel: " + tk.version;
+      kp.className = "pill ok";
+    } else if (tk.kill_switch_active) {
+      kp.textContent = "TetraKernel: disabled";
+      kp.className = "pill warn";
+    } else {
+      kp.textContent = "TetraKernel: software fallback";
+      kp.className = "pill";
+    }
+
+    const s = state.session;
+    $("avgSpeedup").textContent = fmtSpeedup(s.average_speedup);
+    $("sessionMeta").textContent = `Role: ${s.role || "Unknown"} · Duration: ${fmtDuration(s.session_duration_ms)} · Session ${s.session_id}`;
+    $("sessionMetrics").innerHTML = [
+      metric("Jobs submitted", s.total_jobs_submitted),
+      metric("Jobs completed", s.total_jobs_completed),
+      metric("Jobs failed", s.total_jobs_failed),
+      metric("Data transferred", fmtBytes(s.total_bytes_transferred)),
+      metric("CPU local", fmtDuration(s.total_cpu_time_local_ms)),
+      metric("CPU remote", fmtDuration(s.total_cpu_time_remote_ms)),
+      metric("Workers", `${s.workers_connected}/${s.worker_count}`),
+      metric("Cluster cores", s.total_cluster_cores ?? "Unknown"),
+      metric("Cluster memory", s.total_cluster_memory_bytes === null ? "Unknown" : fmtBytes(s.total_cluster_memory_bytes)),
+      metric("Active jobs", s.total_active_jobs),
+      metric("Aggregate throughput", s.aggregate_throughput_bytes_s === null ? "Unknown" : fmtRate(s.aggregate_throughput_bytes_s)),
+      metric("Peak RSS", fmtBytes(s.peak_memory_usage_bytes))
+    ].join("");
+
+    $("kernelMetrics").innerHTML = [
+      metric("Available", tk.available ? "Yes" : "No (software fallback)"),
+      metric("Version", tk.version || "Unknown"),
+      metric("Kill switch", tk.kill_switch_active ? "Active" : "Inactive"),
+      metric("Library", tk.library_path || "Not loaded")
+    ].join("");
+    $("kernelFeatures").innerHTML = (tk.features && tk.features.length)
+      ? tk.features.map((f) => `<span class="pill ok" style="margin:2px">${esc(f)}</span>`).join(" ")
+      : `<span class="muted">No accelerated features active; deterministic Rust fallback is in use.</span>`;
+
+    const opSelect = $("opSelect");
+    const currentOp = opSelect.value;
+    const ops = state.jobs.available_operations || [];
+    opSelect.innerHTML = ops.map((o) => `<option value="${esc(o.id)}">${esc(o.display_name)} (${esc(o.category)})</option>`).join("");
+    if (currentOp && ops.some((o) => o.id === currentOp)) opSelect.value = currentOp;
+
+    const queueRows = (state.jobs.queue || []).map((j) => `
+      <tr>
+        <td class="mono">${esc(j.job_id_short)}</td>
+        <td>${esc(j.operation)}</td>
+        <td>${esc(typeof j.execution_mode === "string" ? j.execution_mode : JSON.stringify(j.execution_mode))}</td>
+        <td><span class="badge ${esc(j.status)}">${esc(j.status)}</span></td>
+        <td class="mono">${esc(j.worker || "—")}</td>
+        <td>${j.duration_ms === null ? "—" : esc(fmtDuration(j.duration_ms))}</td>
+        <td>${j.speedup === null ? "—" : esc(fmtSpeedup(j.speedup))}</td>
+        <td>${j.checksum_verified === null ? "—" : (j.checksum_verified ? "✓" : "✗")}</td>
+        <td><button type="button" class="secondary small" data-cancel="${esc(j.job_id)}">Cancel</button></td>
+      </tr>`).join("");
+    $("queueBody").innerHTML = queueRows || `<tr><td colspan="9" class="empty">Queue is empty.</td></tr>`;
+    const historyRows = (state.jobs.history || []).map((j) => `
+      <tr>
+        <td class="mono">${esc(j.job_id_short)}</td>
+        <td>${esc(j.operation)}</td>
+        <td>${esc(typeof j.execution_mode === "string" ? j.execution_mode : JSON.stringify(j.execution_mode))}</td>
+        <td><span class="badge ${esc(j.status)}">${esc(j.status)}</span></td>
+        <td class="mono">${esc(j.worker || "—")}</td>
+        <td>${j.duration_ms === null ? "—" : esc(fmtDuration(j.duration_ms))}</td>
+        <td>${j.speedup === null ? "—" : esc(fmtSpeedup(j.speedup))}</td>
+        <td>${j.checksum_verified === null ? "—" : (j.checksum_verified ? "✓" : "✗")}</td>
+      </tr>`).join("");
+    $("historyBody").innerHTML = historyRows || `<tr><td colspan="8" class="empty">No completed jobs yet.</td></tr>`;
+
+    $("phaseNow").textContent = `${state.phase.current_phase} — ${state.phase.current_phase_name}`;
+    $("phaseTrail").innerHTML = (state.phase.trail || []).slice(-12).reverse().map((t) =>
+      `<li><span>${esc(t.at)}</span><span>${esc(t.from_phase)} → ${esc(t.to_phase)} ${esc(t.to_phase_name)}</span><span class="muted">${fmtDuration(t.duration_ms)}</span></li>`
+    ).join("") || `<li class="muted">No transitions recorded yet.</li>`;
+    $("phaseTable").innerHTML = (state.phase.phases || []).map((p) => `
+      <tr><td>${p.id}</td><td>${esc(p.name)}</td><td>${p.fold_handles_active}</td><td>${(p.errors || []).length}</td></tr>
+    `).join("");
+
+    const loc = state.resources.local;
+    $("localMetrics").innerHTML = [
+      metric("CPU", fmtPct(loc.cpu_usage_pct)),
+      metric("CPU system", fmtPct(loc.cpu_usage_system_pct)),
+      metric("RSS", fmtBytes(loc.memory_rss_bytes)),
+      metric("Memory available", loc.memory_available_bytes > 0 ? fmtBytes(loc.memory_available_bytes) : "Unknown"),
+      metric("Active jobs", loc.active_jobs),
+      metric("Queued jobs", loc.queued_jobs),
+      metric("Net RX", fmtRate(loc.network_rx_bytes_s)),
+      metric("Net TX", fmtRate(loc.network_tx_bytes_s))
+    ].join("");
+    $("remoteList").innerHTML = (state.resources.remotes || []).map((r) => `
+      <li>
+        <span><strong>${esc(r.device_id_short)}</strong> <span class="muted">(${esc(r.device_id)})</span></span>
+        <span>CPU free: ${r.cpu_available_pct === null ? "Unknown" : esc(fmtPct(r.cpu_available_pct))}</span>
+        <span>RAM free: ${esc(fmtBytes(r.memory_available_bytes))}</span>
+        <span>Cores: ${r.cpu_cores === null ? "Unknown" : esc(r.cpu_cores)}</span>
+        <span>Battery: ${r.battery_pct === undefined ? "Unknown" : esc(r.battery_pct + "%")}</span>
+        <span>Thermal: ${esc(r.thermal_state)}</span>
+        <span>RTT: ${esc(fmtMs(r.network_latency_ms))}</span>
+        <span>Reliability: ${esc(Number(r.worker_reliability).toFixed(2))}</span>
+      </li>`).join("") || `<li class="muted">No remote workers connected.</li>`;
+
+    $("peerList").innerHTML = (state.connections.peers || []).map((p) => `
+      <li><span><strong>${esc(p.device_name)}</strong> <span class="muted">${esc(p.device_id_short)}</span></span>
+      <span>${esc(p.role)}</span><span>${esc(p.transport || "—")}</span><span>RTT ${p.rtt_ms === null ? "Unknown" : esc(fmtMs(p.rtt_ms))}</span>
+      <span>${p.online ? "Online" : "Offline"}</span></li>
+    `).join("") || `<li class="muted">No connected peers.</li>`;
+    const onlinePeers = (state.connections.peers || []).filter((p) => p.online);
+    const connectedPeer = onlinePeers[0] || null;
+    const banner = $("connectedBanner");
+    const renameInput = $("renameDeviceInput");
+    if (connectedPeer) {
+      banner.style.display = "block";
+      banner.dataset.deviceId = connectedPeer.device_id;
+      $("connectedTitle").textContent = "Connected to " + connectedPeer.device_name;
+      $("connectedMeta").textContent =
+        ` (${connectedPeer.transport || "unknown"} · ${connectedPeer.device_id_short})`;
+      if (
+        renameInput.dataset.deviceId !== connectedPeer.device_id ||
+        document.activeElement !== renameInput
+      ) {
+        renameInput.value = connectedPeer.device_name;
+        renameInput.dataset.deviceId = connectedPeer.device_id;
+      }
+    } else {
+      banner.style.display = "none";
+      banner.dataset.deviceId = "";
+    }
+    const topo = state.topology;
+    $("topologyList").innerHTML = `
+      <li><span><strong>${esc(topo.coordinator.device_name)}</strong> (coordinator)</span><span>${esc(topo.coordinator.device_id_short)}</span></li>` +
+      (topo.workers || []).map((w) => `<li><span>↳ <strong>${esc(w.device_name)}</strong></span><span>${esc(w.transport || "—")}</span><span>${esc(w.device_id_short)}</span></li>`).join("");
+    $("pairingHistory").innerHTML = (state.connections.pairing_history || []).map((p) => `
+      <li><span><strong>${esc(p.device_name)}</strong> <span class="muted">${esc(p.device_id_short)}</span></span>
+      <span>${esc(p.trust_status)}</span>
+      <button type="button" class="danger small" data-revoke="${esc(p.device_id)}">Revoke</button></li>
+    `).join("") || `<li class="muted">No paired devices.</li>`;
+    const usbSel = $("usbPairedSelect");
+    const trusted = (state.connections.pairing_history || []).filter((p) => p.trust_status === "trusted");
+    const currentSel = usbSel.value;
+    usbSel.innerHTML = trusted.map((p) => `<option value="${esc(p.device_id)}">${esc(p.device_name)} (${esc(p.device_id_short)})</option>`).join("");
+    if (currentSel && trusted.some((p) => p.device_id === currentSel)) usbSel.value = currentSel;
+
+    const tr = state.transport;
+    const card = (label, v) => v ? `<div class="metric"><div class="label">${esc(label)}</div><div class="value">${esc(v.kind)} · ${esc(v.health)}</div><div class="muted mono" style="font-size:11px">${esc(v.endpoint)} · RTT ${v.rtt_ms === null ? "Unknown" : esc(fmtMs(v.rtt_ms))}</div></div>` : `<div class="metric"><div class="label">${esc(label)}</div><div class="value">None</div></div>`;
+    $("transportSummary").innerHTML = `<div class="metrics">${card("Active", tr.active)}${card("Standby", tr.standby)}${metric("Policy", tr.policy)}</div>`;
+    $("failoverList").innerHTML = (tr.failover_history || []).slice().reverse().map((ev) =>
+      `<li><span>${esc(ev.at)}</span><span>${esc(ev.from)} → ${esc(ev.to)}</span><span class="muted">${esc(ev.reason)}</span></li>`
+    ).join("") || `<li class="muted">No connection or failover events recorded.</li>`;
+
+    $("recoveryList").innerHTML = (state.recovery_history || []).slice(0, 20).map((r) =>
+      `<li><span>${esc(r.timestamp)}</span><span>${esc(r.failure_class)} / ${esc(r.failure_source)}</span><span>${esc(r.strategy_applied)} → ${esc(r.outcome)}</span><span class="muted">${esc(r.duration_ms)} ms</span></li>`
+    ).join("") || `<li class="muted">No recovery events recorded.</li>`;
+  }
+
+  async function refresh() {
+    try {
+      const state = await api("/api/state");
+      renderState(state);
+    } catch (e) {
+      toast("Dashboard refresh failed: " + e.message, true);
+    }
+  }
+
+  $("refreshBtn").addEventListener("click", refresh);
+  $("boostBenchBtn").addEventListener("click", async () => {
+    const out = $("boostBenchResult");
+    out.textContent = "Running warmup + 1 MiB benchmark…";
+    try {
+      const res = await api("/api/boost", { method: "POST", body: "{}" });
+      out.textContent = res.summary || JSON.stringify(res);
+      toast("Boost + benchmark complete");
+      await refresh();
+    } catch (e) {
+      out.textContent = "Boost failed: " + e.message;
+      toast("Boost failed: " + e.message, true);
+    }
+  });
+  $("jobForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = {
+      operation: $("opSelect").value,
+      execution_mode: $("modeSelect").value,
+      priority: Number($("priorityInput").value) || 128,
+      input_source: {
+        kind: $("inputKind").value,
+        value: $("inputValue").value
+      },
+      custom_parameters: {}
+    };
+    try {
+      const res = await api("/api/submit", { method: "POST", body: JSON.stringify(form) });
+      $("submitStatus").textContent = "Submitted " + res.job_id;
+      toast("Job submitted: " + res.job_id);
+      await refresh();
+    } catch (e) {
+      toast("Submit failed: " + e.message, true);
+    }
+  });
+  $("queueBody").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-cancel]");
+    if (!btn) return;
+    try {
+      const res = await api("/api/cancel", { method: "POST", body: JSON.stringify({ job_id: btn.dataset.cancel }) });
+      toast(res.cancelled ? "Job cancelled" : "Job was not cancellable");
+      await refresh();
+    } catch (e) { toast("Cancel failed: " + e.message, true); }
+  });
+  $("pairingHistory").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-revoke]");
+    if (!btn) return;
+    try {
+      const res = await api("/api/revoke", { method: "POST", body: JSON.stringify({ device_id: btn.dataset.revoke }) });
+      toast(res.revoked ? "Device revoked" : "Device not found");
+      await refresh();
+    } catch (e) { toast("Revoke failed: " + e.message, true); }
+  });
+  function renderQr(container, text) {
+    container.innerHTML = "";
+    if (!text || typeof qrcode === "undefined") {
+      container.textContent = text || "No pairing payload";
+      return;
+    }
+    try {
+      // Low error correction keeps the module count small for the long
+      // certificate payload; margin is in pixels, so 16px = 4 modules at
+      // cellSize 4 (the quiet zone scanners require).
+      const qr = qrcode(0, "L");
+      qr.addData(text);
+      qr.make();
+      container.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+      const svg = container.querySelector("svg");
+      if (svg) {
+        svg.style.width = "100%";
+        svg.style.height = "100%";
+        svg.setAttribute("shape-rendering", "crispEdges");
+      }
+    } catch (e) {
+      container.textContent = text;
+    }
+  }
+  $("renameDeviceBtn").addEventListener("click", async () => {
+    const deviceId = $("connectedBanner").dataset.deviceId;
+    const newName = $("renameDeviceInput").value.trim();
+    if (!deviceId || !newName) {
+      toast("No connected device or empty name", true);
+      return;
+    }
+    try {
+      await api("/api/rename_device", {
+        method: "POST",
+        body: JSON.stringify({ device_id: deviceId, new_name: newName })
+      });
+      toast("Renamed device to " + newName);
+      await refresh();
+    } catch (e) { toast("Rename failed: " + e.message, true); }
+  });
+  async function showMyQr() {
+    try {
+      const res = await api("/api/pairing");
+      const box = $("myQrBox");
+      box.style.display = "block";
+      renderQr(box, res.qr);
+      const pre = $("pairingPayload");
+      pre.style.display = "block";
+      pre.textContent = "Pairing key (copy/paste on phone):\n" + (res.key || res.qr);
+    } catch (e) { toast("Pairing payload failed: " + e.message, true); }
+  }
+  async function pairConnect(qr, address) {
+    const payload = { qr: qr.trim(), address: (address || "").trim() };
+    const res = await api("/api/pair_connect", { method: "POST", body: JSON.stringify(payload) });
+    toast("Connected: " + (res.device_id || "paired"));
+    await refresh();
+  }
+  $("pairingBtn").addEventListener("click", showMyQr);
+  $("pairBtn").addEventListener("click", async () => {
+    try {
+      await pairConnect($("pairQr").value, $("pairAddress").value);
+    } catch (e) { toast("Pairing failed: " + e.message, true); }
+  });
+
+  // Camera QR scanner (browser getUserMedia + jsQR; no external services).
+  let scanStream = null;
+  let scanTimer = null;
+  function stopQrScan() {
+    if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+    if (scanStream) { scanStream.getTracks().forEach((t) => t.stop()); scanStream = null; }
+    $("qrScanBox").style.display = "none";
+  }
+  $("scanQrBtn").addEventListener("click", async () => {
+    try {
+      if (scanStream) { stopQrScan(); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error("camera API unavailable");
+      }
+      try {
+        scanStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        });
+      } catch (_) {
+        scanStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: "environment" }
+        });
+      }
+      const video = $("qrVideo");
+      video.srcObject = scanStream;
+      await video.play();
+      $("qrScanBox").style.display = "block";
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      scanTimer = setInterval(() => {
+        if (!video.videoWidth || !video.videoHeight) return;
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        if (typeof jsQR === "undefined") return;
+        const code = jsQR(image.data, image.width, image.height, { inversionAttempts: "attemptBoth" });
+        if (code && code.data) {
+          stopQrScan();
+          pairConnect(code.data, $("pairAddress").value).catch((e) => toast("Pairing failed: " + e.message, true));
+        }
+      }, 150);
+    } catch (e) {
+      stopQrScan();
+      toast("QR camera failed: " + e.message, true);
+    }
+  });
+
+  // USB auto-detection / auto-connect via ADB forward.
+  async function refreshUsb() {
+    try {
+      const res = await api("/api/usb_devices");
+      const devices = res.devices || [];
+      $("usbList").innerHTML = devices.length
+        ? devices.map((d) => `<li><span class="mono">${esc(d.serial)}</span><span>${esc(d.state)}</span></li>`).join("")
+        : `<li class="muted">No ADB USB devices detected.</li>`;
+      $("usbList").dataset.serial = devices.length ? devices[0].serial : "";
+    } catch (e) { $("usbList").innerHTML = `<li class="muted">ADB check failed: ${esc(e.message)}</li>`; }
+  }
+  $("usbScanBtn").addEventListener("click", refreshUsb);
+  $("usbConnectBtn").addEventListener("click", async () => {
+    const deviceId = $("usbPairedSelect").value;
+    if (!deviceId) { toast("Select a paired device first", true); return; }
+    const serial = $("usbList").dataset.serial || "";
+    try {
+      const res = await api("/api/usb_connect", {
+        method: "POST",
+        body: JSON.stringify({ device_id: deviceId, serial })
+      });
+      toast("USB connected: " + res.status);
+      await refresh();
+    } catch (e) { toast("USB connect failed: " + e.message, true); }
+  });
+  $("connectBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/connect", {
+        method: "POST",
+        body: JSON.stringify({ address: $("connectAddr").value.trim(), device_id: $("connectDevice").value.trim() })
+      });
+      toast("Connected: " + res.capabilities);
+      await refresh();
+    } catch (e) { toast("Connect failed: " + e.message, true); }
+  });
+
+  refresh();
+  setInterval(refresh, 1000);
+})();
+</script>
+</body>
+</html>
