@@ -44,8 +44,13 @@ impl Diagnostic {
     /// Render the diagnostic with a `--> file:line:column` header and a
     /// source snippet with a caret under the reported column.
     pub fn render(&self, source: &str) -> String {
+        self.render_with_severity(source, "error")
+    }
+
+    /// Render with a custom severity label (`error`, `warning`, ...).
+    pub fn render_with_severity(&self, source: &str, severity: &str) -> String {
         let mut out = String::new();
-        out.push_str("error");
+        out.push_str(severity);
         if let Some(code) = &self.code {
             out.push('[');
             out.push_str(code);

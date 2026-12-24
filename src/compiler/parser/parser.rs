@@ -1006,14 +1006,22 @@ impl<'a> Parser<'a> {
                 // Function call
                 expr = self.parse_function_call(expr)?;
             } else if self.check(TokenKind::Dot) {
-                // Field access
+                // Field access or tuple field access (`expr.0`)
                 self.advance();
-                let field = self.parse_identifier()?;
                 let span = expr.span.clone();
-                expr = Node::new(Expr::FieldAccess(
-                    Box::new(expr),
-                    field,
-                ), span);
+                if let TokenKind::Integer(n) = self.current_token.kind.clone() {
+                    self.advance();
+                    expr = Node::new(Expr::TupleFieldAccess(
+                        Box::new(expr),
+                        n as usize,
+                    ), span);
+                } else {
+                    let field = self.parse_identifier()?;
+                    expr = Node::new(Expr::FieldAccess(
+                        Box::new(expr),
+                        field,
+                    ), span);
+                }
             } else if self.check(TokenKind::LBracket) {
                 // Array indexing
                 expr = self.parse_indexing(expr)?;
@@ -1021,6 +1029,31 @@ impl<'a> Parser<'a> {
                 // Macro invocation: identifier!(args)
                 self.advance(); // consume '!'
                 expr = self.parse_function_call(expr)?;
+            } else if self.check(TokenKind::LBrace) {
+                // Struct literal: `Point { x: 1, y: 2 }`
+                if let Expr::Ident(name) = expr.node.clone() {
+                    let span = expr.span.clone();
+                    self.advance(); // consume '{'
+                    let mut fields = Vec::new();
+                    while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+                        let field_name = self.parse_identifier()?;
+                        self.expect(TokenKind::Colon)?;
+                        let value = self.parse_expression()?;
+                        fields.push((field_name, value));
+                        if self.check(TokenKind::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBrace)?;
+                    expr = Node::new(Expr::StructLiteral(StructLiteralExpr {
+                        name,
+                        fields,
+                    }), span);
+                } else {
+                    break;
+                }
             } else if self.check(TokenKind::Arrow) {
                 // Phase transition in expression: expr ->@Phase(n)
                 self.advance(); // consume '->'
@@ -1174,10 +1207,23 @@ impl<'a> Parser<'a> {
                     self.advance();
                     Expr::Tuple(vec![])
                 } else {
-                    // Regular grouping
-                    let expr = self.parse_expression()?;
-                    self.expect(TokenKind::RParen)?;
-                    return Ok(expr);
+                    let first = self.parse_expression()?;
+                    if self.check(TokenKind::Comma) {
+                        let mut elements = vec![first];
+                        while self.check(TokenKind::Comma) {
+                            self.advance();
+                            if self.check(TokenKind::RParen) {
+                                break;
+                            }
+                            elements.push(self.parse_expression()?);
+                        }
+                        self.expect(TokenKind::RParen)?;
+                        Expr::Tuple(elements)
+                    } else {
+                        // Regular grouping
+                        self.expect(TokenKind::RParen)?;
+                        return Ok(first);
+                    }
                 }
             },
             TokenKind::LBracket => {
@@ -1272,7 +1318,11 @@ impl<'a> Parser<'a> {
             
             self.expect(TokenKind::FatArrow)?;
             let body = self.parse_expression()?;
-            self.expect(TokenKind::Comma)?;
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else if !self.check(TokenKind::RBrace) {
+                self.expect(TokenKind::Comma)?;
+            }
             
             arms.push(MatchArm {
                 pattern,
@@ -1296,7 +1346,11 @@ impl<'a> Parser<'a> {
         let pattern = match self.current_token.kind {
             TokenKind::Identifier(_) => {
                 let ident = self.parse_identifier()?;
-                Pattern::Ident(ident)
+                if ident.name == "_" {
+                    Pattern::Wildcard
+                } else {
+                    Pattern::Ident(ident)
+                }
             },
             TokenKind::Integer(n) => {
                 self.advance();

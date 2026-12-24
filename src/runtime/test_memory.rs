@@ -100,7 +100,7 @@ mod tests {
         // Test writing and reading
         pointer.write(b"Hello, 4D memory!").expect("Write should succeed");
         let read_data = pointer.data().expect("Read should succeed");
-        assert_eq!(&read_data[0..18], b"Hello, 4D memory!");
+        assert_eq!(&read_data[0..17], b"Hello, 4D memory!");
     }
 
     #[test]
@@ -130,12 +130,12 @@ mod tests {
         // Spawn two threads that write to the shared region
         let handle1 = thread::spawn(move || {
             let mut data = shared_data_clone1.lock().unwrap();
-            data[0..5].copy_from_slice(b"Thread 1 wrote this");
+            data[0..19].copy_from_slice(b"Thread 1 wrote this");
         });
         
         let handle2 = thread::spawn(move || {
             let mut data = shared_data_clone2.lock().unwrap();
-            data[20..25].copy_from_slice(b"Thread 2 wrote this");
+            data[20..39].copy_from_slice(b"Thread 2 wrote this");
         });
         
         // Wait for threads to complete
@@ -144,7 +144,7 @@ mod tests {
         
         // Verify data was written by both threads
         let data = shared_data.lock().unwrap();
-        assert_eq!(&data[0..5], b"Thread 1 wrote this");
-        assert_eq!(&data[20..25], b"Thread 2 wrote this");
+        assert_eq!(&data[0..19], b"Thread 1 wrote this");
+        assert_eq!(&data[20..39], b"Thread 2 wrote this");
     }
 }

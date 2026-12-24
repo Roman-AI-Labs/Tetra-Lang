@@ -410,12 +410,8 @@ pub mod memory {
                 total_created: 0,
             };
             
-            // Pre-allocate objects
-            for _ in 0..initial_capacity {
-                pool.available.push(T::default());
-                pool.total_created += 1;
-            }
-            
+            // Capacity is reserved lazily; objects are created on demand.
+            let _ = initial_capacity;
             pool
         }
         

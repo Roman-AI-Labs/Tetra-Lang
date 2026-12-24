@@ -37,11 +37,13 @@ Tetra programming language CLI
 
 USAGE:
     Tetra <file.tetra> [args...]       Compile and run (shorthand)
-    Tetra run [--backend rust|llvm] <file.tetra> [args...]
+    Tetra run [--backend rust|llvm|interp] <file.tetra> [args...]
                                        Compile and execute a program
     Tetra build [--backend rust|llvm] <file.tetra> [-o PATH]
                                        Compile to a native executable
     Tetra check <file.tetra>           Parse, validate and type-check
+    Tetra lint [--deny-warnings] [file.tetra]
+                                       Run static lint rules
     Tetra new <name>                   Create a new Tetra project
     Tetra init [name]                  Initialize a project in the current directory
     Tetra test [path...]               Run Tetra test programs
@@ -93,6 +95,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         "run" => cmd_run(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "lint" => cmd_lint(&args[1..]),
         "new" => cmd_new(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "test" => cmd_test(&args[1..]),
@@ -375,6 +378,26 @@ fn cmd_run(args: &[OsString]) -> i32 {
     };
     let bin_path = temp.path().join("program");
 
+    if backend == Backend::Interp {
+        let ir = crate::compiler::ir::lower_program(&program);
+        let arg_strings: Vec<String> = program_args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        match crate::compiler::ir::interp::run_program(&ir, &arg_strings) {
+            Ok(result) => {
+                print!("{}", result.stdout);
+                eprint!("{}", result.stderr);
+                return result.exit_code;
+            }
+            Err(message) => {
+                eprintln!("error: interpreter failed for '{}':", path.display());
+                eprintln!("{}", message);
+                return 1;
+            }
+        }
+    }
+
     match backend {
         Backend::Rust => {
             let rust_code = CodeGenerator::new().generate(&program);
@@ -411,6 +434,9 @@ fn cmd_run(args: &[OsString]) -> i32 {
                 return 1;
             }
         }
+        Backend::Interp => {
+            return 2;
+        }
     }
 
     let status = match Command::new(&bin_path).args(&program_args).status() {
@@ -427,12 +453,14 @@ fn cmd_run(args: &[OsString]) -> i32 {
 enum Backend {
     Rust,
     Llvm,
+    Interp,
 }
 
 fn parse_backend(arg: &OsString) -> Result<Backend, i32> {
     match arg.to_str() {
         Some("rust") => Ok(Backend::Rust),
         Some("llvm") => Ok(Backend::Llvm),
+        Some("interp") | Some("interpreter") => Ok(Backend::Interp),
         _ => {
             eprintln!("error: unknown backend '{}' (expected rust or llvm)", arg.to_string_lossy());
             Err(2)
@@ -592,6 +620,10 @@ fn cmd_build(args: &[OsString]) -> i32 {
                 return 1;
             }
         }
+        Backend::Interp => {
+            eprintln!("error: `build` requires a native backend (rust or llvm), not interp");
+            return 2;
+        }
     }
     println!("Built {}", output_path.display());
     0
@@ -697,6 +729,77 @@ fn cmd_llvm(args: &[OsString]) -> i32 {
             eprintln!("error: LLVM backend failed for '{}': {}", path.display(), message);
             1
         }
+    }
+}
+
+fn cmd_lint(args: &[OsString]) -> i32 {
+    let mut deny_warnings = false;
+    let mut source_arg: Option<&OsString> = None;
+    for arg in args {
+        if arg == "--deny-warnings" {
+            deny_warnings = true;
+        } else if let Some(s) = arg.to_str() {
+            if s.starts_with('-') {
+                eprintln!("error: unknown option '{}'", s);
+                return 2;
+            }
+            if source_arg.is_some() {
+                eprintln!("error: usage: Tetra lint [--deny-warnings] [file.tetra]");
+                return 2;
+            }
+            source_arg = Some(arg);
+        } else if source_arg.is_none() {
+            source_arg = Some(arg);
+        }
+    }
+
+    let path = match source_arg {
+        Some(arg) => match resolve_source(arg) {
+            Ok(p) => p,
+            Err(code) => return code,
+        },
+        None => match find_project_manifest() {
+            Ok(Some((_, dir, manifest))) => {
+                let entry_arg: OsString = dir.join(&manifest.entry).into_os_string();
+                match resolve_source(&entry_arg) {
+                    Ok(p) => p,
+                    Err(code) => return code,
+                }
+            }
+            Ok(None) => {
+                eprintln!("error: usage: Tetra lint [--deny-warnings] [file.tetra]");
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 2;
+            }
+        },
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let program = match parse_validate(&path, &source) {
+        Ok(p) => p,
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            return 1;
+        }
+    };
+    let issues = crate::compiler::lint::lint_program(&program);
+    let display = path.display().to_string();
+    for issue in &issues {
+        let diag = Diagnostic::from_span(display.clone(), &issue.span, issue.message.clone())
+            .with_code(issue.code);
+        eprint!("{}", diag.render_with_severity(&source, "warning"));
+    }
+    if issues.is_empty() {
+        println!("lint passed: {}", path.display());
+        0
+    } else {
+        println!("{} warning(s) in {}", issues.len(), path.display());
+        if deny_warnings { 1 } else { 0 }
     }
 }
 

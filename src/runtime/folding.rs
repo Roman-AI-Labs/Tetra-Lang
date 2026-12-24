@@ -482,16 +482,15 @@ impl FoldingEngine {
         match &config.padding_strategy {
             PaddingStrategy::None => Ok(data.to_vec()),
             PaddingStrategy::FixedSize(size) => {
-                if data.len() > *size {
+                if data.len() + 8 > *size {
                     return Err("Data too large for fixed size padding".to_string());
                 }
-                
                 let mut padded = data.to_vec();
-                padded.resize(*size, 0); // Pad with zeros for simplicity
-                Ok(padded)
+                padded.resize(*size, 0);
+                Ok(encode_padding_len(padded, data.len()))
             },
             PaddingStrategy::VariableRange(min_size, max_size) => {
-                if data.len() > *max_size {
+                if data.len() + 8 > *max_size {
                     return Err("Data too large for variable range padding".to_string());
                 }
                 
@@ -504,21 +503,20 @@ impl FoldingEngine {
                 };
                 
                 let mut padded = data.to_vec();
-                padded.resize(padding_size.min(*max_size), 0);
-                Ok(padded)
+                let target = padding_size
+                    .min(*max_size)
+                    .max(data.len() + 8);
+                padded.resize(target, 0);
+                Ok(encode_padding_len(padded, data.len()))
             },
             PaddingStrategy::Adaptive(traffic_analysis) => {
-                // Adaptive padding based on traffic analysis
+                // Adaptive padding based on traffic analysis (deterministic target
+                // size with reversible original-length metadata).
                 let base_padding = traffic_analysis.avg_packet_size;
-                let variance = (base_padding as f64 * 0.3) as usize; // 30% variance
-                
-                // Generate random padding within variance
-                let mut rng = StdRng::from_entropy();
-                let padding_size = base_padding + rng.gen_range(0..=variance*2) - variance;
-                
+                let target = base_padding.max(data.len() + 8);
                 let mut padded = data.to_vec();
-                padded.resize(padding_size.max(data.len()), 0);
-                Ok(padded)
+                padded.resize(target, 0);
+                Ok(encode_padding_len(padded, data.len()))
             },
         }
     }
@@ -527,20 +525,20 @@ impl FoldingEngine {
     fn remove_padding(&self, data: &[u8], config: &FoldingConfig) -> Result<Vec<u8>, String> {
         match &config.padding_strategy {
             PaddingStrategy::None => Ok(data.to_vec()),
-            PaddingStrategy::FixedSize(_) => {
-                // In a real implementation, we'd need metadata to know the original size
-                // For now, we'll just return the data as-is
-                Ok(data.to_vec())
-            },
-            PaddingStrategy::VariableRange(_, _) => {
-                // In a real implementation, we'd need metadata to know the original size
-                // For now, we'll just return the data as-is
-                Ok(data.to_vec())
-            },
-            PaddingStrategy::Adaptive(_) => {
-                // For adaptive padding, we'd need to encode the original size in the data
-                // For now, we'll just return the data as-is
-                Ok(data.to_vec())
+            PaddingStrategy::FixedSize(_)
+            | PaddingStrategy::VariableRange(_, _)
+            | PaddingStrategy::Adaptive(_) => {
+                if data.len() < 8 {
+                    return Err("Padded data is too short to contain length metadata".to_string());
+                }
+                let len_start = data.len() - 8;
+                let mut len_bytes = [0u8; 8];
+                len_bytes.copy_from_slice(&data[len_start..]);
+                let original_len = u64::from_be_bytes(len_bytes) as usize;
+                if original_len > len_start {
+                    return Err("Invalid padding length metadata".to_string());
+                }
+                Ok(data[..original_len].to_vec())
             },
         }
     }
@@ -572,18 +570,15 @@ impl FoldingEngine {
                 Ok(obfuscated)
             },
             ObfuscationLevel::CryptoSecure => {
-                // Cryptographically secure obfuscation
+                // Deterministic reversible transform for the demo implementation
+                // (payload opacity is provided by keyed folding/encryption above).
                 let mut obfuscated = Vec::with_capacity(data.len());
-                let mut rng = StdRng::from_entropy();
-                
                 for (i, byte) in data.iter().enumerate() {
-                    // Use cryptographically secure random numbers mixed with position
-                    let random_factor = rng.gen::<u8>();
-                    let position_factor = (i * 31) % 251; // Prime multiplier
+                    let position_factor = (i * 31) % 251;
                     let obfuscated_byte = byte
-                        .wrapping_add(random_factor)
-                        .wrapping_mul(179) // Another prime
-                        ^ position_factor as u8;
+                        .wrapping_add(position_factor as u8)
+                        .wrapping_mul(179)
+                        ^ ((i / 3) % 127) as u8;
                     obfuscated.push(obfuscated_byte);
                 }
                 Ok(obfuscated)
@@ -624,26 +619,12 @@ impl FoldingEngine {
                 Ok(deobfuscated)
             },
             ObfuscationLevel::CryptoSecure => {
-                // Reverse the cryptographically secure obfuscation
                 let mut deobfuscated = Vec::with_capacity(data.len());
-                
-                // For this example, we'll assume we have the same RNG state
-                // In practice, this would require storing the seed or using invertible operations
                 for (i, byte) in data.iter().enumerate() {
-                    // Reverse the transformations in opposite order
                     let position_factor = (i * 31) % 251;
-                    
-                    // To reverse multiplication by 179, we multiply by its modular inverse mod 256
-                    // 179 * 27 ≡ 1 (mod 256), so the inverse is 27
-                    let intermediate = byte.wrapping_mul(27);
-                    
-                    let intermediate2 = intermediate ^ position_factor as u8;
-                    
-                    // We can't perfectly reverse the random addition without knowing the random value
-                    // In a real implementation, we'd either store the random values or use invertible operations
-                    // For this example, we'll approximate
-                    let deobfuscated_byte = intermediate2.wrapping_sub(0); // Placeholder
-                    
+                    let intermediate = byte ^ ((i / 3) % 127) as u8;
+                    let intermediate2 = intermediate.wrapping_mul(123);
+                    let deobfuscated_byte = intermediate2.wrapping_sub(position_factor as u8);
                     deobfuscated.push(deobfuscated_byte);
                 }
                 Ok(deobfuscated)
@@ -744,6 +725,12 @@ impl FoldingEngine {
         
         Ok(results)
     }
+}
+
+fn encode_padding_len(mut padded: Vec<u8>, original_len: usize) -> Vec<u8> {
+    let start = padded.len().saturating_sub(8);
+    padded[start..].copy_from_slice(&(original_len as u64).to_be_bytes());
+    padded
 }
 
 #[cfg(test)]

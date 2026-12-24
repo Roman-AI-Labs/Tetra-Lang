@@ -163,6 +163,27 @@ cd "$WORK"
 
 # 10c. Generic fold/unfold and if-expression tests are in Tetra test; check LLVM parity too
 
+# 10d. Lint command
+cat > lintbad.tetra <<'EOF'
+fn main_fn() {
+    let unused: u64 = 1;
+    let x: u64 = 2;
+    x = 3;
+    return;
+    emit_u64(x);
+}
+EOF
+if "$TETRA" lint lintbad.tetra >out 2>err && grep -q 'unused-variable' err && grep -q 'immutable-assignment' err && grep -q 'unreachable-code' err; then
+    ok "Tetra lint reports warnings"
+else
+    bad "Tetra lint reports warnings"
+fi
+if "$TETRA" lint --deny-warnings lintbad.tetra >/dev/null 2>&1; then
+    bad "Tetra lint --deny-warnings fails on warnings"
+else
+    ok "Tetra lint --deny-warnings fails on warnings"
+fi
+
 # 11. IR command
 if "$TETRA" ir hello.tetra | grep -q 'tetra-ir v1'; then ok "Tetra ir"; else bad "Tetra ir"; fi
 
@@ -184,17 +205,27 @@ if command -v clang >/dev/null 2>&1 || [[ -x /data/data/com.termux/files/usr/bin
             bad "LLVM backend phasebridge parity"
         fi
     fi
-    for tf in "$ROOT/tests/tetra/generic_fold_unfold.tetra" "$ROOT/tests/tetra/if_expression.tetra"; do
+    for tf in "$ROOT/tests/tetra/generic_fold_unfold.tetra" "$ROOT/tests/tetra/if_expression.tetra" "$ROOT/tests/tetra/arrays_for.tetra" "$ROOT/tests/tetra/tuples.tetra" "$ROOT/tests/tetra/structs.tetra" "$ROOT/tests/tetra/match_expr.tetra"; do
         if [[ -f "$tf" ]]; then
             r="$("$TETRA" "$tf")"
             l="$("$TETRA" run --backend llvm "$tf")"
-            if [[ "$r" == "$l" ]]; then
-                ok "LLVM parity: $(basename "$tf")"
+            i="$("$TETRA" run --backend interp "$tf")"
+            if [[ "$r" == "$l" && "$r" == "$i" ]]; then
+                ok "backend parity (rust/llvm/interp): $(basename "$tf")"
             else
-                bad "LLVM parity: $(basename "$tf")"
+                bad "backend parity (rust/llvm/interp): $(basename "$tf")"
             fi
         fi
     done
+    if [[ -f "$ROOT/examples/phasebridge_4d.tetra" ]]; then
+        r="$("$TETRA" "$ROOT/examples/phasebridge_4d.tetra")"
+        i="$("$TETRA" run --backend interp "$ROOT/examples/phasebridge_4d.tetra")"
+        if [[ "$r" == "$i" ]]; then
+            ok "interpreter parity: phasebridge_4d.tetra"
+        else
+            bad "interpreter parity: phasebridge_4d.tetra"
+        fi
+    fi
     llvm_args="$("$TETRA" run --backend llvm args.tetra alpha "two words")"
     if printf '%s\n' "$llvm_args" | grep -q '^2$' && printf '%s\n' "$llvm_args" | grep -q '^alpha$' && printf '%s\n' "$llvm_args" | grep -q '^two words$'; then
         ok "LLVM backend program arguments"

@@ -381,8 +381,9 @@ impl KeyManagementAuditor {
                 });
             }
             
-            // Check if key has ever been rotated
-            if key_info.last_rotated_at.is_none() {
+            // Check if key has ever been rotated (only report the lower-severity
+            // finding when the key is not already flagged as over-age).
+            if key_info.last_rotated_at.is_none() && key_age <= max_age {
                 findings.push(KeyManagementFinding {
                     severity: FindingSeverity::Low,
                     category: FindingCategory::Rotation,

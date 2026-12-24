@@ -1,0 +1,7 @@
+// @expect-stdout: 42
+// @expect-exit: 0
+fn main_fn() {
+    let x: u64 = 2;
+    let y = match (x) { 1 => 10, 2 => 42, _ => 0 };
+    emit_u64(y);
+}

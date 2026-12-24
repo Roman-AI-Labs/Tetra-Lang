@@ -1,0 +1,6 @@
+// @expect-stdout: 42
+// @expect-exit: 0
+fn main_fn() {
+    let t = (7, 35);
+    emit_u64(t.0 + t.1);
+}

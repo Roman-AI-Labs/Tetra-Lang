@@ -33,6 +33,7 @@ Tetra <file.tetra> [args...]          Compile and run (shorthand)
 Tetra run <file.tetra> [args...]      Compile and execute
 Tetra build <file.tetra> [-o PATH]    Build a native executable
 Tetra check <file.tetra>              Lex, parse, validate, type-check
+Tetra lint [--deny-warnings] [file]   Run static lint rules
 Tetra new <name>                      Create a new Tetra project
 Tetra init [name]                     Initialize a project in the current directory
 Tetra test [path...]                  Run Tetra test programs
@@ -108,6 +109,10 @@ comments:
 // @expect-stdout: substring
 // @expect-exit: 7
 ```
+
+`Tetra lint` reports `unused-variable`, `immutable-assignment`, and
+`unreachable-code` warnings with source spans; `--deny-warnings` makes warnings
+exit nonzero.
 
 `Tetra fmt` is intentionally conservative: it normalizes CRLF, trims trailing
 whitespace, collapses repeated blank lines, and ensures a final newline. It

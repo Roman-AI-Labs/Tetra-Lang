@@ -18,7 +18,7 @@
 //! `fold`/`unfold`, and the full string/formatting stdlib. Unsupported
 //! constructs return a clear error instead of silently miscompiling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::compiler::ir::*;
 use crate::compiler::parser::ast::PhaseId;
@@ -31,7 +31,14 @@ enum LlTy {
     Double,
     Float,
     Ptr,
-    Struct(Vec<LlTy>),
+    Array {
+        elem: Box<LlTy>,
+        len: usize,
+    },
+    Struct {
+        name: Option<String>,
+        fields: Vec<LlTy>,
+    },
 }
 
 impl LlTy {
@@ -43,7 +50,8 @@ impl LlTy {
             LlTy::Double => "double".to_string(),
             LlTy::Float => "float".to_string(),
             LlTy::Ptr => "ptr".to_string(),
-            LlTy::Struct(fields) => format!(
+            LlTy::Array { elem, len } => format!("[{} x {}]", len, elem.llvm()),
+            LlTy::Struct { fields, .. } => format!(
                 "{{ {} }}",
                 fields.iter().map(|f| f.llvm()).collect::<Vec<_>>().join(", ")
             ),
@@ -57,7 +65,7 @@ impl LlTy {
             LlTy::Int { .. } => "0".to_string(),
             LlTy::Double | LlTy::Float => "0.0".to_string(),
             LlTy::Ptr => "null".to_string(),
-            LlTy::Struct(_) => "zeroinitializer".to_string(),
+            LlTy::Array { .. } | LlTy::Struct { .. } => "zeroinitializer".to_string(),
         }
     }
 }
@@ -96,6 +104,8 @@ struct FnSig {
 
 struct ModuleEmitter {
     fn_sigs: HashMap<String, FnSig>,
+    structs: HashMap<String, LlTy>,
+    struct_fields: HashMap<String, Vec<String>>,
     functions: String,
     globals: String,
     next_id: u64,
@@ -112,6 +122,8 @@ impl ModuleEmitter {
     fn new() -> Self {
         Self {
             fn_sigs: HashMap::new(),
+            structs: HashMap::new(),
+            struct_fields: HashMap::new(),
             functions: String::new(),
             globals: String::new(),
             next_id: 0,
@@ -280,13 +292,31 @@ entry:
 pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     let mut m = ModuleEmitter::new();
 
+    let raw_structs: HashMap<String, &IrStruct> = program
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    let mut resolved = HashMap::new();
+    for s in &program.structs {
+        let mut visiting = BTreeSet::new();
+        resolve_struct_layout(&s.name, &raw_structs, &mut resolved, &mut visiting)?;
+    }
+    for s in &program.structs {
+        m.struct_fields.insert(
+            s.name.clone(),
+            s.fields.iter().map(|(n, _)| n.clone()).collect(),
+        );
+    }
+    m.structs = resolved;
+
     for f in &program.functions {
         let params = f
             .params
             .iter()
-            .map(|p| map_ir_type(&p.ty))
+            .map(|p| map_ir_type(&p.ty, &m.structs))
             .collect::<Result<Vec<_>, _>>()?;
-        let ret = map_ir_type(&f.return_type)?;
+        let ret = map_ir_type(&f.return_type, &m.structs)?;
         let symbol = format!("tetra_fn_{}", sanitize_name(&f.name));
         m.fn_sigs.insert(
             f.name.clone(),
@@ -366,7 +396,41 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
-fn map_ir_type(ty: &IrType) -> Result<LlTy, String> {
+fn resolve_struct_layout(
+    name: &str,
+    raw: &HashMap<String, &IrStruct>,
+    resolved: &mut HashMap<String, LlTy>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<LlTy, String> {
+    if let Some(existing) = resolved.get(name) {
+        return Ok(existing.clone());
+    }
+    let decl = raw
+        .get(name)
+        .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", name))?;
+    if !visiting.insert(name.to_string()) {
+        return Err(format!("LLVM backend: recursive struct `{}` is unsupported", name));
+    }
+    let mut fields = Vec::new();
+    for (_, ty) in &decl.fields {
+        let ll = match ty {
+            IrType::Named(n) if raw.contains_key(n) => {
+                resolve_struct_layout(n, raw, resolved, visiting)?
+            }
+            other => map_ir_type(other, resolved)?,
+        };
+        fields.push(ll);
+    }
+    visiting.remove(name);
+    let ty = LlTy::Struct {
+        name: Some(name.to_string()),
+        fields,
+    };
+    resolved.insert(name.to_string(), ty.clone());
+    Ok(ty)
+}
+
+fn map_ir_type(ty: &IrType, structs: &HashMap<String, LlTy>) -> Result<LlTy, String> {
     match ty {
         IrType::Unit => Ok(LlTy::Void),
         IrType::Bool => Ok(LlTy::I1),
@@ -378,11 +442,29 @@ fn map_ir_type(ty: &IrType) -> Result<LlTy, String> {
         IrType::Float { bits: 32 } => Ok(LlTy::Float),
         IrType::Float { bits } => Err(format!("LLVM backend: unsupported float width {}", bits)),
         IrType::String => Ok(LlTy::Ptr),
-        IrType::Phase { inner, .. } => map_ir_type(inner),
-        IrType::Folded(inner) => Ok(LlTy::Struct(vec![
-            map_ir_type(inner)?,
-            LlTy::Int { bits: 64, signed: false },
-        ])),
+        IrType::Named(name) => structs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("LLVM backend: unsupported type `{}`", name)),
+        IrType::Tuple(items) => {
+            let mut fields = Vec::new();
+            for item in items {
+                fields.push(map_ir_type(item, structs)?);
+            }
+            Ok(LlTy::Struct { name: None, fields })
+        }
+        IrType::Array { inner, len } => Ok(LlTy::Array {
+            elem: Box::new(map_ir_type(inner, structs)?),
+            len: *len,
+        }),
+        IrType::Phase { inner, .. } => map_ir_type(inner, structs),
+        IrType::Folded(inner) => Ok(LlTy::Struct {
+            name: None,
+            fields: vec![
+                map_ir_type(inner, structs)?,
+                LlTy::Int { bits: 64, signed: false },
+            ],
+        }),
         other => Err(format!(
             "LLVM backend: unsupported type {:?} (Rust backend remains available)",
             other
@@ -530,17 +612,21 @@ impl<'a> FunctionBuilder<'a> {
             } => {
                 let val = self.eval_expr(value)?;
                 let target_ty = match ty {
-                    Some(t) => map_ir_type(t)?,
+                    Some(t) => map_ir_type(t, &self.m.structs)?,
                     None => val.ty.clone(),
                 };
                 let val = self.coerce(val, &target_ty)?;
                 let slot = self.alloc_slot(name, target_ty.clone())?;
-                self.emit(&format!(
-                    "store {} {}, ptr {}",
-                    target_ty.llvm(),
-                    val.repr,
-                    slot.ptr
-                ));
+                if matches!(target_ty, LlTy::Array { .. }) {
+                    self.emit_array_copy(&target_ty, &slot.ptr, &val.repr)?;
+                } else {
+                    self.emit(&format!(
+                        "store {} {}, ptr {}",
+                        target_ty.llvm(),
+                        val.repr,
+                        slot.ptr
+                    ));
+                }
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name.clone(), slot);
                 }
@@ -553,11 +639,43 @@ impl<'a> FunctionBuilder<'a> {
                             .lookup(name)
                             .ok_or_else(|| format!("LLVM backend: undefined variable `{}`", name))?;
                         let val = self.coerce(val, &slot.ty)?;
+                        if matches!(slot.ty, LlTy::Array { .. }) {
+                            self.emit_array_copy(&slot.ty, &slot.ptr, &val.repr)?;
+                        } else {
+                            self.emit(&format!(
+                                "store {} {}, ptr {}",
+                                slot.ty.llvm(),
+                                val.repr,
+                                slot.ptr
+                            ));
+                        }
+                    }
+                    IrExpr::Index { object, index } => {
+                        let obj = self.eval_expr(object)?;
+                        let (elem_ty, len) = match &obj.ty {
+                            LlTy::Array { elem, len } => ((**elem).clone(), *len),
+                            _ => {
+                                return Err("LLVM backend: indexed assignment on non-array"
+                                    .to_string())
+                            }
+                        };
+                        let idx = self.eval_expr(index)?;
+                        let idx = self.coerce(idx, &LlTy::Int { bits: 64, signed: false })?;
+                        let val = self.coerce(val, &elem_ty)?;
+                        let ptr = self.new_reg();
+                        self.emit(&format!(
+                            "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                            ptr,
+                            len,
+                            elem_ty.llvm(),
+                            obj.repr,
+                            idx.repr
+                        ));
                         self.emit(&format!(
                             "store {} {}, ptr {}",
-                            slot.ty.llvm(),
+                            elem_ty.llvm(),
                             val.repr,
-                            slot.ptr
+                            ptr
                         ));
                     }
                     _ => {
@@ -689,8 +807,90 @@ impl<'a> FunctionBuilder<'a> {
                 self.emit_label(&exit_l);
                 self.terminated = false;
             }
-            IrStmt::For { .. } => {
-                return Err("LLVM backend: for-loops are not yet supported".to_string())
+            IrStmt::For { var, iter, body } => {
+                let iterable = self.eval_expr(iter)?;
+                let (elem_ty, len) = match &iterable.ty {
+                    LlTy::Array { elem, len } => ((**elem).clone(), *len),
+                    _ => {
+                        return Err(format!(
+                            "LLVM backend: for-loop requires an array, got {}",
+                            iterable.ty.llvm()
+                        ))
+                    }
+                };
+                let idx_ptr = self.new_reg();
+                self.allocas
+                    .push_str(&format!("  {} = alloca i64\n", idx_ptr));
+                self.emit(&format!("store i64 0, ptr {}", idx_ptr));
+                let cond_l = self.new_label("for_cond");
+                let body_l = self.new_label("for_body");
+                let inc_l = self.new_label("for_inc");
+                let exit_l = self.new_label("for_exit");
+                self.emit(&format!("br label %{}", cond_l));
+                self.terminated = true;
+
+                self.emit_label(&cond_l);
+                self.terminated = false;
+                let idx = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", idx, idx_ptr));
+                let cmp = self.new_reg();
+                self.emit(&format!("{} = icmp ult i64 {}, {}", cmp, idx, len));
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    cmp, body_l, exit_l
+                ));
+                self.terminated = true;
+
+                self.emit_label(&body_l);
+                self.terminated = false;
+                let idx_b = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", idx_b, idx_ptr));
+                let ptr = self.new_reg();
+                self.emit(&format!(
+                    "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                    ptr,
+                    len,
+                    elem_ty.llvm(),
+                    iterable.repr,
+                    idx_b
+                ));
+                let elem_val = self.new_reg();
+                self.emit(&format!(
+                    "{} = load {}, ptr {}",
+                    elem_val,
+                    elem_ty.llvm(),
+                    ptr
+                ));
+                let slot = self.alloc_slot(var, elem_ty.clone())?;
+                self.emit(&format!(
+                    "store {} {}, ptr {}",
+                    elem_ty.llvm(),
+                    elem_val,
+                    slot.ptr
+                ));
+                self.scopes.push(HashMap::new());
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(var.clone(), slot);
+                }
+                self.loops.push((inc_l.clone(), exit_l.clone()));
+                self.emit_block(body)?;
+                self.loops.pop();
+                self.scopes.pop();
+                if !self.terminated {
+                    self.emit(&format!("br label %{}", inc_l));
+                }
+
+                self.emit_label(&inc_l);
+                self.terminated = false;
+                let idx_i = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", idx_i, idx_ptr));
+                let next = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, 1", next, idx_i));
+                self.emit(&format!("store i64 {}, ptr {}", next, idx_ptr));
+                self.emit(&format!("br label %{}", cond_l));
+
+                self.emit_label(&exit_l);
+                self.terminated = false;
             }
             IrStmt::FoldPhase { source, .. } => {
                 // Generic phase binding is a type-level wrapper; evaluate for
@@ -775,6 +975,47 @@ impl<'a> FunctionBuilder<'a> {
             "{} = call i64 @tetra_phase_transition(i64 {})",
             r, target
         ));
+        Ok(())
+    }
+
+    fn emit_array_copy(&mut self, ty: &LlTy, dst: &str, src: &str) -> Result<(), String> {
+        let (elem, len) = match ty {
+            LlTy::Array { elem, len } => ((**elem).clone(), *len),
+            _ => return Err("internal: emit_array_copy on non-array".to_string()),
+        };
+        for i in 0..len {
+            let sp = self.new_reg();
+            self.emit(&format!(
+                "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                sp,
+                len,
+                elem.llvm(),
+                src,
+                i
+            ));
+            let v = self.new_reg();
+            self.emit(&format!(
+                "{} = load {}, ptr {}",
+                v,
+                elem.llvm(),
+                sp
+            ));
+            let dp = self.new_reg();
+            self.emit(&format!(
+                "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                dp,
+                len,
+                elem.llvm(),
+                dst,
+                i
+            ));
+            self.emit(&format!(
+                "store {} {}, ptr {}",
+                elem.llvm(),
+                v,
+                dp
+            ));
+        }
         Ok(())
     }
 
@@ -929,6 +1170,9 @@ impl<'a> FunctionBuilder<'a> {
                 let slot = self
                     .lookup(name)
                     .ok_or_else(|| format!("LLVM backend: undefined variable `{}`", name))?;
+                if matches!(slot.ty, LlTy::Array { .. }) {
+                    return Ok(LlValue::new(slot.ty, slot.ptr));
+                }
                 let r = self.new_reg();
                 self.emit(&format!(
                     "{} = load {}, ptr {}",
@@ -1068,10 +1312,10 @@ impl<'a> FunctionBuilder<'a> {
                 if v.ty == LlTy::Void {
                     return Err("LLVM backend: cannot fold a unit value".to_string());
                 }
-                let ty = LlTy::Struct(vec![
-                    v.ty.clone(),
-                    LlTy::Int { bits: 64, signed: false },
-                ]);
+                let ty = LlTy::Struct {
+                    name: None,
+                    fields: vec![v.ty.clone(), LlTy::Int { bits: 64, signed: false }],
+                };
                 let r0 = self.new_reg();
                 self.emit(&format!(
                     "{} = insertvalue {} undef, {} {}, 0",
@@ -1106,7 +1350,7 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 let f = self.eval_expr(folded)?;
                 let inner = match &f.ty {
-                    LlTy::Struct(fields) if fields.len() == 2 => fields[0].clone(),
+                    LlTy::Struct { fields, .. } if fields.len() == 2 => fields[0].clone(),
                     _ => {
                         return Err(format!(
                             "LLVM backend: cannot unfold non-folded value of type {}",
@@ -1215,15 +1459,214 @@ impl<'a> FunctionBuilder<'a> {
                 ));
                 Ok(LlValue::new(result_ty, out))
             }
+            IrExpr::Tuple(items) => {
+                if items.is_empty() {
+                    return Err("LLVM backend: empty tuples are not yet supported".to_string());
+                }
+                let mut vals = Vec::new();
+                for item in items {
+                    vals.push(self.eval_expr(item)?);
+                }
+                let fields: Vec<LlTy> = vals.iter().map(|v| v.ty.clone()).collect();
+                let ty = LlTy::Struct { name: None, fields };
+                let mut agg = "undef".to_string();
+                for (i, v) in vals.iter().enumerate() {
+                    let r = self.new_reg();
+                    self.emit(&format!(
+                        "{} = insertvalue {} {}, {} {}, {}",
+                        r,
+                        ty.llvm(),
+                        agg,
+                        v.ty.llvm(),
+                        v.repr,
+                        i
+                    ));
+                    agg = r;
+                }
+                Ok(LlValue::new(ty, agg))
+            }
+            IrExpr::TupleFieldAccess { object, index } => {
+                let obj = self.eval_expr(object)?;
+                let fields = match &obj.ty {
+                    LlTy::Struct { fields, .. } => fields.clone(),
+                    _ => {
+                        return Err(format!(
+                            "LLVM backend: tuple field access on {}",
+                            obj.ty.llvm()
+                        ))
+                    }
+                };
+                let field_ty = fields.get(*index).cloned().ok_or_else(|| {
+                    format!("LLVM backend: tuple index {} out of bounds", index)
+                })?;
+                let r = self.new_reg();
+                self.emit(&format!(
+                    "{} = extractvalue {} {}, {}",
+                    r,
+                    obj.ty.llvm(),
+                    obj.repr,
+                    index
+                ));
+                Ok(LlValue::new(field_ty, r))
+            }
+            IrExpr::StructLiteral { name, fields } => {
+                let layout = self
+                    .m
+                    .structs
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", name))?;
+                let order = self
+                    .m
+                    .struct_fields
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", name))?;
+                let field_tys = match &layout {
+                    LlTy::Struct { fields, .. } => fields.clone(),
+                    _ => unreachable!(),
+                };
+                let mut provided = HashMap::new();
+                for (fname, fexpr) in fields {
+                    provided.insert(fname.clone(), self.eval_expr(fexpr)?);
+                }
+                let mut agg = "undef".to_string();
+                for (i, fname) in order.iter().enumerate() {
+                    let val = provided.get(fname).cloned().ok_or_else(|| {
+                        format!("LLVM backend: missing field `{}` in struct `{}`", fname, name)
+                    })?;
+                    let val = self.coerce(val, &field_tys[i])?;
+                    let r = self.new_reg();
+                    self.emit(&format!(
+                        "{} = insertvalue {} {}, {} {}, {}",
+                        r,
+                        layout.llvm(),
+                        agg,
+                        field_tys[i].llvm(),
+                        val.repr,
+                        i
+                    ));
+                    agg = r;
+                }
+                Ok(LlValue::new(layout, agg))
+            }
+            IrExpr::FieldAccess { object, field } => {
+                let obj = self.eval_expr(object)?;
+                let (sname, fields) = match &obj.ty {
+                    LlTy::Struct {
+                        name: Some(n),
+                        fields,
+                    } => (n.clone(), fields.clone()),
+                    _ => {
+                        return Err(format!(
+                            "LLVM backend: field access `.{}` on {}",
+                            field,
+                            obj.ty.llvm()
+                        ))
+                    }
+                };
+                let order = self
+                    .m
+                    .struct_fields
+                    .get(&sname)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", sname))?;
+                let idx = order
+                    .iter()
+                    .position(|n| n == field)
+                    .ok_or_else(|| format!("LLVM backend: unknown field `{}` on `{}`", field, sname))?;
+                let field_ty = fields[idx].clone();
+                let r = self.new_reg();
+                self.emit(&format!(
+                    "{} = extractvalue {} {}, {}",
+                    r,
+                    obj.ty.llvm(),
+                    obj.repr,
+                    idx
+                ));
+                Ok(LlValue::new(field_ty, r))
+            }
+            IrExpr::Array(items) => {
+                if items.is_empty() {
+                    return Err("LLVM backend: empty array literals are not yet supported"
+                        .to_string());
+                }
+                let mut vals = Vec::new();
+                for item in items {
+                    vals.push(self.eval_expr(item)?);
+                }
+                let mut elem_ty = vals[0].ty.clone();
+                for v in vals.iter().skip(1) {
+                    elem_ty = merge_ll_types(&elem_ty, &v.ty)?;
+                }
+                let len = vals.len();
+                let ptr = self.new_reg();
+                self.allocas.push_str(&format!(
+                    "  {} = alloca [{} x {}]\n",
+                    ptr,
+                    len,
+                    elem_ty.llvm()
+                ));
+                for (i, v) in vals.into_iter().enumerate() {
+                    let v = self.coerce(v, &elem_ty)?;
+                    let ep = self.new_reg();
+                    self.emit(&format!(
+                        "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                        ep,
+                        len,
+                        elem_ty.llvm(),
+                        ptr,
+                        i
+                    ));
+                    self.emit(&format!(
+                        "store {} {}, ptr {}",
+                        elem_ty.llvm(),
+                        v.repr,
+                        ep
+                    ));
+                }
+                Ok(LlValue::new(
+                    LlTy::Array {
+                        elem: Box::new(elem_ty),
+                        len,
+                    },
+                    ptr,
+                ))
+            }
+            IrExpr::Index { object, index } => {
+                let obj = self.eval_expr(object)?;
+                let (elem_ty, len) = match &obj.ty {
+                    LlTy::Array { elem, len } => ((**elem).clone(), *len),
+                    _ => {
+                        return Err(format!(
+                            "LLVM backend: indexing non-array type {}",
+                            obj.ty.llvm()
+                        ))
+                    }
+                };
+                let idx = self.eval_expr(index)?;
+                let idx = self.coerce(idx, &LlTy::Int { bits: 64, signed: false })?;
+                let ptr = self.new_reg();
+                self.emit(&format!(
+                    "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                    ptr,
+                    len,
+                    elem_ty.llvm(),
+                    obj.repr,
+                    idx.repr
+                ));
+                let val = self.new_reg();
+                self.emit(&format!(
+                    "{} = load {}, ptr {}",
+                    val,
+                    elem_ty.llvm(),
+                    ptr
+                ));
+                Ok(LlValue::new(elem_ty, val))
+            }
+            IrExpr::Match { expr, arms } => self.eval_match(expr, arms),
             IrExpr::Block(_)
-            | IrExpr::Match { .. }
-            | IrExpr::Tuple(_)
-            | IrExpr::Array(_)
             | IrExpr::Closure { .. }
-            | IrExpr::StructLiteral { .. }
-            | IrExpr::FieldAccess { .. }
-            | IrExpr::TupleFieldAccess { .. }
-            | IrExpr::Index { .. }
             | IrExpr::MethodCall { .. } => Err(format!(
                 "LLVM backend: expression {:?} is not yet supported",
                 std::mem::discriminant(expr)
@@ -1531,10 +1974,10 @@ impl<'a> FunctionBuilder<'a> {
                     if inner == LlTy::Void {
                         return Err("LLVM backend: cannot fold a unit value".to_string());
                     }
-                    Ok(LlTy::Struct(vec![
-                        inner,
-                        LlTy::Int { bits: 64, signed: false },
-                    ]))
+                    Ok(LlTy::Struct {
+                        name: None,
+                        fields: vec![inner, LlTy::Int { bits: 64, signed: false }],
+                    })
                 } else {
                     Err("LLVM backend: fold requires a target phase".to_string())
                 }
@@ -1545,7 +1988,7 @@ impl<'a> FunctionBuilder<'a> {
                 } else {
                     let f = self.infer_expr_type(folded)?;
                     match f {
-                        LlTy::Struct(fields) if fields.len() == 2 => Ok(fields[0].clone()),
+                        LlTy::Struct { fields, .. } if fields.len() == 2 => Ok(fields[0].clone()),
                         _ => Err(format!(
                             "LLVM backend: cannot unfold non-folded value of type {}",
                             f.llvm()
@@ -1573,9 +2016,254 @@ impl<'a> FunctionBuilder<'a> {
                 let b = self.infer_expr_type(else_expr)?;
                 merge_ll_types(&a, &b)
             }
+            IrExpr::Tuple(items) => {
+                let mut fields = Vec::new();
+                for item in items {
+                    fields.push(self.infer_expr_type(item)?);
+                }
+                Ok(LlTy::Struct { name: None, fields })
+            }
+            IrExpr::TupleFieldAccess { object, index } => {
+                let obj = self.infer_expr_type(object)?;
+                match obj {
+                    LlTy::Struct { fields, .. } => fields
+                        .get(*index)
+                        .cloned()
+                        .ok_or_else(|| format!("tuple index {} out of bounds", index)),
+                    other => Err(format!("tuple field access on {}", other.llvm())),
+                }
+            }
+            IrExpr::Array(items) => {
+                if items.is_empty() {
+                    return Err("LLVM backend: empty array literals are not yet supported"
+                        .to_string());
+                }
+                let mut elem_ty = self.infer_expr_type(&items[0])?;
+                for item in items.iter().skip(1) {
+                    let t = self.infer_expr_type(item)?;
+                    elem_ty = merge_ll_types(&elem_ty, &t)?;
+                }
+                Ok(LlTy::Array {
+                    elem: Box::new(elem_ty),
+                    len: items.len(),
+                })
+            }
+            IrExpr::Index { object, .. } => match self.infer_expr_type(object)? {
+                LlTy::Array { elem, .. } => Ok(*elem),
+                other => Err(format!("indexing non-array type {}", other.llvm())),
+            },
+            IrExpr::Match { arms, .. } => {
+                if arms.is_empty() {
+                    return Err("LLVM backend: match with no arms".to_string());
+                }
+                let mut ty = self.infer_expr_type(&arms[0].body)?;
+                for arm in arms.iter().skip(1) {
+                    let t = self.infer_expr_type(&arm.body)?;
+                    ty = merge_ll_types(&ty, &t)?;
+                }
+                Ok(ty)
+            }
+            IrExpr::StructLiteral { name, .. } => self
+                .m
+                .structs
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", name)),
+            IrExpr::FieldAccess { object, field } => {
+                let obj = self.infer_expr_type(object)?;
+                match obj {
+                    LlTy::Struct { name: Some(sname), fields } => {
+                        let order = self
+                            .m
+                            .struct_fields
+                            .get(&sname)
+                            .ok_or_else(|| format!("unknown struct `{}`", sname))?;
+                        let idx = order
+                            .iter()
+                            .position(|n| n == field)
+                            .ok_or_else(|| format!("unknown field `{}` on `{}`", field, sname))?;
+                        Ok(fields[idx].clone())
+                    }
+                    other => Err(format!("field access `.{}` on {}", field, other.llvm())),
+                }
+            }
             other => Err(format!(
                 "LLVM backend: expression {:?} is not yet supported",
                 std::mem::discriminant(other)
+            )),
+        }
+    }
+
+    fn eval_match(
+        &mut self,
+        subject_expr: &IrExpr,
+        arms: &[IrMatchArm],
+    ) -> Result<LlValue, String> {
+        if arms.is_empty() {
+            return Err("LLVM backend: match with no arms".to_string());
+        }
+        let subject = self.eval_expr(subject_expr)?;
+        let mut result_ty = self.infer_expr_type(&arms[0].body)?;
+        for arm in arms.iter().skip(1) {
+            let t = self.infer_expr_type(&arm.body)?;
+            result_ty = merge_ll_types(&result_ty, &t)?;
+        }
+        if result_ty == LlTy::Void {
+            return Err("LLVM backend: match returning unit is unsupported".to_string());
+        }
+        let res_ptr = self.new_reg();
+        self.allocas.push_str(&format!(
+            "  {} = alloca {}\n",
+            res_ptr,
+            result_ty.llvm()
+        ));
+        let merge_l = self.new_label("match_merge");
+
+        for arm in arms {
+            let body_l = self.new_label("match_body");
+            let next_l = self.new_label("match_next");
+            let mut bindings: Vec<(String, VarSlot)> = Vec::new();
+            let cond = self.pattern_condition(&arm.pattern, &subject, &mut bindings)?;
+            match cond {
+                Some(c) => {
+                    self.emit(&format!(
+                        "br i1 {}, label %{}, label %{}",
+                        c, body_l, next_l
+                    ));
+                }
+                None => {
+                    self.emit(&format!("br label %{}", body_l));
+                }
+            }
+            self.terminated = true;
+
+            self.emit_label(&body_l);
+            self.terminated = false;
+            self.scopes.push(HashMap::new());
+            for (name, slot) in &bindings {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), slot.clone());
+                }
+            }
+            if let Some(guard) = &arm.guard {
+                let g = self.eval_expr(guard)?;
+                let g = self.coerce(g, &LlTy::I1)?;
+                let ok_l = self.new_label("match_guard_ok");
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    g.repr, ok_l, next_l
+                ));
+                self.terminated = true;
+                self.emit_label(&ok_l);
+                self.terminated = false;
+            }
+            let value = self.eval_expr(&arm.body)?;
+            let value = self.coerce(value, &result_ty)?;
+            self.emit(&format!(
+                "store {} {}, ptr {}",
+                result_ty.llvm(),
+                value.repr,
+                res_ptr
+            ));
+            self.emit(&format!("br label %{}", merge_l));
+            self.scopes.pop();
+
+            self.emit_label(&next_l);
+            self.terminated = false;
+        }
+        // No arm matched: trap.
+        self.m.need_runtime = true;
+        self.emit("call void @abort()");
+        self.emit("unreachable");
+
+        self.emit_label(&merge_l);
+        self.terminated = false;
+        let out = self.new_reg();
+        self.emit(&format!(
+            "{} = load {}, ptr {}",
+            out,
+            result_ty.llvm(),
+            res_ptr
+        ));
+        Ok(LlValue::new(result_ty, out))
+    }
+
+    fn pattern_condition(
+        &mut self,
+        pattern: &IrPattern,
+        subject: &LlValue,
+        bindings: &mut Vec<(String, VarSlot)>,
+    ) -> Result<Option<String>, String> {
+        match pattern {
+            IrPattern::Wildcard => Ok(None),
+            IrPattern::Ident(name) => {
+                let slot = self.alloc_slot(name, subject.ty.clone())?;
+                self.emit(&format!(
+                    "store {} {}, ptr {}",
+                    subject.ty.llvm(),
+                    subject.repr,
+                    slot.ptr
+                ));
+                bindings.push((name.clone(), slot));
+                Ok(None)
+            }
+            IrPattern::Literal(lit) => {
+                let lit_val = self.eval_literal(lit)?;
+                let (l, r) = self.unify(subject.clone(), lit_val)?;
+                let cmp = self.new_reg();
+                match &l.ty {
+                    LlTy::Double | LlTy::Float => {
+                        self.emit(&format!(
+                            "{} = fcmp oeq {} {}, {}",
+                            cmp,
+                            l.ty.llvm(),
+                            l.repr,
+                            r.repr
+                        ));
+                    }
+                    LlTy::Int { .. } | LlTy::I1 | LlTy::Ptr => {
+                        if l.ty == LlTy::Ptr {
+                            return Err(
+                                "LLVM backend: string literal match patterns are unsupported"
+                                    .to_string(),
+                            );
+                        }
+                        self.emit(&format!(
+                            "{} = icmp eq {} {}, {}",
+                            cmp,
+                            l.ty.llvm(),
+                            l.repr,
+                            r.repr
+                        ));
+                    }
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: unsupported match literal type {}",
+                            other.llvm()
+                        ))
+                    }
+                }
+                Ok(Some(cmp))
+            }
+            IrPattern::Or(patterns) => {
+                let mut combined: Option<String> = None;
+                for p in patterns {
+                    let cond = self.pattern_condition(p, subject, bindings)?;
+                    combined = match (combined, cond) {
+                        (None, c) => c,
+                        (Some(a), Some(b)) => {
+                            let r = self.new_reg();
+                            self.emit(&format!("{} = or i1 {}, {}", r, a, b));
+                            Some(r)
+                        }
+                        (Some(a), None) => Some(a),
+                    };
+                }
+                Ok(combined)
+            }
+            other => Err(format!(
+                "LLVM backend: match pattern {:?} is not yet supported",
+                other
             )),
         }
     }
@@ -2039,7 +2727,7 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_return_clear_error() {
-        let mut parser = Parser::new("fn main_fn() { let x = [1, 2, 3]; }");
+        let mut parser = Parser::new("fn main_fn() { let x = foo.bar(); }");
         let program = parser.parse_program().expect("parse failed");
         let ir = lower_program(&program);
         let err = emit_llvm(&ir).unwrap_err();

@@ -80,6 +80,28 @@ conservative, behaviour-preserving passes:
 The Rust backend currently consumes the AST directly; the IR is used by the
 LLVM backend and is available for future migration of Rust codegen.
 
+### IR verifier and reference interpreter
+
+`src/compiler/ir/interp.rs` provides:
+- `verify_program`: structural IR verification (duplicate functions, unknown
+  variables/functions, loop-only break/continue, phase validity, type shape);
+- `run_program`: deterministic reference interpreter for the core language,
+  phase state/memory, scalar and generic fold/unfold, superpose, arrays/tuples/
+  structs/match, builtins, and program arguments.
+
+`Tetra run --backend interp <file.tetra>` executes through this interpreter.
+It is used for differential testing (Rust/LLVM/interpreter parity), including
+`examples/phasebridge_4d.tetra`.
+
+### Lint and parser hardening
+
+- `src/compiler/lint.rs` + `Tetra lint`: unused variables, assignment to
+  immutable variables, unreachable statements after terminators.
+- Parser now supports tuple literals, tuple field access (`t.0`), struct
+  literals (`Point { x: 1, y: 2 }`), wildcard match patterns, and optional
+  trailing commas in match arms.
+- Type checker now resolves struct field access types.
+
 ### Optional LLVM backend
 
 `src/compiler/llvm/mod.rs` emits textual LLVM IR from Tetra IR. `clang` compiles
@@ -100,6 +122,10 @@ Implemented and validated against the Rust backend:
 - generic `fold(value, Phase(n))`/`unfold(folded)` using `{ T, i64 }` aggregate
   lowering with phase-match assertion before extraction;
 - `if` expressions (condition, then/else branches, merged value);
+- tuples, structs (named field layout/access), fixed-size arrays, indexing,
+  array assignment and `for` loops over arrays;
+- `match` expressions with literal/wildcard/identifier/guard patterns (complex
+  tuple/array/struct/enum patterns still return a clear unsupported error);
 - labeled/unlabeled `superpose` sequential collapse;
 - `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`;
 - `args_count()`/`args_get(i)` via `main(argc, argv)` globals;
@@ -111,9 +137,10 @@ backend byte-for-byte in the validation script.
 
 Not yet lowered (returns a clear error, never silent miscompilation): structs,
 enums, impls, generics, arrays/slices, tuples, match, closures, method calls,
-`for` loops, `MultiVector`, HTTP builtins, and string/formatting stdlib. Phase
-state in LLVM is process-global rather than thread-local, and phase-memory slots
-are bounded (256 per phase) in this experimental backend.
+`MultiVector`, HTTP builtins, enum/match complex patterns, closures/methods,
+generics/monomorphization, and string/formatting stdlib. Phase state in LLVM is
+process-global rather than thread-local, and phase-memory slots are bounded
+(256 per phase) in this experimental backend.
 
 ## Known limitations
 

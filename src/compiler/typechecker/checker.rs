@@ -6,6 +6,7 @@
 //! - Phase compatibility checking between 4D constructs
 //! - Error accumulation and reporting
 
+use std::collections::HashMap;
 use crate::compiler::parser::ast::*;
 use crate::compiler::lexer::token::Span;
 use super::types::*;
@@ -26,6 +27,8 @@ pub struct TypeChecker {
     current_span: Option<Span>,
     /// Whether to continue checking after errors.
     pub continue_on_error: bool,
+    /// Struct name -> field types, for field-access type checking.
+    pub struct_fields: HashMap<String, Vec<(String, Type)>>,
 }
 
 impl TypeChecker {
@@ -38,6 +41,7 @@ impl TypeChecker {
             error_spans: Vec::new(),
             current_span: None,
             continue_on_error: true,
+            struct_fields: HashMap::new(),
         }
     }
 
@@ -107,6 +111,17 @@ impl TypeChecker {
             Item::Struct(struct_decl) => {
                 let ty = Type::Named(struct_decl.name.name.clone());
                 self.env.insert_type(struct_decl.name.name.clone(), ty);
+                let fields: Vec<(String, Type)> = struct_decl
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.node.name.name.clone(),
+                            self.ast_type_to_type(&f.node.typ.node),
+                        )
+                    })
+                    .collect();
+                self.struct_fields.insert(struct_decl.name.name.clone(), fields);
             }
             Item::Enum(enum_decl) => {
                 let ty = Type::Named(enum_decl.name.name.clone());
@@ -800,10 +815,15 @@ impl TypeChecker {
     }
 
     /// Check a field access expression.
-    fn check_field_access(&mut self, obj: &Node<Expr>, _field: &Ident) -> Type {
-        let _obj_type = self.check_expr(&obj.node);
-        // In a full implementation, we'd look up the struct definition
-        // and return the field's type. For now, return Unknown.
+    fn check_field_access(&mut self, obj: &Node<Expr>, field: &Ident) -> Type {
+        let obj_type = self.check_expr(&obj.node);
+        if let Type::Named(name) = &obj_type {
+            if let Some(fields) = self.struct_fields.get(name) {
+                if let Some((_, ty)) = fields.iter().find(|(n, _)| n == &field.name) {
+                    return ty.clone();
+                }
+            }
+        }
         Type::Unknown
     }
 

@@ -5,6 +5,7 @@
 //! for optional backends (including the experimental LLVM emitter) and for
 //! semantic/optimisation passes.
 
+pub mod interp;
 pub mod optimize;
 
 use crate::compiler::parser::ast::{self, BinOp as AstBinOp, PhaseId, UnOp as AstUnOp};

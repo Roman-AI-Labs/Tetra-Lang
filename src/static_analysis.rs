@@ -305,8 +305,9 @@ impl StaticAnalyzer {
     /// Check for weak key management practices
     fn check_weak_key_management(&mut self, filepath: &str, lines: &[&str]) {
         let weak_key_patterns = [
-            "hardcoded_key", "secret=", "password=", "key=", 
-            "private_key", "master_key", "admin_key"
+            "hardcoded_key", "secret=", "secret =", "password=", "password =",
+            "key=", "key =", "api_key", "private_key", "master_key", "admin_key",
+            "secret", "password",
         ];
         
         for (line_idx, line) in lines.iter().enumerate() {

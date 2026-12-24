@@ -1,0 +1,7 @@
+// @expect-stdout: 7
+// @expect-exit: 0
+struct Point { x: u64, y: u64 };
+fn main_fn() {
+    let p = Point { x: 3, y: 4 };
+    emit_u64(p.x + p.y);
+}

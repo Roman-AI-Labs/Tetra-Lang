@@ -322,3 +322,53 @@ Milestone achieved: `Tetra filename.tetra` compiles and executes real Tetra prog
 - Note: the full endgame plan is **not complete**; this is an incremental
   milestone only (compiler/stdlib/tooling/self-hosting/custom backend remain in
   progress).
+
+
+---
+
+## Endgame build increment: IR interpreter, native coverage, lint, benchmark stats
+
+### Added
+- **IR verifier + reference interpreter** (`src/compiler/ir/interp.rs`):
+  `verify_program` and `run_program`; `Tetra run --backend interp <file>`;
+  differential parity tests (Rust/LLVM/interpreter) for core examples, phase
+  memory/fold/superpose, arrays/for, tuples, structs, match, and
+  `examples/phasebridge_4d.tetra`.
+- **LLVM backend expansion**:
+  - tuples, structs (field layout/access), fixed arrays, indexing/assignment,
+    `for` loops over arrays, `match` (literal/wildcard/ident/guard patterns),
+    generic fold/unfold, `if` expressions, `args_*`, `now_ns`.
+- **Front-end fixes**:
+  - tuple literals and tuple field access;
+  - struct literals;
+  - wildcard match patterns and optional trailing commas in match arms;
+  - type checker struct field type resolution.
+- **Linter**: `src/compiler/lint.rs` + `Tetra lint [--deny-warnings] [file]`
+  with unused-variable, immutable-assignment, unreachable-code rules.
+- **Benchmark stats**: `benchmarks/repeated_benchmark.py` now records peak
+  child RSS per run, supports `--baseline`, `--threshold`,
+  `--fail-on-regression`, and writes regression warnings to JSON/Markdown.
+- **Conformance tests**: added arrays/for, tuples, structs, match tests
+  (`Tetra test` now 16 passing); CLI validation expanded with interp/LLVM
+  parity and lint checks.
+
+### Validation (this increment)
+- `cargo test --release`: **215 passed, 0 failed** (all 9 pre-existing
+  runtime/security/static-analysis failures fixed: reversible padding/obfuscation,
+  lazy object pool, memory segment writes, thread test bounds, key-rotation
+  duplicate finding, static-analysis key patterns).
+- `Tetra test`: **16 passed, 0 failed**.
+- `tests/cli_validation.sh`: **36 passed, 0 failed** (including Rust/LLVM/interp
+  parity and lint checks).
+- Interpreter/LLVM/Rust parity verified on `phasebridge_4d.tetra` and new
+  conformance tests.
+- Standalone `benchmarks/native_benchmark.tetra` runs via `tetra
+  native_benchmark.tetra`, prints per-variant iter/s + checksum; Rust/LLVM
+  checksum matches; `benchmark.sh` native category still renders.
+
+### Still not complete (honest status)
+The full `tetra_end_game.md` target is not finished. Major remaining areas:
+enums/generics/monomorphization, closures/methods, complete stdlib/runtime/ABI,
+package registry/lockfile dependency graph, LSP/debugger, token-aware formatter,
+custom native backend, self-hosting/bootstrap, full fuzzing/CI matrix/release
+process.

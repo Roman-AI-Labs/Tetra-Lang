@@ -20,6 +20,11 @@ import os
 import platform
 import shutil
 import statistics
+
+try:
+    import resource
+except ImportError:  # non-Unix
+    resource = None
 import subprocess
 import sys
 from pathlib import Path
@@ -153,7 +158,7 @@ def fmt_num(value: float) -> str:
     return f"{value:.0f} /s"
 
 
-def write_markdown(path: Path, meta: dict, records: list[dict], repeats: int) -> None:
+def write_markdown(path: Path, meta: dict, records: list[dict], repeats: int, regressions: list[dict] | None = None) -> None:
     lines = []
     lines.append("# Tetra Repeated Benchmark Report")
     lines.append("")
@@ -162,6 +167,8 @@ def write_markdown(path: Path, meta: dict, records: list[dict], repeats: int) ->
     lines.append(f"- Platform: {meta['platform']} ({meta['machine']})")
     lines.append(f"- CPU: {meta['cpu_model']} ({meta['cpu_count']} logical CPUs)")
     lines.append(f"- Memory: {meta['memory_total']}")
+    if meta.get("peak_child_rss_kb_per_run"):
+        lines.append(f"- Peak child RSS per run (KiB): {meta['peak_child_rss_kb_per_run']}")
     lines.append(f"- Commit: `{meta['git_commit']}`")
     lines.append(f"- Compilers: {meta['rustc']}; {meta['cargo']}; {meta['gcc']}; {meta['clang']}")
     lines.append("")
@@ -218,6 +225,24 @@ def write_markdown(path: Path, meta: dict, records: list[dict], repeats: int) ->
             )
         lines.append("")
 
+    if regressions:
+        lines.append("## Regression warnings")
+        lines.append("")
+        lines.append("| Workload | Language | Baseline | Current | Threshold |")
+        lines.append("|---|---|---:|---:|---:|")
+        for reg in regressions:
+            lines.append(
+                "| {}/{} | {} | {} | {} | {:.0%} |".format(
+                    reg["benchmark"],
+                    reg["variant"],
+                    reg["language"],
+                    fmt_num(reg["baseline_median"]),
+                    fmt_num(reg["current_median"]),
+                    reg["threshold"],
+                )
+            )
+        lines.append("")
+
     lines.append("## Comparable C / Rust / Tetra workloads")
     lines.append("")
     render_table(comparable)
@@ -235,6 +260,9 @@ def main() -> int:
     parser.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "results_live" / "repeated"))
     parser.add_argument("--benchmark-script", default=str(DEFAULT_SCRIPT))
     parser.add_argument("--no-color", action="store_true", default=True)
+    parser.add_argument("--baseline", default=None, help="previous stats.json to compare against")
+    parser.add_argument("--threshold", type=float, default=0.15, help="allowed median regression fraction")
+    parser.add_argument("--fail-on-regression", action="store_true")
     args = parser.parse_args()
 
     if args.repeats < 1:
@@ -249,6 +277,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     runs: list[list[dict]] = []
+    run_rss_kb: list[int] = []
     for i in range(1, args.repeats + 1):
         cmd = ["bash", str(script)]
         if args.quick:
@@ -257,7 +286,18 @@ def main() -> int:
             cmd.append("--no-color")
         cmd.extend(["--out-dir", str(out_dir)])
         print(f"[{i}/{args.repeats}] running: {' '.join(cmd)}", flush=True)
+        before_rss = (
+            resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            if resource is not None
+            else 0
+        )
         result = subprocess.run(cmd)
+        after_rss = (
+            resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            if resource is not None
+            else 0
+        )
+        run_rss_kb.append(int(max(before_rss, after_rss)))
         if result.returncode != 0:
             print(f"error: benchmark run {i} failed with exit {result.returncode}", file=sys.stderr)
             return result.returncode
@@ -273,19 +313,65 @@ def main() -> int:
         runs.append(records)
 
     meta = collect_metadata()
+    meta["peak_child_rss_kb_per_run"] = run_rss_kb
     records = aggregate(runs)
+
+    regressions = []
+    if args.baseline:
+        baseline_path = Path(args.baseline)
+        if not baseline_path.is_file():
+            print(f"error: baseline not found: {baseline_path}", file=sys.stderr)
+            return 2
+        baseline = json.loads(baseline_path.read_text())
+        base_map = {
+            (r["language"], r["benchmark"], r["variant"]): r["median_ops_per_sec"]
+            for r in baseline.get("records", [])
+        }
+        for r in records:
+            key = (r["language"], r["benchmark"], r["variant"])
+            if key in base_map and base_map[key] > 0:
+                limit = base_map[key] * (1.0 - args.threshold)
+                if r["median_ops_per_sec"] < limit:
+                    regressions.append(
+                        {
+                            "language": r["language"],
+                            "benchmark": r["benchmark"],
+                            "variant": r["variant"],
+                            "baseline_median": base_map[key],
+                            "current_median": r["median_ops_per_sec"],
+                            "threshold": args.threshold,
+                        }
+                    )
+
     report = {
         "metadata": meta,
         "repeats": args.repeats,
         "quick": args.quick,
         "records": records,
+        "regressions": regressions,
     }
     stats_json = out_dir / "stats.json"
     stats_md = out_dir / "stats.md"
     stats_json.write_text(json.dumps(report, indent=2) + "\n")
-    write_markdown(stats_md, meta, records, args.repeats)
+    write_markdown(stats_md, meta, records, args.repeats, regressions)
     print(f"Wrote {stats_json}")
     print(f"Wrote {stats_md}")
+    if regressions:
+        print(f"Regression warnings: {len(regressions)} workload(s) below baseline threshold", file=sys.stderr)
+        for reg in regressions:
+            print(
+                "  {}/{} [{}]: {:.0f} -> {:.0f} (threshold {:.0%})".format(
+                    reg["benchmark"],
+                    reg["variant"],
+                    reg["language"],
+                    reg["baseline_median"],
+                    reg["current_median"],
+                    reg["threshold"],
+                ),
+                file=sys.stderr,
+            )
+        if args.fail_on_regression:
+            return 1
     return 0
 
 

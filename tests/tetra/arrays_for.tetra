@@ -1,0 +1,10 @@
+// @expect-stdout: 100
+// @expect-stdout: 30
+// @expect-exit: 0
+fn main_fn() {
+    let arr = [10, 20, 30, 40];
+    let mut sum: u64 = 0;
+    for (x in arr) { sum = sum + x; }
+    emit_u64(sum);
+    emit_u64(arr[2]);
+}

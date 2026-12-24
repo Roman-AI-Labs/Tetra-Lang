@@ -328,9 +328,9 @@ impl InterPhasePointer {
     
     /// Write data to this pointer (locking the mutex)
     pub fn write(&self, src: &[u8]) -> Result<(), String> {
-        if src.len() != self.size {
+        if src.len() > self.size {
             return Err(format!(
-                "Data size mismatch: expected {}, got {}",
+                "Data too large for segment: capacity {}, got {}",
                 self.size,
                 src.len()
             ));
@@ -339,7 +339,16 @@ impl InterPhasePointer {
         let mut guard = self.data.lock()
             .map_err(|_| "Failed to lock shared data".to_string())?;
         
-        guard[self.offset..self.offset + self.size].copy_from_slice(src);
+        let end = self.offset + self.size;
+        if end > guard.len() {
+            return Err("Shared region bounds exceed backing storage".to_string());
+        }
+        guard[self.offset..self.offset + src.len()].copy_from_slice(src);
+        if src.len() < self.size {
+            for byte in &mut guard[self.offset + src.len()..end] {
+                *byte = 0;
+            }
+        }
         Ok(())
     }
 }
