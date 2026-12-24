@@ -1,0 +1,11 @@
+// @expect-stdout: 0
+// @expect-stdout: 3
+// @expect-stdout: 7
+// @expect-exit: 0
+fn main_fn() {
+    emit_u64(phase_get());
+    jump@Phase(3);
+    emit_u64(phase_get());
+    phase_transition(7);
+    emit_u64(phase_get());
+}

@@ -1,0 +1,11 @@
+// @expect-stdout: 20
+// @expect-exit: 0
+fn main_fn() {
+    let mut i = 0;
+    let mut sum: u64 = 0;
+    while (i < 10) {
+        if (i % 2 == 0) { sum = sum + i; }
+        i = i + 1;
+    }
+    emit_u64(sum);
+}

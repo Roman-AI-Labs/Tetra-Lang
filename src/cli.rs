@@ -1,0 +1,1084 @@
+//! Native `Tetra` command-line interface.
+//!
+//! User-facing commands:
+//!   Tetra <file.tetra> [args...]     compile and run (default shorthand)
+//!   Tetra run <file.tetra> [args...]
+//!   Tetra build <file.tetra> [-o PATH]
+//!   Tetra check <file.tetra>
+//!   Tetra test [path...]
+//!   Tetra fmt <file.tetra...> [--check]
+//!   Tetra bench [benchmark.sh args...]
+//!   Tetra ir <file.tetra>
+//!   Tetra --version | --help
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::compiler::codegen::CodeGenerator;
+use crate::compiler::diagnostics::Diagnostic;
+use crate::compiler::lexer::error::LexError;
+use crate::compiler::lexer::Lexer;
+use crate::compiler::parser::Parser;
+use crate::compiler::semantic::analyze_program;
+use crate::compiler::typechecker::TypeChecker;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const HELP: &str = "\
+Tetra programming language CLI
+
+USAGE:
+    Tetra <file.tetra> [args...]       Compile and run (shorthand)
+    Tetra run [--backend rust|llvm] <file.tetra> [args...]
+                                       Compile and execute a program
+    Tetra build [--backend rust|llvm] <file.tetra> [-o PATH]
+                                       Compile to a native executable
+    Tetra check <file.tetra>           Parse, validate and type-check
+    Tetra test [path...]               Run Tetra test programs
+    Tetra fmt <file.tetra...> [--check] Format Tetra source files
+    Tetra bench [args...]              Run the benchmark suite
+    Tetra ir <file.tetra>              Print the lowered Tetra IR
+    Tetra llvm <file.tetra>            Print experimental LLVM IR
+    Tetra --version                    Print version
+    Tetra --help                       Show this help
+
+EXIT CODES:
+    The program's own exit code is preserved by `Tetra` and `Tetra run`.
+    2 is used for CLI/usage errors, 1 for compilation failures.
+";
+
+/// Entry point used by the `Tetra` and `tetra` binaries.
+pub fn run_from_env() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let code = run(args);
+    // ExitCode::from accepts u8; clamp larger Unix exit codes via raw exit
+    // where needed. Program exit codes are normally 0..=255 already.
+    ExitCode::from(code as u8)
+}
+
+/// Testable CLI driver returning a process exit code.
+pub fn run(args: Vec<OsString>) -> i32 {
+    if args.is_empty() {
+        eprint!("{}", HELP);
+        return 2;
+    }
+
+    let first = match args[0].to_str() {
+        Some(s) => s,
+        None => {
+            eprintln!("error: invalid UTF-8 in command line");
+            return 2;
+        }
+    };
+
+    match first {
+        "--help" | "-h" | "help" => {
+            print!("{}", HELP);
+            0
+        }
+        "--version" | "-V" | "version" => {
+            println!("Tetra {}", VERSION);
+            0
+        }
+        "run" => cmd_run(&args[1..]),
+        "build" => cmd_build(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "test" => cmd_test(&args[1..]),
+        "fmt" | "format" => cmd_fmt(&args[1..]),
+        "bench" | "benchmark" => cmd_bench(&args[1..]),
+        "ir" => cmd_ir(&args[1..]),
+        "llvm" => cmd_llvm(&args[1..]),
+        other if other == "--backend" || other.starts_with("--backend=") => cmd_run(&args),
+        other if other.starts_with('-') => {
+            eprintln!("error: unknown option '{}'", other);
+            eprintln!("Run `Tetra --help` for usage.");
+            2
+        }
+        _ => {
+            // Default shorthand: `Tetra file.tetra [program args...]`
+            cmd_run(&args)
+        }
+    }
+}
+
+// ============================================================================
+// Command implementations
+// ============================================================================
+
+fn cmd_run(args: &[OsString]) -> i32 {
+    let mut backend = Backend::Rust;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(s) = args[i].to_str() {
+            if s == "--backend" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --backend requires rust or llvm");
+                    return 2;
+                }
+                match parse_backend(&args[i + 1]) {
+                    Ok(b) => backend = b,
+                    Err(code) => return code,
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("--backend=") {
+                match parse_backend(&OsString::from(rest)) {
+                    Ok(b) => backend = b,
+                    Err(code) => return code,
+                }
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if i >= args.len() {
+        eprintln!("error: missing source file\nUsage: Tetra <file.tetra> [args...]");
+        return 2;
+    }
+    let source_arg = &args[i];
+    let program_args = &args[i + 1..];
+
+    let path = match resolve_source(source_arg) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let program = match parse_validate(&path, &source) {
+        Ok(p) => p,
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            return 1;
+        }
+    };
+
+    let temp = match TempDir::create("run") {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: could not create secure temporary directory: {}", e);
+            return 2;
+        }
+    };
+    let bin_path = temp.path().join("program");
+
+    match backend {
+        Backend::Rust => {
+            let rust_code = CodeGenerator::new().generate(&program);
+            let rs_path = temp.path().join("program.rs");
+            if let Err(e) = fs::write(&rs_path, &rust_code) {
+                eprintln!("error: could not write generated Rust: {}", e);
+                return 2;
+            }
+            if let Err(message) = compile_rust(&rs_path, &bin_path) {
+                eprintln!("error: Rust backend compilation failed for '{}':", path.display());
+                eprintln!("{}", message);
+                return 1;
+            }
+        }
+        Backend::Llvm => {
+            let mut ir = crate::compiler::ir::lower_program(&program);
+            crate::compiler::ir::optimize::optimize_program(&mut ir);
+            let ll = match crate::compiler::llvm::emit_llvm(&ir) {
+                Ok(ll) => ll,
+                Err(message) => {
+                    eprintln!("error: LLVM backend failed for '{}':", path.display());
+                    eprintln!("{}", message);
+                    return 1;
+                }
+            };
+            let ll_path = temp.path().join("program.ll");
+            if let Err(e) = fs::write(&ll_path, &ll) {
+                eprintln!("error: could not write generated LLVM IR: {}", e);
+                return 2;
+            }
+            if let Err(message) = compile_llvm(&ll_path, &bin_path) {
+                eprintln!("error: LLVM backend compilation failed for '{}':", path.display());
+                eprintln!("{}", message);
+                return 1;
+            }
+        }
+    }
+
+    let status = match Command::new(&bin_path).args(program_args).status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to execute generated program: {}", e);
+            return 1;
+        }
+    };
+    exit_status_code(status)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Rust,
+    Llvm,
+}
+
+fn parse_backend(arg: &OsString) -> Result<Backend, i32> {
+    match arg.to_str() {
+        Some("rust") => Ok(Backend::Rust),
+        Some("llvm") => Ok(Backend::Llvm),
+        _ => {
+            eprintln!("error: unknown backend '{}' (expected rust or llvm)", arg.to_string_lossy());
+            Err(2)
+        }
+    }
+}
+
+fn cmd_build(args: &[OsString]) -> i32 {
+    let mut source_arg: Option<&OsString> = None;
+    let mut output_arg: Option<PathBuf> = None;
+    let mut backend = Backend::Rust;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--backend" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("error: --backend requires rust or llvm");
+                return 2;
+            }
+            match parse_backend(&args[i]) {
+                Ok(b) => backend = b,
+                Err(code) => return code,
+            }
+        } else if arg == "-o" || arg == "--output" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("error: -o requires a path");
+                return 2;
+            }
+            output_arg = Some(PathBuf::from(&args[i]));
+        } else if let Some(s) = arg.to_str() {
+            if let Some(rest) = s.strip_prefix("--backend=") {
+                match parse_backend(&OsString::from(rest)) {
+                    Ok(b) => backend = b,
+                    Err(code) => return code,
+                }
+            } else if let Some(rest) = s.strip_prefix("-o") {
+                if rest.is_empty() {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: -o requires a path");
+                        return 2;
+                    }
+                    output_arg = Some(PathBuf::from(&args[i]));
+                } else {
+                    output_arg = Some(PathBuf::from(rest));
+                }
+            } else if s.starts_with('-') {
+                eprintln!("error: unknown option '{}'", s);
+                return 2;
+            } else if source_arg.is_none() {
+                source_arg = Some(arg);
+            } else {
+                eprintln!("error: unexpected argument '{}'", s);
+                return 2;
+            }
+        } else if source_arg.is_none() {
+            source_arg = Some(arg);
+        } else {
+            eprintln!("error: unexpected extra argument");
+            return 2;
+        }
+        i += 1;
+    }
+
+    let source_arg = match source_arg {
+        Some(s) => s,
+        None => {
+            eprintln!("error: missing source file\nUsage: Tetra build <file.tetra> [-o PATH]");
+            return 2;
+        }
+    };
+    let path = match resolve_source(source_arg) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let program = match parse_validate(&path, &source) {
+        Ok(p) => p,
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            return 1;
+        }
+    };
+
+    let output_path = match output_arg {
+        Some(out) => out,
+        None => default_build_output(&path),
+    };
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("error: could not create output directory '{}': {}", parent.display(), e);
+                return 2;
+            }
+        }
+    }
+
+    let temp = match TempDir::create("build") {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: could not create temporary build directory: {}", e);
+            return 2;
+        }
+    };
+
+    match backend {
+        Backend::Rust => {
+            let rust_code = CodeGenerator::new().generate(&program);
+            let rs_path = temp.path().join("program.rs");
+            if let Err(e) = fs::write(&rs_path, &rust_code) {
+                eprintln!("error: could not write generated Rust: {}", e);
+                return 2;
+            }
+            if let Err(message) = compile_rust(&rs_path, &output_path) {
+                eprintln!("error: Rust backend compilation failed for '{}':", path.display());
+                eprintln!("{}", message);
+                return 1;
+            }
+        }
+        Backend::Llvm => {
+            let mut ir = crate::compiler::ir::lower_program(&program);
+            crate::compiler::ir::optimize::optimize_program(&mut ir);
+            let ll = match crate::compiler::llvm::emit_llvm(&ir) {
+                Ok(ll) => ll,
+                Err(message) => {
+                    eprintln!("error: LLVM backend failed for '{}':", path.display());
+                    eprintln!("{}", message);
+                    return 1;
+                }
+            };
+            let ll_path = temp.path().join("program.ll");
+            if let Err(e) = fs::write(&ll_path, &ll) {
+                eprintln!("error: could not write generated LLVM IR: {}", e);
+                return 2;
+            }
+            if let Err(message) = compile_llvm(&ll_path, &output_path) {
+                eprintln!("error: LLVM backend compilation failed for '{}':", path.display());
+                eprintln!("{}", message);
+                return 1;
+            }
+        }
+    }
+    println!("Built {}", output_path.display());
+    0
+}
+
+fn cmd_check(args: &[OsString]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("error: usage: Tetra check <file.tetra>");
+        return 2;
+    }
+    let path = match resolve_source(&args[0]) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match parse_validate(&path, &source) {
+        Ok(_) => {
+            println!("check passed: {}", path.display());
+            0
+        }
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            1
+        }
+    }
+}
+
+fn cmd_ir(args: &[OsString]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("error: usage: Tetra ir <file.tetra>");
+        return 2;
+    }
+    let path = match resolve_source(&args[0]) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let program = match parse_validate(&path, &source) {
+        Ok(p) => p,
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            return 1;
+        }
+    };
+    let ir = crate::compiler::ir::lower_program(&program);
+    println!("{}", crate::compiler::ir::print_program(&ir));
+    0
+}
+
+fn cmd_llvm(args: &[OsString]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("error: usage: Tetra llvm <file.tetra>");
+        return 2;
+    }
+    let path = match resolve_source(&args[0]) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let source = match read_source(&path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let program = match parse_validate(&path, &source) {
+        Ok(p) => p,
+        Err(diags) => {
+            print_diagnostics(&source, &diags);
+            return 1;
+        }
+    };
+    let mut ir = crate::compiler::ir::lower_program(&program);
+    crate::compiler::ir::optimize::optimize_program(&mut ir);
+    match crate::compiler::llvm::emit_llvm(&ir) {
+        Ok(ll) => {
+            print!("{}", ll);
+            0
+        }
+        Err(message) => {
+            eprintln!("error: LLVM backend failed for '{}': {}", path.display(), message);
+            1
+        }
+    }
+}
+
+fn cmd_test(args: &[OsString]) -> i32 {
+    let files = match collect_test_files(args) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    if files.is_empty() {
+        println!("No Tetra tests found.");
+        return 0;
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for file in &files {
+        match run_test_file(file) {
+            Ok(()) => {
+                passed += 1;
+                println!("PASS {}", file.display());
+            }
+            Err(message) => {
+                failed += 1;
+                println!("FAIL {}", file.display());
+                if !message.is_empty() {
+                    eprintln!("{}", message);
+                }
+            }
+        }
+    }
+    println!("\n{} passed, {} failed", passed, failed);
+    if failed == 0 { 0 } else { 1 }
+}
+
+fn cmd_fmt(args: &[OsString]) -> i32 {
+    if args.is_empty() {
+        eprintln!("error: usage: Tetra fmt <file.tetra...> [--check]");
+        return 2;
+    }
+    let mut check_only = false;
+    let mut paths: Vec<&OsString> = Vec::new();
+    for arg in args {
+        if arg == "--check" {
+            check_only = true;
+        } else if let Some(s) = arg.to_str() {
+            if s.starts_with('-') {
+                eprintln!("error: unknown option '{}'", s);
+                return 2;
+            }
+            paths.push(arg);
+        } else {
+            paths.push(arg);
+        }
+    }
+    if paths.is_empty() {
+        eprintln!("error: no files specified");
+        return 2;
+    }
+
+    let mut changed = 0usize;
+    for arg in paths {
+        let path = match resolve_source(arg) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let source = match read_source(&path) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let formatted = format_source(&source);
+        if formatted != source {
+            changed += 1;
+            if check_only {
+                println!("would reformat: {}", path.display());
+            } else if let Err(e) = fs::write(&path, &formatted) {
+                eprintln!("error: could not write '{}': {}", path.display(), e);
+                return 2;
+            } else {
+                println!("formatted: {}", path.display());
+            }
+        } else if !check_only {
+            println!("unchanged: {}", path.display());
+        }
+    }
+    if check_only && changed > 0 { 1 } else { 0 }
+}
+
+fn cmd_bench(args: &[OsString]) -> i32 {
+    let script = match find_benchmark_script() {
+        Some(s) => s,
+        None => {
+            eprintln!("error: could not locate benchmarks/benchmark.sh");
+            eprintln!("Set TETRA_BENCH_SCRIPT to the benchmark script path.");
+            return 2;
+        }
+    };
+    match Command::new("bash").arg(&script).args(args).status() {
+        Ok(status) => exit_status_code(status),
+        Err(e) => {
+            eprintln!("error: failed to run benchmark suite: {}", e);
+            2
+        }
+    }
+}
+
+// ============================================================================
+// Source resolution / compilation pipeline
+// ============================================================================
+
+fn resolve_source(arg: &OsString) -> Result<PathBuf, i32> {
+    let raw = PathBuf::from(arg);
+    if !raw.exists() {
+        eprintln!("error: source file not found: {}", raw.display());
+        return Err(2);
+    }
+    let path = match fs::canonicalize(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: could not resolve '{}': {}", raw.display(), e);
+            return Err(2);
+        }
+    };
+    if !path.is_file() {
+        eprintln!("error: not a file: {}", path.display());
+        return Err(2);
+    }
+    if path.extension().and_then(|e| e.to_str()) != Some("tetra") {
+        eprintln!("error: expected a .tetra source file, got '{}'", raw.display());
+        return Err(2);
+    }
+    Ok(path)
+}
+
+fn read_source(path: &Path) -> Result<String, i32> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            eprintln!("error: could not read '{}': {}", path.display(), e);
+            Err(2)
+        }
+    }
+}
+
+fn parse_validate(
+    path: &Path,
+    source: &str,
+) -> Result<crate::compiler::parser::ast::Program, Vec<Diagnostic>> {
+    let display = path.display().to_string();
+    let mut diagnostics = Vec::new();
+
+    // Tokenize first so lexer errors are reported with their real location.
+    let mut lexer = Lexer::new(source);
+    if let Err(err) = lexer.tokenize() {
+        diagnostics.push(lex_error_to_diagnostic(&display, &err));
+        return Err(diagnostics);
+    }
+
+    let mut parser = Parser::new(source);
+    let program = match parser.parse_program() {
+        Ok(p) => p,
+        Err(errors) => {
+            for err in &errors {
+                diagnostics.push(Diagnostic::from_span(
+                    display.clone(),
+                    err.span(),
+                    err.to_string(),
+                ));
+            }
+            return Err(diagnostics);
+        }
+    };
+
+    // Span-aware phase semantic validation.
+    for issue in analyze_program(&program) {
+        diagnostics.push(
+            Diagnostic::from_span(display.clone(), &issue.span, issue.message)
+                .with_code(issue.code),
+        );
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    // Existing type checker (type checking + remaining phase checks).
+    let mut checker = TypeChecker::new();
+    if let Err(err) = checker.check_program(&program) {
+        let diag = match checker.error_spans.first().and_then(|s| s.as_ref()) {
+            Some(span) => Diagnostic::from_span(display, span, err.to_string()),
+            None => Diagnostic::new(display, 1, 1, err.to_string()),
+        };
+        diagnostics.push(diag);
+        return Err(diagnostics);
+    }
+
+    Ok(program)
+}
+
+fn lex_error_to_diagnostic(file: &str, err: &LexError) -> Diagnostic {
+    let (line, column) = match err {
+        LexError::UnexpectedChar { line, column, .. }
+        | LexError::InvalidNumber { line, column, .. }
+        | LexError::UnterminatedString { line, column }
+        | LexError::UnterminatedChar { line, column }
+        | LexError::InvalidEscapeSequence { line, column, .. }
+        | LexError::InvalidPhaseAnnotation { line, column, .. }
+        | LexError::UnexpectedEOF { line, column, .. } => (*line, *column),
+    };
+    Diagnostic::new(file, line, column, err.to_string())
+}
+
+fn print_diagnostics(source: &str, diagnostics: &[Diagnostic]) {
+    for diag in diagnostics {
+        eprint!("{}", diag.render(source));
+    }
+}
+
+fn compile_rust(rs_path: &Path, bin_path: &Path) -> Result<(), String> {
+    let rustc = find_rustc()?;
+    let output = Command::new(&rustc)
+        .arg("--edition")
+        .arg("2021")
+        .arg("-O")
+        .arg("-A")
+        .arg("warnings")
+        .arg("--crate-name")
+        .arg("tetra_program")
+        .arg(rs_path)
+        .arg("-o")
+        .arg(bin_path)
+        .output()
+        .map_err(|e| format!("failed to invoke rustc ({}): {}", rustc.display(), e))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr.trim_end().to_string())
+    }
+}
+
+fn compile_llvm(ll_path: &Path, bin_path: &Path) -> Result<(), String> {
+    let clang = find_clang()?;
+    let output = Command::new(&clang)
+        .arg("-O2")
+        .arg("-Wno-override-module")
+        .arg("-x")
+        .arg("ir")
+        .arg(ll_path)
+        .arg("-o")
+        .arg(bin_path)
+        .output()
+        .map_err(|e| format!("failed to invoke clang ({}): {}", clang.display(), e))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr.trim_end().to_string())
+    }
+}
+
+fn find_clang() -> Result<PathBuf, String> {
+    if let Some(explicit) = env::var_os("CLANG") {
+        let path = PathBuf::from(explicit);
+        if works(&path) {
+            return Ok(path);
+        }
+        return Err(format!("CLANG='{}' is not executable", path.display()));
+    }
+    let mut candidates = vec![
+        PathBuf::from("clang"),
+        PathBuf::from("/usr/bin/clang"),
+        PathBuf::from("/usr/local/bin/clang"),
+        PathBuf::from("/data/data/com.termux/files/usr/bin/clang"),
+    ];
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join("android-sdk/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"));
+    }
+    for candidate in candidates {
+        if works(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("could not find clang (optional LLVM backend requires clang or llc+linker)".to_string())
+}
+
+fn find_rustc() -> Result<PathBuf, String> {
+    if let Some(explicit) = env::var_os("RUSTC") {
+        let path = PathBuf::from(explicit);
+        if works(&path) {
+            return Ok(path);
+        }
+        return Err(format!("RUSTC='{}' is not executable", path.display()));
+    }
+    let mut candidates = vec![PathBuf::from("rustc")];
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/rustc"));
+    }
+    candidates.push(PathBuf::from("/usr/bin/rustc"));
+    candidates.push(PathBuf::from("/usr/local/bin/rustc"));
+    for candidate in candidates {
+        if works(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("could not find rustc (install Rust or set RUSTC)".to_string())
+}
+
+fn works(program: &Path) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn exit_status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+fn default_build_output(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| OsString::from("tetra_program"));
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if can_execute_in(&cwd) {
+        cwd.join(&stem)
+    } else {
+        let root = executable_temp_root();
+        root.join("tetra-build").join(&stem)
+    }
+}
+
+// ============================================================================
+// Temporary directories
+// ============================================================================
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create(prefix: &str) -> io::Result<Self> {
+        let root = executable_temp_root();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        for _ in 0..100 {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("tetra-{}-{}-{}-{}", prefix, pid, nanos, n));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn executable_temp_root() -> PathBuf {
+    let mut candidates = vec![env::temp_dir()];
+    #[cfg(unix)]
+    candidates.push(PathBuf::from("/tmp"));
+    for dir in &candidates {
+        if can_execute_in(dir) {
+            return dir.clone();
+        }
+    }
+    env::temp_dir()
+}
+
+fn can_execute_in(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".tetra-exec-probe-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&probe, b"#!/bin/sh\nexit 0\n").is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o700));
+    }
+    let ok = Command::new(&probe)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+// ============================================================================
+// Test runner / formatter / benchmark discovery
+// ============================================================================
+
+fn collect_test_files(args: &[OsString]) -> Result<Vec<PathBuf>, i32> {
+    let mut files = Vec::new();
+    if args.is_empty() {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let local = cwd.join("tests/tetra");
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tetra");
+        let dir = if local.is_dir() {
+            Some(local)
+        } else if manifest.is_dir() {
+            Some(manifest)
+        } else {
+            None
+        };
+        if let Some(dir) = dir {
+            collect_tetra_files(&dir, &mut files);
+        }
+    } else {
+        for arg in args {
+            let raw = PathBuf::from(arg);
+            if !raw.exists() {
+                eprintln!("error: test path not found: {}", raw.display());
+                return Err(2);
+            }
+            if raw.is_dir() {
+                collect_tetra_files(&raw, &mut files);
+            } else {
+                files.push(raw);
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn collect_tetra_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_tetra_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("tetra") {
+            out.push(path);
+        }
+    }
+}
+
+fn run_test_file(path: &Path) -> Result<(), String> {
+    let path = fs::canonicalize(path).map_err(|e| format!("cannot resolve: {}", e))?;
+    let source = fs::read_to_string(&path).map_err(|e| format!("cannot read: {}", e))?;
+    let program = parse_validate(&path, &source).map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.render(&source))
+            .collect::<Vec<_>>()
+            .join("")
+    })?;
+    let rust_code = CodeGenerator::new().generate(&program);
+    let temp = TempDir::create("test").map_err(|e| format!("temp dir: {}", e))?;
+    let rs_path = temp.path().join("program.rs");
+    let bin_path = temp.path().join("program");
+    fs::write(&rs_path, &rust_code).map_err(|e| format!("write generated Rust: {}", e))?;
+    compile_rust(&rs_path, &bin_path)?;
+
+    let output = Command::new(&bin_path)
+        .output()
+        .map_err(|e| format!("execute: {}", e))?;
+    let expected_exit = parse_expect_exit(&source).unwrap_or(0);
+    let actual_exit = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut failures = Vec::new();
+    if actual_exit != expected_exit {
+        failures.push(format!(
+            "expected exit {}, got {}\nstdout:\n{}\nstderr:\n{}",
+            expected_exit, actual_exit, stdout, stderr
+        ));
+    }
+    for expected in parse_expected_stdout(&source) {
+        if !stdout.contains(&expected) {
+            failures.push(format!(
+                "expected stdout to contain {:?}\nactual stdout:\n{}",
+                expected, stdout
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+fn parse_expect_exit(source: &str) -> Option<i32> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("// @expect-exit:") {
+            if let Ok(code) = rest.trim().parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn parse_expected_stdout(source: &str) -> Vec<String> {
+    let mut expected = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("// @expect-stdout:") {
+            expected.push(rest.trim().to_string());
+        }
+    }
+    expected
+}
+
+fn format_source(source: &str) -> String {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized
+        .split('\n')
+        .map(|line| line.trim_end_matches([' ', '\t']).to_string())
+        .collect();
+    // Remove trailing empty entries from final newline handling, then re-add one.
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    // Collapse runs of 3+ blank lines to a single blank line.
+    let mut out_lines = Vec::new();
+    let mut blank_run = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 {
+                out_lines.push(line);
+            }
+        } else {
+            blank_run = 0;
+            out_lines.push(line);
+        }
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn find_benchmark_script() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("TETRA_BENCH_SCRIPT") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("benchmarks/benchmark.sh"));
+        let mut dir = cwd;
+        for _ in 0..4 {
+            if !dir.pop() {
+                break;
+            }
+            candidates.push(dir.join("benchmarks/benchmark.sh"));
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benchmarks/benchmark.sh"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_normalizes_trailing_whitespace_and_newline() {
+        let src = "fn main_fn() {   \r\n    return;  \r\n}\r\n\r\n\r\n\r\n";
+        let out = format_source(src);
+        assert_eq!(out, "fn main_fn() {\n    return;\n}\n");
+    }
+
+    #[test]
+    fn expect_directives_are_parsed() {
+        let src = "// @expect-exit: 7\n// @expect-stdout: hello\nfn main_fn() {}\n";
+        assert_eq!(parse_expect_exit(src), Some(7));
+        assert_eq!(parse_expected_stdout(src), vec!["hello".to_string()]);
+    }
+}

@@ -1,0 +1,37 @@
+// Phase-bound scalar fold/unfold round-trip.
+fn f2u(x: f64) -> u64 {
+    let mut topf = 1.0;
+    let mut top: u64 = 0;
+    while (topf * 2.0 <= x) {
+        topf = topf * 2.0;
+        top = top + 1;
+    }
+    let mut pku: u64 = 1;
+    let mut i: u64 = 0;
+    while (i < top) {
+        pku = pku * 2;
+        i = i + 1;
+    }
+    let mut out: u64 = 0;
+    let mut rem = x;
+    let mut pk = topf;
+    let mut steps: u64 = top + 1;
+    while (steps > 0) {
+        if (rem >= pk) {
+            out = out + pku;
+            rem = rem - pk;
+        }
+        pk = pk / 2.0;
+        pku = pku / 2;
+        steps = steps - 1;
+    }
+    return out;
+}
+
+fn main_fn() {
+    let key: u64 = 42;
+    let payload = 84.0;
+    let folded = fold_scalar(payload, key);
+    let restored = unfold_scalar(folded, key);
+    emit_u64(f2u(restored));
+}

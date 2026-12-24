@@ -1,3 +1,7 @@
+> **Implementation note:** This document describes the original design vision.
+> For the architecture and feature status actually implemented today, see
+> `docs/compiler_implementation.md` and `docs/cli.md`.
+
 # Tetra Architecture
 
 ## Compiler Pipeline

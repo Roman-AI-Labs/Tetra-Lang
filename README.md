@@ -33,6 +33,23 @@ fn folded_payload_marker() -> String {
 cargo build --release --bin tetra_c
 ```
 
+A user-facing native CLI is also available (install with `bash install.sh`):
+
+```bash
+Tetra hello.tetra              # compile and run (Rust backend)
+Tetra run hello.tetra          # explicit run
+Tetra build hello.tetra        # build a native executable
+Tetra check hello.tetra        # parse/validate/type-check
+Tetra test                     # run tests/tetra/*.tetra
+Tetra --help
+```
+
+The CLI stages builds on an executable filesystem when the source tree lives on
+a noexec mount such as Android `/sdcard`. An optional experimental LLVM backend
+(`Tetra run --backend llvm ...`) covers the core subset and is validated against
+the Rust backend for phase/fold/superpose examples; it is not complete for the
+full language. See `docs/cli.md` and `docs/compiler_implementation.md`.
+
 Codegen peepholes (power-of-two `%`→`&` and `/`→`>>` on proven-unsigned values, Horner-form Taylor kernels, paired `sin`/`cos`→`sincos`, float `/const`→`*recip`, FMA shaping) are applied only where semantics are preserved.
 
 **PhaseBridge 4D — native end-to-end phase demo.** `examples/phasebridge_4d.tetra` compiles through real `tetra_c` (parse → typecheck → codegen → `rustc`) and demonstrates phase-bound scalar fold, transition into a foreign phase, wrong-phase unfold rejection, authorised unfold recovery, and language-level labeled `superpose` (sequential multi-phase collapse). No Python model and no hand-substituted Rust. One-shot verification:

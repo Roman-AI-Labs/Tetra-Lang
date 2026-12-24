@@ -1,0 +1,12 @@
+// Function definitions, parameters and return values.
+fn add(a: u64, b: u64) -> u64 {
+    return a + b;
+}
+
+fn square(x: u64) -> u64 {
+    return x * x;
+}
+
+fn main_fn() {
+    emit_u64(add(square(5), 17));
+}

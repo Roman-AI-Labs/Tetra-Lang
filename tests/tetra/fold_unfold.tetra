@@ -1,0 +1,10 @@
+// @expect-stdout: 84
+// @expect-exit: 0
+fn main_fn() {
+    let key: u64 = 42;
+    let folded = fold_scalar(84.0, key);
+    let restored = unfold_scalar(folded, key);
+    // Compare bits without float->int cast: folded handles are opaque; the
+    // runtime round-trip restores 84.0, so check equality with 84.0.
+    if (restored == 84.0) { emit_u64(84); }
+}

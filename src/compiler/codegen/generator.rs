@@ -2934,6 +2934,55 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     self.write(")");
                     return;
                 }
+                // ─── CLI-friendly output / process builtins ───
+                "emit_str" => {
+                    self.write("print!(\"{}\", ");
+                    if let Some(arg) = call.args.first() {
+                        self.generate_expr(&arg.node);
+                    }
+                    self.write(")");
+                    return;
+                }
+                "emit_line" => {
+                    self.write("println!(\"{}\", ");
+                    if let Some(arg) = call.args.first() {
+                        self.generate_expr(&arg.node);
+                    }
+                    self.write(")");
+                    return;
+                }
+                "emit_stderr" => {
+                    self.write("eprint!(\"{}\", ");
+                    if let Some(arg) = call.args.first() {
+                        self.generate_expr(&arg.node);
+                    }
+                    self.write(")");
+                    return;
+                }
+                "exit" => {
+                    self.write("std::process::exit((");
+                    if let Some(arg) = call.args.first() {
+                        self.generate_expr(&arg.node);
+                    } else {
+                        self.write("0");
+                    }
+                    self.write(") as i32)");
+                    return;
+                }
+                "args_count" => {
+                    self.write("std::env::args().skip(1).count() as u64");
+                    return;
+                }
+                "args_get" => {
+                    self.write("std::env::args().skip(1).nth((");
+                    if let Some(arg) = call.args.first() {
+                        self.generate_expr(&arg.node);
+                    } else {
+                        self.write("0");
+                    }
+                    self.write(") as usize).unwrap_or_default()");
+                    return;
+                }
 
                 // ─── Experimental localhost HTTP framing (PhaseServer) ───
                 // Tetra owns routing + phase/fold; these only move bytes on loopback.

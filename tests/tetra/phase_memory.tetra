@@ -1,0 +1,10 @@
+// @expect-stdout: 41
+// @expect-stdout: 0
+// @expect-exit: 0
+fn main_fn() {
+    phase_transition(1);
+    phase_write(0, 41);
+    emit_u64(phase_read(0));
+    phase_transition(2);
+    emit_u64(phase_read(0));
+}

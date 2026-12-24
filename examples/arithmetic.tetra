@@ -1,0 +1,7 @@
+// Basic arithmetic and typed locals.
+fn main_fn() {
+    let a: u64 = 6;
+    let b: u64 = 7;
+    let product = a * b;
+    emit_u64(product);
+}

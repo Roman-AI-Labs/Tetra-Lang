@@ -1,0 +1,10 @@
+// Phase transitions and current-phase queries.
+fn main_fn() {
+    emit_u64(phase_get());
+    jump@Phase(3);
+    emit_u64(phase_get());
+    phase_transition(7);
+    emit_u64(phase_get());
+    phase_transition(0);
+    emit_u64(phase_get());
+}

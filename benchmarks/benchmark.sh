@@ -70,10 +70,38 @@ BAR_LOW='▒'
 BAR_EMPTY='░'
 
 mkdir -p "$OUT_DIR"
+
+# Filesystems such as Android's /sdcard are mounted noexec: binaries can be
+# written there but not run. Detect that and stage build artifacts on an
+# executable filesystem instead.
+can_execute_in() {
+    local dir="$1"
+    local probe="$dir/.exec_probe.$$"
+    printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null || return 1
+    chmod +x "$probe" 2>/dev/null || true
+    if "$probe" >/dev/null 2>&1; then
+        rm -f "$probe"
+        return 0
+    fi
+    rm -f "$probe"
+    return 1
+}
+
+BUILD_ROOT="$SCRIPT_DIR"
+STAGE_BUILD=false
+if ! can_execute_in "$SCRIPT_DIR"; then
+    STAGE_BUILD=true
+    BUILD_ROOT="${TMPDIR:-/tmp}/tetra-benchmark-build"
+    mkdir -p "$BUILD_ROOT"
+fi
+
 echo -e "${BOLD}=== Tetra Benchmark Suite (Visual Terminal Runner) ===${RESET}"
 echo -e "Output directory: ${CYAN}$OUT_DIR${RESET}"
 echo -e "Quick mode: ${GREEN}$QUICK${RESET}"
 echo -e "Colors: ${GREEN}$COLOR${RESET}"
+if [[ "$STAGE_BUILD" == "true" ]]; then
+    echo -e "Build staging: ${CYAN}$BUILD_ROOT${RESET} ${DIM}(source filesystem is noexec)${RESET}"
+fi
 echo ""
 
 # ============================================================================
@@ -85,9 +113,21 @@ echo -e "${BOX_CORNER_TL}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_HORIZ}${BOX_H
 
 BUILD_STATUS=()
 
+# Stage build inputs when the source filesystem is noexec
+C_BUILD_DIR="$SCRIPT_DIR/c"
+RUST_BUILD_DIR="$SCRIPT_DIR/rust"
+if [[ "$STAGE_BUILD" == "true" ]]; then
+    C_BUILD_DIR="$BUILD_ROOT/c"
+    RUST_BUILD_DIR="$BUILD_ROOT/rust"
+    mkdir -p "$C_BUILD_DIR" "$RUST_BUILD_DIR"
+    cp "$SCRIPT_DIR/c/"*.c "$SCRIPT_DIR/c/Makefile" "$C_BUILD_DIR/"
+    cp "$SCRIPT_DIR/rust/"*.rs "$SCRIPT_DIR/rust/Cargo.toml" "$SCRIPT_DIR/rust/Cargo.lock" "$RUST_BUILD_DIR/"
+fi
+RUST_TARGET_DIR="$RUST_BUILD_DIR/target"
+
 # Build C benchmarks
 echo -ne "${BOX_VERT} C Benchmarks: "
-if make -C "$SCRIPT_DIR/c" all >/dev/null 2>&1; then
+if make -C "$C_BUILD_DIR" all >/dev/null 2>&1; then
     echo -e "${GREEN}[OK]${RESET}     ${BOX_VERT}"
     BUILD_STATUS+=("C:OK")
 else
@@ -97,7 +137,7 @@ fi
 
 # Build Rust benchmarks  
 echo -ne "${BOX_VERT} Rust Benchmarks: "
-if cargo build --release --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" >/dev/null 2>&1; then
+if cargo build --release --manifest-path "$RUST_BUILD_DIR/Cargo.toml" --target-dir "$RUST_TARGET_DIR" >/dev/null 2>&1; then
     echo -e "${GREEN}[OK]${RESET}     ${BOX_VERT}"
     BUILD_STATUS+=("Rust:OK")
 else
@@ -107,9 +147,13 @@ fi
 
 # Build tetra-c compiler (always)
 echo -ne "${BOX_VERT} Tetra Compiler: "
-TETRA_CLI="$PROJECT_DIR/target/release/tetra_c"
+TETRA_TARGET_DIR="$PROJECT_DIR/target"
+if [[ "$STAGE_BUILD" == "true" ]]; then
+    TETRA_TARGET_DIR="$BUILD_ROOT/tetra_target"
+fi
+TETRA_CLI="$TETRA_TARGET_DIR/release/tetra_c"
 echo -ne "${YELLOW}[BUILDING]${RESET} ${BOX_VERT}"
-if cargo build --release --bin tetra_c >/dev/null 2>&1 && [[ -f "$TETRA_CLI" ]]; then
+if cargo build --release --bin tetra_c --manifest-path "$PROJECT_DIR/Cargo.toml" --target-dir "$TETRA_TARGET_DIR" >/dev/null 2>&1 && [[ -x "$TETRA_CLI" ]]; then
     echo -e "\r${BOX_VERT} Tetra Compiler: ${GREEN}[OK]${RESET}       ${BOX_VERT}"
     BUILD_STATUS+=("tetra-c:OK")
 else
@@ -174,7 +218,7 @@ for bench_pair in "${BENCHMARKS[@]}"; do
     
     # ── Run C benchmark ──
     echo -ne "${BOX_VERT}   C: "
-    C_BIN="$SCRIPT_DIR/c/$binary"
+    C_BIN="$C_BUILD_DIR/$binary"
     if [[ -f "$C_BIN" ]]; then
         QUICK_FLAG=""
         [[ "$QUICK" == "true" ]] && QUICK_FLAG="--quick"
@@ -195,7 +239,7 @@ for bench_pair in "${BENCHMARKS[@]}"; do
     
     # ── Run Rust benchmark ──
     echo -ne "${BOX_VERT}   Rust: "
-    RUST_BIN="$SCRIPT_DIR/rust/target/release/$binary"
+    RUST_BIN="$RUST_TARGET_DIR/release/$binary"
     if [[ -f "$RUST_BIN" ]]; then
         QUICK_FLAG=""
         [[ "$QUICK" == "true" ]] && QUICK_FLAG="--quick"
@@ -221,7 +265,7 @@ for bench_pair in "${BENCHMARKS[@]}"; do
     
     if [[ -f "$TETRA_CLI" ]] && [[ -f "$TETRA_SRC" ]]; then
         if "$TETRA_CLI" "$TETRA_SRC" "$TETRA_GEN" >/dev/null 2>&1; then
-            TMP_CRATE="$OUT_DIR/tetra_${binary}_crate"
+            TMP_CRATE="$BUILD_ROOT/tetra_${binary}_crate"
             mkdir -p "$TMP_CRATE/src"
             
             cat > "$TMP_CRATE/Cargo.toml" <<TOML

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# End-to-end CLI validation for the `Tetra` command.
+# Usage: bash tests/cli_validation.sh
+# Set TETRA_BIN=/path/to/Tetra to skip building.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PASS=0
+FAIL=0
+
+ok() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$1"; }
+
+probe_exec() {
+    local dir="$1" probe="$1/.tetra-validation-probe.$$"
+    printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null || return 1
+    chmod +x "$probe" 2>/dev/null || true
+    if "$probe" >/dev/null 2>&1; then rm -f "$probe"; return 0; fi
+    rm -f "$probe"; return 1
+}
+
+if [[ -n "${TETRA_BIN:-}" ]]; then
+    TETRA="$TETRA_BIN"
+else
+    if probe_exec "$ROOT"; then
+        TARGET_DIR="$ROOT/target"
+    else
+        TARGET_DIR="${TMPDIR:-/tmp}/tetra-cli-validation-build/target"
+    fi
+    cargo build --release --bin Tetra --manifest-path "$ROOT/Cargo.toml" --target-dir "$TARGET_DIR" >/dev/null 2>&1
+    TETRA="$TARGET_DIR/release/Tetra"
+fi
+
+if [[ ! -x "$TETRA" ]]; then
+    echo "error: Tetra binary not executable at $TETRA" >&2
+    exit 1
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/tetra-cli-validation.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+cd "$WORK"
+
+expect_ok() {
+    local label="$1"; shift
+    if "$@" >"$WORK/out" 2>"$WORK/err"; then ok "$label"; else bad "$label (exit=$?)"; cat "$WORK/out" "$WORK/err"; fi
+}
+
+# 1. version/help
+if "$TETRA" --version | grep -q '^Tetra '; then ok "--version"; else bad "--version"; fi
+if "$TETRA" --help | grep -q 'Tetra run'; then ok "--help"; else bad "--help"; fi
+
+# 2. Prepare source files outside the repository
+cat > hello.tetra <<'EOF'
+fn main_fn() { emit_line("Hello, world!"); }
+EOF
+cp hello.tetra "my program.tetra"
+
+cat > exit7.tetra <<'EOF'
+fn main_fn() { exit(7); }
+EOF
+
+cat > args.tetra <<'EOF'
+fn main_fn() {
+    emit_u64(args_count());
+    let mut i = 0;
+    while (i < args_count()) { emit_line(args_get(i)); i = i + 1; }
+}
+EOF
+
+cat > stderr.tetra <<'EOF'
+fn main_fn() { emit_stderr("problem"); }
+EOF
+
+cat > bad.tetra <<'EOF'
+fn main_fn() {
+    let x = ;
+}
+EOF
+
+# 3. shorthand / run / build / check from outside the repo (cwd is temp dir)
+if [[ "$("$TETRA" hello.tetra)" == "Hello, world!" ]]; then ok "Tetra hello.tetra"; else bad "Tetra hello.tetra"; fi
+if [[ "$("$TETRA" run hello.tetra)" == "Hello, world!" ]]; then ok "Tetra run hello.tetra"; else bad "Tetra run hello.tetra"; fi
+expect_ok "Tetra check hello.tetra" "$TETRA" check hello.tetra
+expect_ok "Tetra build hello.tetra -o hello_bin" "$TETRA" build hello.tetra -o hello_bin
+if [[ -x hello_bin && "$(./hello_bin)" == "Hello, world!" ]]; then ok "built binary runs"; else bad "built binary runs"; fi
+
+# 4. filename with spaces
+if [[ "$("$TETRA" "my program.tetra")" == "Hello, world!" ]]; then ok "filename with spaces"; else bad "filename with spaces"; fi
+
+# 5. missing file
+if "$TETRA" missing.tetra >out 2>err; then bad "missing file returns nonzero"; else
+    if grep -q "not found" err; then ok "missing file returns nonzero"; else bad "missing file error message"; fi
+fi
+
+# 6. invalid syntax diagnostics
+if "$TETRA" check bad.tetra >out 2>err; then bad "invalid syntax returns nonzero"; else
+    if grep -q "bad.tetra:2:" err && grep -q '^2 |' err && grep -q '\^' err; then
+        ok "invalid syntax diagnostics include file/line/column/snippet"
+    else
+        bad "invalid syntax diagnostics"; cat err
+    fi
+fi
+
+# 7. exit code preservation
+set +e
+"$TETRA" exit7.tetra >/dev/null 2>&1
+rc=$?
+"$TETRA" run exit7.tetra >/dev/null 2>&1
+rc_run=$?
+set -e
+if [[ $rc -eq 7 && $rc_run -eq 7 ]]; then ok "exit code preserved (shorthand + run)"; else bad "exit code preserved (got $rc, $rc_run)"; fi
+
+# 8. program arguments preserved
+args_out="$("$TETRA" args.tetra alpha "two words")"
+if printf '%s\n' "$args_out" | grep -q '^2$' && printf '%s\n' "$args_out" | grep -q '^alpha$' && printf '%s\n' "$args_out" | grep -q '^two words$'; then
+    ok "program arguments preserved"
+else
+    bad "program arguments preserved"; printf '%s\n' "$args_out"
+fi
+
+# 9. stderr forwarded
+if [[ "$("$TETRA" stderr.tetra 2>&1 >/dev/null)" == "problem" ]]; then ok "stderr forwarded"; else bad "stderr forwarded"; fi
+
+# 10. test runner, formatter, bench dispatch
+expect_ok "Tetra test" "$TETRA" test "$ROOT/tests/tetra"
+cat > fmt.tetra <<'EOF'
+fn main_fn() {   
+    emit_u64(1);  
+}
+EOF
+expect_ok "Tetra fmt" "$TETRA" fmt fmt.tetra
+expect_ok "Tetra fmt --check after format" "$TETRA" fmt --check fmt.tetra
+cat > dummy_bench.sh <<'EOF'
+#!/usr/bin/env bash
+echo "dummy-bench:$*"
+EOF
+if [[ "$(TETRA_BENCH_SCRIPT="$WORK/dummy_bench.sh" "$TETRA" bench --quick)" == "dummy-bench:--quick" ]]; then
+    ok "Tetra bench dispatch"
+else
+    bad "Tetra bench dispatch"
+fi
+
+# 11. IR command
+if "$TETRA" ir hello.tetra | grep -q 'tetra-ir v1'; then ok "Tetra ir"; else bad "Tetra ir"; fi
+
+# 12. optional LLVM backend parity
+if command -v clang >/dev/null 2>&1 || [[ -x /data/data/com.termux/files/usr/bin/clang ]]; then
+    rust_out="$("$TETRA" hello.tetra)"
+    llvm_out="$("$TETRA" run --backend llvm hello.tetra)"
+    if [[ "$rust_out" == "$llvm_out" && "$rust_out" == "Hello, world!" ]]; then
+        ok "LLVM backend hello_world parity"
+    else
+        bad "LLVM backend hello_world parity"
+    fi
+    if [[ -f "$ROOT/examples/phasebridge_4d.tetra" ]]; then
+        rust_pb="$("$TETRA" "$ROOT/examples/phasebridge_4d.tetra")"
+        llvm_pb="$("$TETRA" run --backend llvm "$ROOT/examples/phasebridge_4d.tetra")"
+        if [[ "$rust_pb" == "$llvm_pb" ]]; then
+            ok "LLVM backend phasebridge parity"
+        else
+            bad "LLVM backend phasebridge parity"
+        fi
+    fi
+else
+    echo "SKIP  LLVM backend parity (clang not found)"
+fi
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[[ $FAIL -eq 0 ]]

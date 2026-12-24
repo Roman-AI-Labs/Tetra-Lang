@@ -1,0 +1,9 @@
+// Labeled superposition: evaluate a branch in each phase and collapse.
+fn main_fn() {
+    let total = superpose {
+        Phase(0): 10,
+        Phase(1): 20,
+        Phase(2): 30
+    };
+    emit_u64(total);
+}

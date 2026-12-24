@@ -1,0 +1,219 @@
+# Tetra Development Progress
+
+Last updated: 2026-12-24
+Repository: `/sdcard/opencode/tetra` (git HEAD `d4711af`, with pre-existing unrelated local changes preserved)
+
+## Phase 0 — Repository inspection and baseline
+
+### Current architecture (as found)
+
+- **Lexer**: `src/compiler/lexer/` (`Lexer`, tokens including `@Phase(n)`, `@Phase(a..b)`, `struct@Phase(n)`).
+- **Parser**: `src/compiler/parser/` — recursive-descent parser producing the AST in `parser/ast.rs` (functions, structs, enums, transitions, control flow, `superpose`, `fold`, `unfold`, phase transition expressions, jump/continue/assert phase).
+- **Type checker**: `src/compiler/typechecker/` — type checking plus partial phase compatibility checks.
+- **Code generator**: `src/compiler/codegen/generator.rs` — AST → standalone Rust with an inlined self-contained phase/fold runtime (`mv_phase_*`, `mv_fold_scalar`, `mv_unfold_scalar`, `MultiVector`, loopback HTTP helpers).
+- **Compiler CLIs**: `src/bin/tetra_c.rs` (`.tetra` → `.rs`), `src/bin/tetra.rs` (minimal lowercase wrapper), plus debug/bench/security helper binaries.
+- **Runtime library**: `src/runtime/` — phase transition, folding, geometric algebra, memory, superposition, networking, profiling, etc. (library code; not all wired into the language surface).
+- **Tests**: 191 `#[test]` functions in `src/`; shell integration scripts `tests/phasebridge_4d.sh`, `tests/phaseserver_4d.sh`.
+- **Benchmarks**: `benchmarks/benchmark.sh` orchestrates C, Rust and Tetra benchmarks; `benchmarks/results_live/summary.json` is the aggregate.
+- **Dependencies**: Rust crates in `Cargo.toml` (serde, serde_json, bincode, rand, sha2, aes, cipher, ctr, num_cpus, lz4_flex, base64, parking_lot, crossbeam, rayon); C benchmarks use gcc; optional LLVM path uses `clang` if present.
+
+### Baseline feature status (before changes)
+
+| Area | Status | Notes |
+|---|---|---|
+| Functions, typed locals, arithmetic, `while`/`if`, benchmark kernels | Fully implemented | Compile through `tetra_c` + `rustc`; benchmark suite works once build staging is on an executable FS |
+| `examples/hello.tetra` | Fully implemented | Compiles; prints nothing (existing `main_fn` return ignored) |
+| `examples/phasebridge_4d.tetra` | Fully implemented | Native phase/fold/superpose demo, 16-line protocol |
+| `examples/phaseserver_4d.tetra` | Experimental but compiling | Loopback-only HTTP server demo |
+| Parser grammar for legacy demos (`module` bodies, `fn@Phase`, `Result`, `?`, etc.) | Partial / unimplemented | 15 of 18 legacy examples failed to parse at baseline |
+| Type checker | Partial | Checks common types/functions; phase checking partial; some error spans absent |
+| `superpose`, `fold`, `unfold`, transition declarations | Partial | AST/parser/typechecker/codegen machinery exists; runtime semantics are sequential/collapsed, not hardware-parallel |
+| Runtime library (`src/runtime/`) | Partial / experimental | Compiles as Rust library; several unit tests fail (below); not all features exposed through language |
+| LLVM backend | Unimplemented | No LLVM emitter existed |
+
+### Baseline test results
+
+`cargo test --release --target-dir /tmp/tetra-benchmark-build/tetra_target`:
+
+- **172 passed, 9 failed** (all 9 failures pre-existing and unrelated to the compiler CLI work):
+  - `runtime::folding::tests::test_adaptive_padding`
+  - `runtime::folding::tests::test_crypto_secure_folding`
+  - `runtime::folding::tests::test_padding_strategies`
+  - `runtime::profiling::tests::test_object_pool`
+  - `runtime::test_memory::tests::test_inter_phase_pointer`
+  - `runtime::test_memory::tests::test_thread_safety_of_shared_regions`
+  - `security::key_management_review::tests::test_key_rotation_audit_old_key`
+  - `static_analysis::tests::test_hardcoded_key_detection`
+  - `static_analysis::tests::test_security_report_generation`
+
+Baseline example compilation via `tetra_c`:
+
+- OK: `examples/hello.tetra`, `examples/phasebridge_4d.tetra`, `examples/phaseserver_4d.tetra`
+- FAIL: the other 15 legacy examples (parser gaps such as `module name { ... }`, `fn@Phase`, etc.)
+
+Baseline benchmark/environment discovery:
+
+- Android `/sdcard` is mounted **noexec**; binaries built there cannot execute. `benchmark.sh` originally failed all C/Rust/Tetra builds/runs. Fixed by staging builds in `${TMPDIR:-/tmp}` when the source filesystem is noexec.
+- Environment: Linux `6.17.0-PRoot-Distro` aarch64 (PRoot), 7.4 GB RAM, `rustc 1.101.0`, `cargo 1.101.0`, `gcc 13.3.0`, `clang 21.1.8`, commit `d4711af`.
+
+## Phase 1 — `Tetra` command (COMPLETED)
+
+Implemented `src/cli.rs` plus binaries `src/bin/Tetra.rs` and legacy `src/bin/tetra.rs` delegating to the shared CLI.
+
+Commands implemented:
+
+- `Tetra <file.tetra> [args...]` — default shorthand compile+run.
+- `Tetra run [--backend rust|llvm] <file.tetra> [args...]`
+- `Tetra build [--backend rust|llvm] <file.tetra> [-o PATH]`
+- `Tetra check <file.tetra>`
+- `Tetra test [path...]`
+- `Tetra fmt <file.tetra...> [--check]`
+- `Tetra bench [args...]`
+- `Tetra ir <file.tetra>`
+- `Tetra llvm <file.tetra>`
+- `Tetra --version`, `Tetra --help`
+
+Key behaviours verified:
+
+- Resolves/validates `.tetra` source path; reports missing files clearly (exit 2).
+- Compiles in-process using existing parser/typechecker/codegen (no shell command construction).
+- Compiles generated Rust with `rustc -O --edition 2021` (finds `RUSTC`/PATH/`~/.cargo/bin/rustc`).
+- Preserves program stdout/stderr, program arguments, and actual exit code (including Unix signals as 128+signal).
+- Handles filenames with spaces and program arguments with spaces.
+- Uses private (`0700`) temporary directories under an executable temp root and cleans up via RAII guard.
+- Stages `Tetra run`/`build` artifacts off noexec mounts (Android `/sdcard`).
+- Added output/process builtins to Rust codegen + typechecker: `emit_str`, `emit_line`, `emit_stderr`, `exit`, `args_count`, `args_get` (existing `emit_u64` preserved).
+- Added `install.sh` with `--prefix`, `--bin-dir`, `--system`; noexec-safe build staging; installs `Tetra` into an executable directory and warns if not on `PATH`.
+- Installed and verified `/usr/local/bin/Tetra`; user-local install path also verified via `--bin-dir /tmp/tetra-bin`.
+
+Validation: `tests/cli_validation.sh` — **20/20 PASS** (version, help, shorthand, run, check, build, built binary, spaces in filename, missing file, invalid syntax diagnostics with file/line/column/snippet, exit code preservation, program arguments, stderr, test runner, formatter, benchmark dispatch, IR, LLVM parity).
+
+## Phase 2 — Tetra Intermediate Representation (COMPLETED, Rust backend still default)
+
+Files: `src/compiler/ir/mod.rs`, `src/compiler/ir/optimize.rs`.
+
+Implemented explicit IR types for:
+
+- Functions, parameters, return types, `requires` clauses, transitions, structs/enums/constants/imports.
+- Variables (`let`, assignment), expressions, unary/binary ops, calls, methods, fields/indexing, control flow (`if`, `while`, `loop`, `for`, `break`, `continue`, `return`), tuples/arrays/closures/struct literals/match.
+- Types: primitives, references, arrays, slices, tuples, function pointers, phase-specific `T @ Phase`, `Folded<T>`, `Superposition<...>`, `PhaseMap<K,V>`, `MultiVector`.
+- Phase declarations/transitions, `fold`/`unfold` (AST forms and `fold_scalar`/`unfold_scalar`/`fold_mv`/`unfold_mv` builtins), labeled/unlabeled `superpose`, phase-local memory (`phase_read`/`phase_write`), `assert_phase`, `jump@Phase`, `continue@Phase`.
+
+`lower_program(&Program)` lowers AST to IR; `print_program` emits readable textual IR used by `Tetra ir`.
+Unit tests: **8/8 pass** (`compiler::ir` including optimizer tests).
+
+## Phase 3 — Phase-aware semantic analysis (COMPLETED for documented rules)
+
+Files: `src/compiler/semantic.rs`, `src/compiler/diagnostics.rs`, typechecker span tracking.
+
+Implemented:
+
+- Span-aware validation of phase ids/ranges in struct annotations, phase-specific types, transitions, fold, jump, continue, assert, labeled superpose, transition expressions, and phase-bounded lifetimes (`0..=1023`; range start < end).
+- `continue@Phase` rejected outside a loop (`E_PHASE_CONTINUE`).
+- Diagnostics render filename, line, column, source line, and caret snippet (`docs/cli.md`).
+- TypeChecker now records enclosing statement/item spans for its errors.
+- Existing type checks (undefined variables/functions/types, type mismatches, fold/unfold compatibility, existing phase checks) preserved.
+- Ambiguities explicitly documented instead of inventing restrictions:
+  - arbitrary valid-phase transitions allowed (no transition graph specified);
+  - duplicate labels in labeled `superpose` not rejected;
+  - `Phase(0..3)` endpoint inclusivity mismatch between docs and `PhaseId::contains` left unchanged;
+  - wrong-phase scalar unfold remains runtime garbage semantics; generic unfold still asserts.
+
+Tests: **5/5 pass** (`compiler::semantic`), CLI diagnostics validation passes.
+
+## Phase 4 — Optional LLVM backend (IN PROGRESS — core subset implemented and verified)
+
+Files: `src/compiler/llvm/mod.rs`, CLI `--backend llvm`, `Tetra llvm`.
+
+Implemented LLVM IR emission for:
+
+- Functions/calls/recursion, integer/float/bool/string-literal types, `let`, assignment, `return`.
+- `if`/`else`, `while`, `loop`, `break`, `continue`.
+- Phase state (`phase_get`, `phase_transition`, `jump@Phase`), phase-local memory (`phase_write`/`phase_read`, 256 slots/phase dense table), `assert_phase`, `continue@Phase`.
+- Scalar `fold_scalar`/`unfold_scalar` with identical SplitMix64 phase/key mixing as the Rust runtime, plus `folded_observe`.
+- Labeled/unlabeled `superpose` sequential collapse.
+- `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`.
+
+Verification:
+
+- Unit tests **3/3 pass**.
+- Byte-for-byte output parity with Rust backend on 8 new examples and `examples/phasebridge_4d.tetra` (16 lines).
+- `Tetra build --backend llvm examples/hello_world.tetra -o /tmp/hello_llvm_build` built and ran successfully.
+- Unsupported constructs return explicit errors (no silent miscompilation).
+
+Not yet complete (do not claim full LLVM support): structs/enums/impls, generics, arrays/slices, tuples, match, closures, method calls, `for`, `if` expressions, `MultiVector`, HTTP builtins, generic `fold`/`unfold`, `args_*`, string stdlib; LLVM phase state is process-global (Rust backend uses thread-local) and phase memory slots are bounded.
+
+## Phase 5 — Optimisations (INITIAL)
+
+`src/compiler/ir/optimize.rs` implements conservative behaviour-preserving passes:
+
+- integer/boolean constant folding;
+- unreachable statement removal after `return`/`break`/`continue`;
+- removal of immediately repeated `jump@Phase(n)` to the same phase.
+
+Applied in the LLVM pipeline; tests **4/4 pass**. Rust backend existing peepholes preserved untouched. No performance improvement is claimed — no before/after timing comparison was measured for these passes.
+
+## Phase 6 — Benchmark validation
+
+- Preserved existing benchmark suite; fixed `benchmark.sh` noexec staging.
+- Full run after changes (`bash benchmarks/benchmark.sh`):
+  - C: **4/4**, Rust: **4/4**, Tetra: **5/5**
+  - 22 workloads rendered; 57 aggregate JSON records (`C:17, Rust:18, Tetra:22`)
+  - Leaders: C 4, Rust 5, Tetra 13 (single run; subject to normal timing noise; not a claimed improvement)
+  - Aggregate saved at `benchmarks/results_live/summary.json`
+- Tetra-only workloads (`phase_*`) are kept distinct from comparable C/Rust/Tetra workloads.
+- Benchmark methodology limitations (honest): current framework reports per-variant throughput (`iter/s`) from one pass; it does not yet compute medians/repeated-run statistics or memory consumption. Compiler/environment metadata for this run: `rustc 1.101.0`, `cargo 1.101.0`, `gcc 13.3.0`, `clang 21.1.8`, Linux aarch64 PRoot, 7.4 GB RAM, commit `d4711af` + working tree changes; C `-O2`, Rust/Tetra release builds (`opt-level=3`, LTO for generated Tetra benchmark crates).
+
+## Phase 7 — Developer experience (COMPLETED for current milestone)
+
+New runnable examples (all `Tetra check` + compile + run verified on Rust; LLVM parity verified):
+
+- `examples/hello_world.tetra` → `Hello, world!`
+- `examples/arithmetic.tetra` → `42`
+- `examples/functions.tetra` → `42`
+- `examples/control_flow.tetra` → `20`
+- `examples/phase_transitions.tetra` → `0 3 7 0`
+- `examples/fold_unfold.tetra` → `84`
+- `examples/superpose.tetra` → `60`
+- `examples/phase_state_machine.tetra` → `41 0 3 42`
+
+Added `tests/tetra/` with 9 runnable test programs (`Tetra test` → 9 passed, 0 failed).
+Added `tests/cli_validation.sh` (20 checks). Existing 3 examples remain unchanged.
+
+## Phase 8 — Documentation (COMPLETED for current milestone)
+
+- Added `docs/cli.md` (installation, CLI, exit codes, diagnostics, builtins, test/fmt/bench, LLVM usage).
+- Added `docs/compiler_implementation.md` (actual pipeline, IR, Rust backend, LLVM subset/status, phase semantics, ambiguities, limitations).
+- Added implementation-status note to `docs/architecture.md` without removing design content.
+- Added targeted README subsection pointing to CLI/docs and honest LLVM status.
+- Preserved all existing docs.
+
+## Phase 9 — Automated validation (final results)
+
+- `cargo test --release --target-dir /tmp/tetra-benchmark-build/tetra_target`:
+  - **190 passed, 9 failed** (9 failures are the same pre-existing failures listed in baseline; 18 new tests pass).
+- `TETRA_BIN=... bash tests/cli_validation.sh`: **20 passed, 0 failed**.
+- `Tetra test`: **9 passed, 0 failed**.
+- All 8 new examples compile and run; Rust/LLVM parity passes (including `phasebridge_4d.tetra`).
+- Full benchmark suite: **C 4/4, Rust 4/4, Tetra 5/5**, 22 workloads rendered.
+- Installed `Tetra` at `/usr/local/bin/Tetra`; verified from `/tmp` outside repository:
+  - `Tetra --version` → `Tetra 0.1.0`
+  - `Tetra --help`
+  - `Tetra .../hello_world.tetra` → `Hello, world!`
+  - `Tetra run .../hello_world.tetra`
+  - `Tetra check .../hello_world.tetra`
+
+## Current task
+
+Milestone achieved: `Tetra filename.tetra` compiles and executes real Tetra programs; existing compiler/benchmarks remain functional; IR and phase semantic analysis are implemented and tested; optional LLVM backend is under way and verified on the core subset; docs accurately reflect status.
+
+## Known limitations / next implementation steps
+
+1. Fix the 9 pre-existing library test failures in runtime/security/static analysis (unrelated to CLI work).
+2. Extend LLVM backend to generic `fold`/`unfold`, arrays/tuples, structs/enums, `for` loops, `if` expressions, MultiVector and args builtins; consider thread-local phase state via LLVM TLS and sparse phase memory.
+3. Migrate Rust backend codegen to consume Tetra IR incrementally while keeping AST backend fallback; add IR round-trip tests.
+4. Extend phase semantic analysis with type/phase interaction checks once ambiguous semantics (range inclusivity, transition graph, duplicate superpose labels) are decided.
+5. Improve `Tetra fmt` to real token-aware formatting; add `--check` coverage for directories.
+6. Benchmark framework: repeated runs/median/statistical reporting and memory measurements; preserve existing workload parity; report metadata/backend in aggregate output.
+7. Expand legacy example corpus by closing parser grammar gaps (`module` bodies, `fn@Phase`, result/error syntax, string formatting) without breaking existing accepted syntax.
+8. Consider signal-handler temp cleanup for interrupted `Tetra run` (currently RAII cleanup on normal/error paths; foreground SIGINT relies on OS process group behaviour).

@@ -1,0 +1,15 @@
+// Phase-aware state machine with phase-local memory isolation.
+fn main_fn() {
+    phase_transition(1);
+    phase_write(0, 41);
+    emit_u64(phase_read(0));
+
+    phase_transition(2);
+    emit_u64(phase_read(0)); // phase-local: invisible in phase 2 -> 0
+
+    phase_transition(1);
+    let value = phase_read(0);
+    phase_transition(3);
+    emit_u64(phase_get());
+    emit_u64(value + 1);
+}

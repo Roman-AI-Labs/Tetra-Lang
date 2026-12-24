@@ -1,0 +1,6 @@
+// @expect-stdout: Hello, world!
+// @expect-exit: 0
+// Hello World in Tetra (native Rust backend via `Tetra hello_world.tetra`)
+fn main_fn() {
+    emit_line("Hello, world!");
+}

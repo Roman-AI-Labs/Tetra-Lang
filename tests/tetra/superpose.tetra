@@ -1,0 +1,6 @@
+// @expect-stdout: 60
+// @expect-exit: 0
+fn main_fn() {
+    let total = superpose { Phase(0): 10, Phase(1): 20, Phase(2): 30 };
+    emit_u64(total);
+}

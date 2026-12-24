@@ -1,0 +1,2 @@
+// @expect-exit: 7
+fn main_fn() { exit(7); }

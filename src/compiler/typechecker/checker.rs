@@ -7,6 +7,7 @@
 //! - Error accumulation and reporting
 
 use crate::compiler::parser::ast::*;
+use crate::compiler::lexer::token::Span;
 use super::types::*;
 use super::error::*;
 
@@ -18,6 +19,11 @@ pub struct TypeChecker {
     pub current_phase: Option<PhaseId>,
     /// Accumulated type errors.
     pub errors: Vec<TypeError>,
+    /// Source span associated with each accumulated type error (parallel to
+    /// `errors`; `None` when no statement/item span was active).
+    pub error_spans: Vec<Option<Span>>,
+    /// Span of the statement/item currently being checked.
+    current_span: Option<Span>,
     /// Whether to continue checking after errors.
     pub continue_on_error: bool,
 }
@@ -29,17 +35,21 @@ impl TypeChecker {
             env: TypeEnv::new(),
             current_phase: None,
             errors: Vec::new(),
+            error_spans: Vec::new(),
+            current_span: None,
             continue_on_error: true,
         }
     }
 
     /// Report a type error.
     fn report(&mut self, error: TypeError) {
+        self.error_spans.push(self.current_span.clone());
         self.errors.push(error);
     }
 
     /// Report a type error and return the error type for cascading.
     fn report_and_return_error(&mut self, error: TypeError) -> Type {
+        self.error_spans.push(self.current_span.clone());
         self.errors.push(error);
         Type::Error
     }
@@ -55,6 +65,7 @@ impl TypeChecker {
 
         // Second pass: type-check each item
         for item in &program.items {
+            self.current_span = Some(item.span.clone());
             self.check_item(&item.node);
         }
 
@@ -354,6 +365,7 @@ impl TypeChecker {
         let mut last_type = Type::Unit;
 
         for stmt in &block.stmts {
+            self.current_span = Some(stmt.span.clone());
             last_type = self.check_stmt(&stmt.node);
         }
 
@@ -885,11 +897,20 @@ impl TypeChecker {
                     return Type::F64;
                 }
                 // ─── Minimal stdout primitive ───
-                "emit_u64" => {
+                "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit" => {
                     for arg in &call.args {
                         let _ = self.check_expr(&arg.node);
                     }
-                    return Type::Unit; // statement-level output; yields ()
+                    return Type::Unit;
+                }
+                "args_count" => {
+                    return Type::U64;
+                }
+                "args_get" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::String;
                 }
                 // ─── Experimental localhost HTTP framing (PhaseServer) ───
                 "http_listen" | "http_accept" | "http_method" | "http_path"

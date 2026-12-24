@@ -2,6 +2,7 @@
 //!
 //! A 4-dimensional programming language for cyber-resilient systems programming.
 
+pub mod cli;
 pub mod compiler;
 pub mod runtime;
 pub mod security;

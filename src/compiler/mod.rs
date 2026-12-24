@@ -6,5 +6,9 @@ pub mod typechecker;
 pub mod codegen;
 pub mod optimizer;
 pub mod performance;
+pub mod diagnostics;
+pub mod semantic;
+pub mod ir;
+pub mod llvm;
 
 pub use lexer::Lexer;

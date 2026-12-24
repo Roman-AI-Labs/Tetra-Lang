@@ -1,0 +1,123 @@
+# Tetra Compiler Implementation Status
+
+This document describes the implementation that exists in the repository today,
+as distinct from the aspirational design in `docs/architecture.md`.
+
+## Pipeline
+
+```text
+.tetra source
+  -> Lexer (src/compiler/lexer)
+  -> Parser -> AST (src/compiler/parser)
+  -> Phase-aware semantic pass (src/compiler/semantic.rs)
+  -> Type checker (src/compiler/typechecker)
+  -> Code generation
+       |- Rust backend (src/compiler/codegen/generator.rs)   [default]
+       `- Tetra IR (src/compiler/ir) -> optional LLVM IR (src/compiler/llvm)
+```
+
+### Lexer and parser
+
+The lexer recognizes standard Rust-family tokens plus Tetra phase tokens
+(`@Phase(n)`, `@Phase(a..b)`, `struct@Phase(n)`). The parser produces the AST in
+`src/compiler/parser/ast.rs` (functions, structs, enums, transitions, control
+flow, and the 4D constructs `superpose`, `fold`, `unfold`, transition
+expressions, jump/continue/assert phase statements).
+
+### Phase-aware semantic validation
+
+`src/compiler/semantic.rs` walks the AST with source spans and validates:
+
+- phase ids/ranges in annotations, types, fold, jump, continue, assert, labeled
+  `superpose`, and transition expressions/declarations (`0..=1023`, range start
+  < end);
+- `continue@Phase(...)` only inside a loop.
+
+The existing `TypeChecker` continues to check types, undefined names, function
+calls, fold/unfold type compatibility, and its existing phase checks. It now
+records the enclosing statement span for diagnostics.
+
+Ambiguities intentionally not turned into hard errors:
+
+- arbitrary phase transitions are allowed between valid phase ids (the language
+  does not define a transition graph);
+- duplicate phase labels in labeled `superpose` are not rejected;
+- `Phase(a..b)` documentation says `Phase(0..3)` covers 0,1,2 while
+  `PhaseId::contains` treats the end as inclusive; this is unchanged from the
+  existing implementation and needs a language decision;
+- wrong-phase `unfold_scalar` remains a runtime property (returns garbage),
+  while wrong-phase generic `unfold` panics as before.
+
+### Rust backend
+
+`src/compiler/codegen/generator.rs` translates the AST to standalone Rust and
+inlines the self-contained phase runtime (`mv_phase_*`, `mv_fold_scalar`,
+`mv_unfold_scalar`, `MultiVector`, HTTP framing helpers) when used. The CLI
+compiles generated Rust with `rustc -O --edition 2021`. Existing benchmark
+kernels and `examples/phasebridge_4d.tetra` / `examples/phaseserver_4d.tetra`
+remain supported.
+
+### Tetra IR
+
+`src/compiler/ir/mod.rs` defines backend-neutral structures for:
+
+- functions, parameters, return types, `requires` clauses, transitions;
+- variables (`let`/assignment), expressions, control flow (`if`, `while`,
+  `loop`, `for`, `break`, `continue`, `return`);
+- types including primitives, references, arrays, tuples, phase-specific types,
+  `Folded<T>`, `Superposition<...>`, `PhaseMap<K,V>`, and `MultiVector`;
+- phase declarations/transitions, `fold`/`unfold`, labeled/unlabeled `superpose`,
+  phase-local memory reads/writes, and `assert_phase`.
+
+`lower_program(&Program)` lowers the AST to IR. `print_program` renders a
+readable textual form used by `Tetra ir`. `src/compiler/ir/optimize.rs` provides
+conservative, behaviour-preserving passes:
+
+- integer/boolean constant folding;
+- unreachable statement removal after `return`/`break`/`continue`;
+- removal of immediately repeated `jump@Phase(n)` to the same phase.
+
+The Rust backend currently consumes the AST directly; the IR is used by the
+LLVM backend and is available for future migration of Rust codegen.
+
+### Optional LLVM backend
+
+`src/compiler/llvm/mod.rs` emits textual LLVM IR from Tetra IR. `clang` compiles
+it to a native executable. It is wired into the CLI via `--backend llvm` and
+`Tetra llvm`.
+
+Implemented and validated against the Rust backend:
+
+- integer (`u8`..`u64`, `i8`..`i64`), `f64`/`f32`, `bool`, `String` literals and
+  function parameters;
+- functions, calls, recursion, `let`, assignment, `return`;
+- `if`/`else`, `while`, `loop`, `break`, `continue`;
+- phase state (`phase_get`, `phase_transition`, `jump@Phase`),
+  phase-local memory (`phase_write`/`phase_read` with 256 slots per phase in a
+  dense global table), `assert_phase`/`continue@Phase`;
+- scalar `fold_scalar`/`unfold_scalar` with the same SplitMix64-based phase/key
+  mixing as the Rust runtime, plus `folded_observe`;
+- labeled/unlabeled `superpose` sequential collapse;
+- `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`.
+
+Verified parity: the 8 new examples, plus
+`examples/phasebridge_4d.tetra` (16-line protocol output), match the Rust
+backend byte-for-byte in the validation script.
+
+Not yet lowered (returns a clear error, never silent miscompilation): structs,
+enums, impls, generics, arrays/slices, tuples, match, closures, method calls,
+`for` loops, `if` expressions, `MultiVector`, HTTP builtins, generic
+`fold`/`unfold`, `args_*` builtins, and string/formatting stdlib. Phase state
+in LLVM is process-global rather than thread-local, and phase-memory slots are
+bounded (256 per phase) in this experimental backend.
+
+## Known limitations
+
+- 9 pre-existing library tests fail in unrelated runtime/security/static
+  analysis modules (see `TETRA_DEVELOPMENT_PROGRESS.md`).
+- Many legacy demo files under `examples/` still use grammar beyond the current
+  parser (they were already non-compiling at baseline); new runnable examples
+  are listed in the progress document.
+- `Tetra fmt` is whitespace normalization only.
+- The benchmark suite reports throughput (`iter/s`) but does not yet compute
+  medians or memory measurements; no performance improvement is claimed.
