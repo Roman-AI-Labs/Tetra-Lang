@@ -262,6 +262,9 @@ for bench_pair in "${BENCHMARKS[@]}"; do
     # ── Run Tetra benchmark ──
     echo -ne "${BOX_VERT}   Tetra: "
     TETRA_SRC="$SCRIPT_DIR/tetra/$binary.tetra"
+    if [[ ! -f "$TETRA_SRC" && -f "$SCRIPT_DIR/$binary.tetra" ]]; then
+        TETRA_SRC="$SCRIPT_DIR/$binary.tetra"
+    fi
     TETRA_GEN="$OUT_DIR/${binary}_generated.rs"
     
     if [[ -f "$TETRA_CLI" ]] && [[ -f "$TETRA_SRC" ]]; then

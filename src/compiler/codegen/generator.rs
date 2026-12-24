@@ -2973,6 +2973,10 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     self.write("std::env::args().skip(1).count() as u64");
                     return;
                 }
+                "now_ns" => {
+                    self.write("(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0))");
+                    return;
+                }
                 "args_get" => {
                     self.write("std::env::args().skip(1).nth((");
                     if let Some(arg) = call.args.first() {

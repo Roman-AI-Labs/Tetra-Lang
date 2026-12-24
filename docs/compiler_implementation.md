@@ -102,7 +102,8 @@ Implemented and validated against the Rust backend:
 - `if` expressions (condition, then/else branches, merged value);
 - labeled/unlabeled `superpose` sequential collapse;
 - `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`;
-- `args_count()`/`args_get(i)` via `main(argc, argv)` globals.
+- `args_count()`/`args_get(i)` via `main(argc, argv)` globals;
+- `now_ns()` via `SystemTime` (Rust) / `clock_gettime(CLOCK_MONOTONIC)` (LLVM).
 
 Verified parity: the 8 new examples, plus
 `examples/phasebridge_4d.tetra` (16-line protocol output), match the Rust

@@ -903,7 +903,7 @@ impl TypeChecker {
                     }
                     return Type::Unit;
                 }
-                "args_count" => {
+                "args_count" | "now_ns" => {
                     return Type::U64;
                 }
                 "args_get" => {

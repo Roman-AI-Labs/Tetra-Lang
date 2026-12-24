@@ -306,3 +306,19 @@ Milestone achieved: `Tetra filename.tetra` compiles and executes real Tetra prog
     branch_kernel 160966/s, if_expression_kernel 110778/s,
     phase_transition_chain 137362637/s, fold_unfold_roundtrip 139474/s,
     superpose_collapse 631162/s, phase_memory_kernel 47004/s.
+
+
+### Standalone native_benchmark.tetra
+
+- Moved the canonical benchmark to `benchmarks/native_benchmark.tetra` so it is
+  directly visible/runnable from `benchmarks/`:
+  `cd benchmarks && tetra native_benchmark.tetra`.
+- Added `now_ns()` builtin (Rust backend `SystemTime`, LLVM backend
+  `clock_gettime`) and self-contained timing + checksum output in `main_fn`.
+- Standalone benchmark prints per-variant iter/s and a checksum; the Rust and
+  LLVM backends produce matching checksums (`20959140` in the validation run).
+- `benchmark.sh` still wraps the same `bench_*` functions for the suite via a
+  source-path fallback to `benchmarks/<binary>.tetra`.
+- Note: the full endgame plan is **not complete**; this is an incremental
+  milestone only (compiler/stdlib/tooling/self-hosting/custom backend remain in
+  progress).

@@ -105,6 +105,7 @@ struct ModuleEmitter {
     need_exit: bool,
     need_runtime: bool,
     need_args: bool,
+    need_clock: bool,
 }
 
 impl ModuleEmitter {
@@ -120,6 +121,7 @@ impl ModuleEmitter {
             need_exit: false,
             need_runtime: false,
             need_args: false,
+            need_clock: false,
         }
     }
 
@@ -338,10 +340,13 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     if m.need_exit {
         out.push_str("declare void @exit(i32) noreturn\n");
     }
+    if m.need_clock {
+        out.push_str("declare i32 @clock_gettime(i32, ptr)\n");
+    }
     if m.need_runtime {
         out.push_str("declare void @abort() noreturn\n");
     }
-    if m.need_printf || m.need_dprintf || m.need_exit || m.need_runtime {
+    if m.need_printf || m.need_dprintf || m.need_exit || m.need_runtime || m.need_clock {
         out.push('\n');
     }
     out.push_str(&m.globals);
@@ -1495,7 +1500,7 @@ impl<'a> FunctionBuilder<'a> {
                         Ok(LlTy::Void)
                     }
                     "phase_get" | "phase_transition" | "phase_write" | "phase_read"
-                    | "args_count" => Ok(LlTy::Int { bits: 64, signed: false }),
+                    | "args_count" | "now_ns" => Ok(LlTy::Int { bits: 64, signed: false }),
                     "fold_scalar" => Ok(LlTy::Int { bits: 64, signed: false }),
                     "unfold_scalar" | "folded_observe" | "u64_to_f64" => Ok(LlTy::Double),
                     "args_get" => Ok(LlTy::Ptr),
@@ -1796,6 +1801,36 @@ impl<'a> FunctionBuilder<'a> {
                 let r = self.new_reg();
                 self.emit(&format!("{} = uitofp i64 {} to double", r, v.repr));
                 return Ok(LlValue::new(LlTy::Double, r));
+            }
+            "now_ns" => {
+                self.m.need_clock = true;
+                let ts = self.new_reg();
+                self.allocas
+                    .push_str(&format!("  {} = alloca [2 x i64]\n", ts));
+                let rc = self.new_reg();
+                self.emit(&format!(
+                    "{} = call i32 @clock_gettime(i32 1, ptr {})",
+                    rc, ts
+                ));
+                let sec_ptr = self.new_reg();
+                self.emit(&format!(
+                    "{} = getelementptr [2 x i64], ptr {}, i64 0, i64 0",
+                    sec_ptr, ts
+                ));
+                let sec = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", sec, sec_ptr));
+                let nsec_ptr = self.new_reg();
+                self.emit(&format!(
+                    "{} = getelementptr [2 x i64], ptr {}, i64 0, i64 1",
+                    nsec_ptr, ts
+                ));
+                let nsec = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", nsec, nsec_ptr));
+                let scaled = self.new_reg();
+                self.emit(&format!("{} = mul i64 {}, 1000000000", scaled, sec));
+                let total = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, {}", total, scaled, nsec));
+                return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, total));
             }
             "args_count" => {
                 self.m.need_args = true;
