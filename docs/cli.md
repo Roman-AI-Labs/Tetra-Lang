@@ -17,7 +17,8 @@ The installer builds `--bin Tetra` in release mode. On noexec filesystems such
 as Android `/sdcard`, it stages Cargo's target directory under
 `${TMPDIR:-/tmp}` and installs the executable into an executable location.
 
-After installation, `Tetra` works from any directory:
+After installation, `Tetra` works from any directory (a lowercase `tetra`
+alias is installed alongside it for convenience):
 
 ```bash
 Tetra hello.tetra

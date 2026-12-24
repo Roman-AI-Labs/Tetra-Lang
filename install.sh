@@ -81,8 +81,10 @@ TMP_DEST="$BIN_DIR/.Tetra.install.$$"
 cp "$BUILT_BIN" "$TMP_DEST"
 chmod 0755 "$TMP_DEST"
 mv -f "$TMP_DEST" "$DEST"
+# Convenience lowercase alias (the canonical user-facing command is `Tetra`).
+ln -sfn "Tetra" "$BIN_DIR/tetra"
 
-echo "Installed: $DEST"
+echo "Installed: $DEST (alias: $BIN_DIR/tetra)"
 "$DEST" --version
 
 case ":$PATH:" in
