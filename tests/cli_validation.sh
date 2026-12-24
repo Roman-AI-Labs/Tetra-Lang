@@ -140,6 +140,29 @@ else
     bad "Tetra bench dispatch"
 fi
 
+
+# 10b. Project manifest workflow: Tetra new / init / run / build / check
+mkdir -p "$WORK/projects" && cd "$WORK/projects"
+if "$TETRA" new demo >/dev/null 2>&1 && [[ -f demo/Tetra.toml && -f demo/src/main.tetra ]]; then
+    ok "Tetra new creates manifest and entry"
+else
+    bad "Tetra new creates manifest and entry"
+fi
+cd demo
+if [[ "$("$TETRA" run)" == "Hello from demo" ]]; then ok "Tetra run uses project manifest"; else bad "Tetra run uses project manifest"; fi
+expect_ok "Tetra check uses project manifest" "$TETRA" check
+expect_ok "Tetra build uses project manifest" "$TETRA" build
+if [[ -x target/demo && "$(./target/demo)" == "Hello from demo" ]]; then ok "project build output runs"; else bad "project build output runs"; fi
+cd "$WORK/projects" && mkdir initdemo && cd initdemo
+if "$TETRA" init initdemo >/dev/null 2>&1 && [[ -f Tetra.toml && -f src/main.tetra ]]; then
+    ok "Tetra init initializes current directory"
+else
+    bad "Tetra init initializes current directory"
+fi
+cd "$WORK"
+
+# 10c. Generic fold/unfold and if-expression tests are in Tetra test; check LLVM parity too
+
 # 11. IR command
 if "$TETRA" ir hello.tetra | grep -q 'tetra-ir v1'; then ok "Tetra ir"; else bad "Tetra ir"; fi
 
@@ -160,6 +183,23 @@ if command -v clang >/dev/null 2>&1 || [[ -x /data/data/com.termux/files/usr/bin
         else
             bad "LLVM backend phasebridge parity"
         fi
+    fi
+    for tf in "$ROOT/tests/tetra/generic_fold_unfold.tetra" "$ROOT/tests/tetra/if_expression.tetra"; do
+        if [[ -f "$tf" ]]; then
+            r="$("$TETRA" "$tf")"
+            l="$("$TETRA" run --backend llvm "$tf")"
+            if [[ "$r" == "$l" ]]; then
+                ok "LLVM parity: $(basename "$tf")"
+            else
+                bad "LLVM parity: $(basename "$tf")"
+            fi
+        fi
+    done
+    llvm_args="$("$TETRA" run --backend llvm args.tetra alpha "two words")"
+    if printf '%s\n' "$llvm_args" | grep -q '^2$' && printf '%s\n' "$llvm_args" | grep -q '^alpha$' && printf '%s\n' "$llvm_args" | grep -q '^two words$'; then
+        ok "LLVM backend program arguments"
+    else
+        bad "LLVM backend program arguments"
     fi
 else
     echo "SKIP  LLVM backend parity (clang not found)"

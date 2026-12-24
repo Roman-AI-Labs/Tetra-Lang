@@ -1443,11 +1443,11 @@ fn is_transition_valid(from: &PhaseId, to: &PhaseId) -> bool {
         }
         // Single to range: valid if the single phase is within or adjacent to the range
         (PhaseId::Single(f), PhaseId::Range(start, end)) => {
-            f >= start && f <= end || f.abs_diff(*start) <= 1 || f.abs_diff(*end) <= 1
+            f >= start && f < end || f.abs_diff(*start) <= 1 || f.abs_diff(*end) <= 1
         }
         // Range to single: valid if the single phase is within or adjacent to the range
         (PhaseId::Range(start, end), PhaseId::Single(t)) => {
-            t >= start && t <= end || t.abs_diff(*start) <= 1 || t.abs_diff(*end) <= 1
+            t >= start && t < end || t.abs_diff(*start) <= 1 || t.abs_diff(*end) <= 1
         }
         // Range to range: valid if they overlap or are adjacent
         (PhaseId::Range(s1, e1), PhaseId::Range(s2, e2)) => {
@@ -1470,6 +1470,17 @@ mod tests {
             &Type::Tuple(vec![Type::I32, Type::Bool]),
             &Type::Tuple(vec![Type::I64, Type::Bool]),
         ));
+    }
+
+    #[test]
+    fn test_phase_range_end_is_exclusive() {
+        let r = PhaseId::Range(0, 3);
+        assert!(r.contains(0));
+        assert!(r.contains(1));
+        assert!(r.contains(2));
+        assert!(!r.contains(3));
+        assert!(phases_overlap(&PhaseId::Single(2), &r));
+        assert!(!phases_overlap(&PhaseId::Single(3), &r));
     }
 
     #[test]

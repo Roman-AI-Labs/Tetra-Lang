@@ -67,7 +67,7 @@ impl PhaseId {
     pub fn contains(&self, phase: u32) -> bool {
         match self {
             PhaseId::Single(n) => *n == phase,
-            PhaseId::Range(start, end) => phase >= *start && phase <= *end,
+            PhaseId::Range(start, end) => phase >= *start && phase < *end,
         }
     }
 }

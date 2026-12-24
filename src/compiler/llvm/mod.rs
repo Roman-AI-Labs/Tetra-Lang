@@ -31,6 +31,7 @@ enum LlTy {
     Double,
     Float,
     Ptr,
+    Struct(Vec<LlTy>),
 }
 
 impl LlTy {
@@ -42,6 +43,10 @@ impl LlTy {
             LlTy::Double => "double".to_string(),
             LlTy::Float => "float".to_string(),
             LlTy::Ptr => "ptr".to_string(),
+            LlTy::Struct(fields) => format!(
+                "{{ {} }}",
+                fields.iter().map(|f| f.llvm()).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
 
@@ -52,6 +57,7 @@ impl LlTy {
             LlTy::Int { .. } => "0".to_string(),
             LlTy::Double | LlTy::Float => "0.0".to_string(),
             LlTy::Ptr => "null".to_string(),
+            LlTy::Struct(_) => "zeroinitializer".to_string(),
         }
     }
 }
@@ -98,6 +104,7 @@ struct ModuleEmitter {
     need_dprintf: bool,
     need_exit: bool,
     need_runtime: bool,
+    need_args: bool,
 }
 
 impl ModuleEmitter {
@@ -112,6 +119,7 @@ impl ModuleEmitter {
             need_dprintf: false,
             need_exit: false,
             need_runtime: false,
+            need_args: false,
         }
     }
 
@@ -304,7 +312,11 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
             return Err("LLVM backend currently requires main_fn() with no parameters".to_string());
         }
         let mut wrapper = String::new();
-        wrapper.push_str("define i32 @main() {\nentry:\n");
+        wrapper.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+        if m.need_args {
+            wrapper.push_str("  store i32 %argc, ptr @tetra_argc\n");
+            wrapper.push_str("  store ptr %argv, ptr @tetra_argv\n");
+        }
         if sig.ret == LlTy::Void {
             wrapper.push_str(&format!("  call void @{}()\n", sig.symbol));
         } else {
@@ -334,6 +346,10 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     }
     out.push_str(&m.globals);
     out.push('\n');
+    if m.need_args {
+        out.push_str("@tetra_argc = global i32 0\n");
+        out.push_str("@tetra_argv = global ptr null\n\n");
+    }
     out.push_str(&m.runtime_helpers());
     out.push_str(&m.functions);
     Ok(out)
@@ -358,6 +374,10 @@ fn map_ir_type(ty: &IrType) -> Result<LlTy, String> {
         IrType::Float { bits } => Err(format!("LLVM backend: unsupported float width {}", bits)),
         IrType::String => Ok(LlTy::Ptr),
         IrType::Phase { inner, .. } => map_ir_type(inner),
+        IrType::Folded(inner) => Ok(LlTy::Struct(vec![
+            map_ir_type(inner)?,
+            LlTy::Int { bits: 64, signed: false },
+        ])),
         other => Err(format!(
             "LLVM backend: unsupported type {:?} (Rust backend remains available)",
             other
@@ -1020,46 +1040,175 @@ impl<'a> FunctionBuilder<'a> {
             }
             IrExpr::Fold {
                 value,
-                target_phase: _,
+                target_phase,
                 key,
             } => {
-                let key = key.as_ref().ok_or_else(|| {
-                    "LLVM backend: generic fold(value, Phase(n)) is not yet supported; use fold_scalar"
-                        .to_string()
+                if let Some(key) = key {
+                    self.m.need_runtime = true;
+                    let v = self.eval_expr(value)?;
+                    let v = self.coerce(v, &LlTy::Double)?;
+                    let k = self.eval_expr(key)?;
+                    let k = self.coerce(k, &LlTy::Int { bits: 64, signed: false })?;
+                    let r = self.new_reg();
+                    self.emit(&format!(
+                        "{} = call i64 @tetra_fold_scalar(double {}, i64 {})",
+                        r, v.repr, k.repr
+                    ));
+                    return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, r));
+                }
+                let phase = target_phase.as_ref().ok_or_else(|| {
+                    "LLVM backend: fold requires a target phase".to_string()
                 })?;
-                self.m.need_runtime = true;
                 let v = self.eval_expr(value)?;
-                let v = self.coerce(v, &LlTy::Double)?;
-                let k = self.eval_expr(key)?;
-                let k = self.coerce(k, &LlTy::Int { bits: 64, signed: false })?;
-                let r = self.new_reg();
+                if v.ty == LlTy::Void {
+                    return Err("LLVM backend: cannot fold a unit value".to_string());
+                }
+                let ty = LlTy::Struct(vec![
+                    v.ty.clone(),
+                    LlTy::Int { bits: 64, signed: false },
+                ]);
+                let r0 = self.new_reg();
                 self.emit(&format!(
-                    "{} = call i64 @tetra_fold_scalar(double {}, i64 {})",
-                    r, v.repr, k.repr
+                    "{} = insertvalue {} undef, {} {}, 0",
+                    r0,
+                    ty.llvm(),
+                    v.ty.llvm(),
+                    v.repr
                 ));
-                Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, r))
+                let r1 = self.new_reg();
+                self.emit(&format!(
+                    "{} = insertvalue {} {}, i64 {}, 1",
+                    r1,
+                    ty.llvm(),
+                    r0,
+                    phase_id_u64(phase)
+                ));
+                Ok(LlValue::new(ty, r1))
             }
             IrExpr::Unfold { folded, key } => {
-                let key = key.as_ref().ok_or_else(|| {
-                    "LLVM backend: generic unfold(value) is not yet supported; use unfold_scalar"
-                        .to_string()
-                })?;
-                self.m.need_runtime = true;
+                if let Some(key) = key {
+                    self.m.need_runtime = true;
+                    let f = self.eval_expr(folded)?;
+                    let f = self.coerce(f, &LlTy::Int { bits: 64, signed: false })?;
+                    let k = self.eval_expr(key)?;
+                    let k = self.coerce(k, &LlTy::Int { bits: 64, signed: false })?;
+                    let r = self.new_reg();
+                    self.emit(&format!(
+                        "{} = call double @tetra_unfold_scalar(i64 {}, i64 {})",
+                        r, f.repr, k.repr
+                    ));
+                    return Ok(LlValue::new(LlTy::Double, r));
+                }
                 let f = self.eval_expr(folded)?;
-                let f = self.coerce(f, &LlTy::Int { bits: 64, signed: false })?;
-                let k = self.eval_expr(key)?;
-                let k = self.coerce(k, &LlTy::Int { bits: 64, signed: false })?;
-                let r = self.new_reg();
+                let inner = match &f.ty {
+                    LlTy::Struct(fields) if fields.len() == 2 => fields[0].clone(),
+                    _ => {
+                        return Err(format!(
+                            "LLVM backend: cannot unfold non-folded value of type {}",
+                            f.ty.llvm()
+                        ))
+                    }
+                };
+                let bound = self.new_reg();
                 self.emit(&format!(
-                    "{} = call double @tetra_unfold_scalar(i64 {}, i64 {})",
-                    r, f.repr, k.repr
+                    "{} = extractvalue {} {}, 1",
+                    bound,
+                    f.ty.llvm(),
+                    f.repr
                 ));
-                Ok(LlValue::new(LlTy::Double, r))
+                self.m.need_runtime = true;
+                let cur = self.new_reg();
+                self.emit(&format!("{} = call i64 @tetra_phase_get()", cur));
+                let ok = self.new_reg();
+                self.emit(&format!(
+                    "{} = icmp eq i64 {}, {}",
+                    ok, cur, bound
+                ));
+                let ok_l = self.new_label("unfold_ok");
+                let fail_l = self.new_label("unfold_fail");
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    ok, ok_l, fail_l
+                ));
+                self.terminated = true;
+                self.emit_label(&fail_l);
+                self.emit("call void @abort()");
+                self.emit("unreachable");
+                self.emit_label(&ok_l);
+                self.terminated = false;
+                let val = self.new_reg();
+                self.emit(&format!(
+                    "{} = extractvalue {} {}, 0",
+                    val,
+                    f.ty.llvm(),
+                    f.repr
+                ));
+                Ok(LlValue::new(inner, val))
             }
             IrExpr::Superpose { branches } => self.eval_superpose(branches),
-            IrExpr::If { .. } => {
-                Err("LLVM backend: if-expressions are not yet supported (use if statements)"
-                    .to_string())
+            IrExpr::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let cond = self.eval_expr(condition)?;
+                let cond = self.coerce(cond, &LlTy::I1)?;
+                let then_ty = self.infer_expr_type(then_expr)?;
+                let else_ty = self.infer_expr_type(else_expr)?;
+                let result_ty = merge_ll_types(&then_ty, &else_ty)?;
+                if result_ty == LlTy::Void {
+                    return Err("LLVM backend: if-expression returning unit is unsupported"
+                        .to_string());
+                }
+                let res_ptr = self.new_reg();
+                self.allocas.push_str(&format!(
+                    "  {} = alloca {}\n",
+                    res_ptr,
+                    result_ty.llvm()
+                ));
+                let then_l = self.new_label("ifexpr_then");
+                let else_l = self.new_label("ifexpr_else");
+                let merge_l = self.new_label("ifexpr_merge");
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    cond.repr, then_l, else_l
+                ));
+                self.terminated = true;
+
+                self.emit_label(&then_l);
+                self.terminated = false;
+                let tv = self.eval_expr(then_expr)?;
+                let tv = self.coerce(tv, &result_ty)?;
+                self.emit(&format!(
+                    "store {} {}, ptr {}",
+                    result_ty.llvm(),
+                    tv.repr,
+                    res_ptr
+                ));
+                self.emit(&format!("br label %{}", merge_l));
+
+                self.emit_label(&else_l);
+                self.terminated = false;
+                let ev = self.eval_expr(else_expr)?;
+                let ev = self.coerce(ev, &result_ty)?;
+                self.emit(&format!(
+                    "store {} {}, ptr {}",
+                    result_ty.llvm(),
+                    ev.repr,
+                    res_ptr
+                ));
+                self.emit(&format!("br label %{}", merge_l));
+
+                self.emit_label(&merge_l);
+                self.terminated = false;
+                let out = self.new_reg();
+                self.emit(&format!(
+                    "{} = load {}, ptr {}",
+                    out,
+                    result_ty.llvm(),
+                    res_ptr
+                ));
+                Ok(LlValue::new(result_ty, out))
             }
             IrExpr::Block(_)
             | IrExpr::Match { .. }
@@ -1287,6 +1436,145 @@ impl<'a> FunctionBuilder<'a> {
         Ok(LlValue::new(out_ty, rv))
     }
 
+    fn infer_expr_type(&self, expr: &IrExpr) -> Result<LlTy, String> {
+        match expr {
+            IrExpr::Literal(lit) => match lit {
+                IrLiteral::Integer(_) => Ok(LlTy::Int { bits: 64, signed: true }),
+                IrLiteral::Float(_) => Ok(LlTy::Double),
+                IrLiteral::Bool(_) => Ok(LlTy::I1),
+                IrLiteral::String(_) => Ok(LlTy::Ptr),
+                IrLiteral::Unit => Ok(LlTy::Void),
+                IrLiteral::Char(_) => {
+                    Err("LLVM backend: char literals are not yet supported".to_string())
+                }
+            },
+            IrExpr::Variable(name) => self
+                .lookup(name)
+                .map(|s| s.ty)
+                .ok_or_else(|| format!("LLVM backend: undefined variable `{}`", name)),
+            IrExpr::Unary { op, expr } => {
+                let inner = self.infer_expr_type(expr)?;
+                match op {
+                    IrUnOp::Not if inner == LlTy::I1 => Ok(LlTy::I1),
+                    IrUnOp::Neg if matches!(inner, LlTy::Int { .. } | LlTy::Double | LlTy::Float) => {
+                        Ok(inner)
+                    }
+                    _ => Err(format!(
+                        "LLVM backend: unsupported unary {:?} on {}",
+                        op,
+                        inner.llvm()
+                    )),
+                }
+            }
+            IrExpr::Binary { op, left, right } => {
+                if *op == IrBinOp::Assign {
+                    return self.infer_expr_type(right);
+                }
+                let l = self.infer_expr_type(left)?;
+                let r = self.infer_expr_type(right)?;
+                let merged = merge_ll_types(&l, &r)?;
+                Ok(match op {
+                    IrBinOp::Eq
+                    | IrBinOp::Ne
+                    | IrBinOp::Lt
+                    | IrBinOp::Le
+                    | IrBinOp::Gt
+                    | IrBinOp::Ge
+                    | IrBinOp::And
+                    | IrBinOp::Or => LlTy::I1,
+                    _ => merged,
+                })
+            }
+            IrExpr::Call { function, .. } => {
+                let name = match &**function {
+                    IrExpr::Variable(n) => n.as_str(),
+                    _ => return Err("LLVM backend: indirect calls are not yet supported".to_string()),
+                };
+                match name {
+                    "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit" => {
+                        Ok(LlTy::Void)
+                    }
+                    "phase_get" | "phase_transition" | "phase_write" | "phase_read"
+                    | "args_count" => Ok(LlTy::Int { bits: 64, signed: false }),
+                    "fold_scalar" => Ok(LlTy::Int { bits: 64, signed: false }),
+                    "unfold_scalar" | "folded_observe" | "u64_to_f64" => Ok(LlTy::Double),
+                    "args_get" => Ok(LlTy::Ptr),
+                    _ => self
+                        .m
+                        .fn_sigs
+                        .get(name)
+                        .map(|s| s.ret.clone())
+                        .ok_or_else(|| format!("LLVM backend: unknown function `{}`", name)),
+                }
+            }
+            IrExpr::CurrentPhase | IrExpr::PhaseTransition { .. } => {
+                Ok(LlTy::Int { bits: 64, signed: false })
+            }
+            IrExpr::Transition { value, .. } => self.infer_expr_type(value),
+            IrExpr::MemoryRead { .. } | IrExpr::MemoryWrite { .. } => {
+                Ok(LlTy::Int { bits: 64, signed: false })
+            }
+            IrExpr::Fold {
+                value,
+                target_phase,
+                key,
+            } => {
+                if key.is_some() {
+                    Ok(LlTy::Int { bits: 64, signed: false })
+                } else if target_phase.is_some() {
+                    let inner = self.infer_expr_type(value)?;
+                    if inner == LlTy::Void {
+                        return Err("LLVM backend: cannot fold a unit value".to_string());
+                    }
+                    Ok(LlTy::Struct(vec![
+                        inner,
+                        LlTy::Int { bits: 64, signed: false },
+                    ]))
+                } else {
+                    Err("LLVM backend: fold requires a target phase".to_string())
+                }
+            }
+            IrExpr::Unfold { folded, key } => {
+                if key.is_some() {
+                    Ok(LlTy::Double)
+                } else {
+                    let f = self.infer_expr_type(folded)?;
+                    match f {
+                        LlTy::Struct(fields) if fields.len() == 2 => Ok(fields[0].clone()),
+                        _ => Err(format!(
+                            "LLVM backend: cannot unfold non-folded value of type {}",
+                            f.llvm()
+                        )),
+                    }
+                }
+            }
+            IrExpr::Superpose { branches } => {
+                if branches.is_empty() {
+                    return Ok(LlTy::Int { bits: 64, signed: true });
+                }
+                let mut ty = self.infer_expr_type(&branches[0].1)?;
+                for (_, branch) in branches.iter().skip(1) {
+                    let b = self.infer_expr_type(branch)?;
+                    ty = merge_ll_types(&ty, &b)?;
+                }
+                Ok(ty)
+            }
+            IrExpr::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let a = self.infer_expr_type(then_expr)?;
+                let b = self.infer_expr_type(else_expr)?;
+                merge_ll_types(&a, &b)
+            }
+            other => Err(format!(
+                "LLVM backend: expression {:?} is not yet supported",
+                std::mem::discriminant(other)
+            )),
+        }
+    }
+
     fn eval_superpose(
         &mut self,
         branches: &[(Option<PhaseId>, IrExpr)],
@@ -1509,6 +1797,40 @@ impl<'a> FunctionBuilder<'a> {
                 self.emit(&format!("{} = uitofp i64 {} to double", r, v.repr));
                 return Ok(LlValue::new(LlTy::Double, r));
             }
+            "args_count" => {
+                self.m.need_args = true;
+                let raw = self.new_reg();
+                self.emit(&format!("{} = load i32, ptr @tetra_argc", raw));
+                let ext = self.new_reg();
+                self.emit(&format!("{} = zext i32 {} to i64", ext, raw));
+                let sub = self.new_reg();
+                self.emit(&format!("{} = sub i64 {}, 1", sub, ext));
+                let neg = self.new_reg();
+                self.emit(&format!("{} = icmp slt i64 {}, 0", neg, sub));
+                let cnt = self.new_reg();
+                self.emit(&format!(
+                    "{} = select i1 {}, i64 0, i64 {}",
+                    cnt, neg, sub
+                ));
+                return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, cnt));
+            }
+            "args_get" => {
+                self.m.need_args = true;
+                let idx = self.eval_required_arg(name, args, 0)?;
+                let idx = self.coerce(idx, &LlTy::Int { bits: 64, signed: false })?;
+                let gi = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, 1", gi, idx.repr));
+                let argv = self.new_reg();
+                self.emit(&format!("{} = load ptr, ptr @tetra_argv", argv));
+                let slot = self.new_reg();
+                self.emit(&format!(
+                    "{} = getelementptr ptr, ptr {}, i64 {}",
+                    slot, argv, gi
+                ));
+                let out = self.new_reg();
+                self.emit(&format!("{} = load ptr, ptr {}", out, slot));
+                return Ok(LlValue::new(LlTy::Ptr, out));
+            }
             _ => {}
         }
 
@@ -1570,6 +1892,42 @@ impl<'a> FunctionBuilder<'a> {
     }
 }
 
+fn merge_ll_types(a: &LlTy, b: &LlTy) -> Result<LlTy, String> {
+    if a == b {
+        return Ok(a.clone());
+    }
+    match (a, b) {
+        (
+            LlTy::Int {
+                bits: ab,
+                signed: asg,
+            },
+            LlTy::Int {
+                bits: bb,
+                signed: bsg,
+            },
+        ) => {
+            let bits = (*ab).max(*bb);
+            let signed = if ab == bb {
+                *asg && *bsg
+            } else if *ab > *bb {
+                *asg
+            } else {
+                *bsg
+            };
+            Ok(LlTy::Int { bits, signed })
+        }
+        (LlTy::Double, _) | (_, LlTy::Double) => Ok(LlTy::Double),
+        (LlTy::Float, _) | (_, LlTy::Float) => Ok(LlTy::Float),
+        (LlTy::Ptr, LlTy::Ptr) => Ok(LlTy::Ptr),
+        _ => Err(format!(
+            "LLVM backend: incompatible types {} and {}",
+            a.llvm(),
+            b.llvm()
+        )),
+    }
+}
+
 fn phase_id_u64(phase: &PhaseId) -> u64 {
     match phase {
         PhaseId::Single(n) => *n as u64,
@@ -1594,7 +1952,7 @@ mod tests {
     fn emits_basic_function_and_main_wrapper() {
         let ll = llvm_for("fn main_fn() -> u64 { let x: u64 = 40; return x + 2; }");
         assert!(ll.contains("define i64 @tetra_fn_main_fn()"));
-        assert!(ll.contains("define i32 @main()"));
+        assert!(ll.contains("define i32 @main(i32 %argc, ptr %argv)"));
         assert!(ll.contains("add i64"));
     }
 
@@ -1621,6 +1979,27 @@ mod tests {
         assert!(ll.contains("@tetra_unfold_scalar"));
         assert!(ll.contains("while_cond"));
         assert!(ll.contains("@printf"));
+    }
+
+    #[test]
+    fn emits_generic_fold_if_expression_and_args() {
+        let ll = llvm_for(
+            r#"
+            fn main_fn() {
+                let x: u64 = 5;
+                let y = if (x > 3) 40 else 0;
+                let f = fold(y, Phase(2));
+                let v = unfold(f);
+                emit_u64(v + args_count());
+                emit_line(args_get(0));
+            }
+            "#,
+        );
+        assert!(ll.contains("insertvalue { i64, i64 }"));
+        assert!(ll.contains("extractvalue { i64, i64 }"));
+        assert!(ll.contains("ifexpr_then"));
+        assert!(ll.contains("@tetra_argc"));
+        assert!(ll.contains("@tetra_argv"));
     }
 
     #[test]

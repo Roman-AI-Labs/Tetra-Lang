@@ -32,6 +32,8 @@ Tetra <file.tetra> [args...]          Compile and run (shorthand)
 Tetra run <file.tetra> [args...]      Compile and execute
 Tetra build <file.tetra> [-o PATH]    Build a native executable
 Tetra check <file.tetra>              Lex, parse, validate, type-check
+Tetra new <name>                      Create a new Tetra project
+Tetra init [name]                     Initialize a project in the current directory
 Tetra test [path...]                  Run Tetra test programs
 Tetra fmt <file.tetra...> [--check]   Basic whitespace formatter
 Tetra bench [args...]                 Run benchmarks/benchmark.sh
@@ -113,6 +115,45 @@ file would change.
 
 `Tetra bench` locates `benchmarks/benchmark.sh` via `TETRA_BENCH_SCRIPT`, the
 current directory/ancestors, or the checkout path, and forwards all arguments.
+
+## Project manifest workflow
+
+`Tetra new demo` creates:
+
+```text
+demo/
+  Tetra.toml
+  .gitignore
+  src/main.tetra
+```
+
+`Tetra.toml`:
+
+```toml
+[package]
+name = "demo"
+version = "0.1.0"
+entry = "src/main.tetra"
+```
+
+Inside a project directory (or subdirectory), `Tetra run`, `Tetra build`, and
+`Tetra check` with no source argument use the manifest entry. `Tetra build`
+writes to `target/<name>`. `Tetra init [name]` initializes the current directory
+without overwriting an existing entry source.
+
+## Repeated benchmark statistics
+
+The existing benchmark suite remains unchanged. For repeated-run statistics:
+
+```bash
+python3 benchmarks/repeated_benchmark.py --repeats 3
+python3 benchmarks/repeated_benchmark.py --quick --repeats 2 --out-dir /tmp/stats
+```
+
+This writes `stats.json` and `stats.md` containing median/mean/stdev/min/max per
+language/workload/variant, compiler/CPU/memory/commit metadata, build flags,
+and separate comparable vs Tetra-only tables. It does not claim performance
+improvements without before/after comparisons.
 
 ## LLVM backend (experimental)
 

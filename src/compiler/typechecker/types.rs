@@ -242,9 +242,9 @@ pub fn phases_overlap(a: &PhaseId, b: &PhaseId) -> bool {
     use PhaseId::*;
     match (a, b) {
         (Single(n1), Single(n2)) => n1 == n2,
-        (Single(n), Range(start, end)) => n >= start && n <= end,
-        (Range(start, end), Single(n)) => n >= start && n <= end,
-        (Range(s1, e1), Range(s2, e2)) => s1 <= e2 && s2 <= e1,
+        (Single(n), Range(start, end)) => n >= start && n < end,
+        (Range(start, end), Single(n)) => n >= start && n < end,
+        (Range(s1, e1), Range(s2, e2)) => s1 < e2 && s2 < e1,
     }
 }
 
@@ -425,8 +425,10 @@ mod tests {
         assert!(!phases_overlap(&p0, &p1));
         assert!(phases_overlap(&p0, &r01));
         assert!(!phases_overlap(&p0, &r12));
-        assert!(phases_overlap(&r01, &r12)); // overlap at phase 1
+        // Half-open ranges: Range(0,1)={0}, Range(1,2)={1}, Range(2,3)={2}
+        assert!(!phases_overlap(&r01, &r12));
         assert!(!phases_overlap(&r01, &r23));
+        assert!(phases_overlap(&r12, &PhaseId::Single(1)));
     }
 
     #[test]

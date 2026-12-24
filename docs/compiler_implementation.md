@@ -31,7 +31,9 @@ expressions, jump/continue/assert phase statements).
 - phase ids/ranges in annotations, types, fold, jump, continue, assert, labeled
   `superpose`, and transition expressions/declarations (`0..=1023`, range start
   < end);
-- `continue@Phase(...)` only inside a loop.
+- `continue@Phase(...)` only inside a loop;
+- phase ranges are half-open `[start, end)` (resolved ambiguity; `Phase(0..3)`
+  covers phases 0, 1, 2).
 
 The existing `TypeChecker` continues to check types, undefined names, function
 calls, fold/unfold type compatibility, and its existing phase checks. It now
@@ -41,12 +43,10 @@ Ambiguities intentionally not turned into hard errors:
 
 - arbitrary phase transitions are allowed between valid phase ids (the language
   does not define a transition graph);
-- duplicate phase labels in labeled `superpose` are not rejected;
-- `Phase(a..b)` documentation says `Phase(0..3)` covers 0,1,2 while
-  `PhaseId::contains` treats the end as inclusive; this is unchanged from the
-  existing implementation and needs a language decision;
-- wrong-phase `unfold_scalar` remains a runtime property (returns garbage),
-  while wrong-phase generic `unfold` panics as before.
+- duplicate phase labels in labeled `superpose` are allowed and evaluated in
+  source order (documented in `docs/SPEC.md`);
+- wrong-phase `unfold_scalar` returns deterministic garbage (no payload leak),
+  while wrong-phase generic `unfold` aborts/panics as before.
 
 ### Rust backend
 
@@ -97,8 +97,12 @@ Implemented and validated against the Rust backend:
   dense global table), `assert_phase`/`continue@Phase`;
 - scalar `fold_scalar`/`unfold_scalar` with the same SplitMix64-based phase/key
   mixing as the Rust runtime, plus `folded_observe`;
+- generic `fold(value, Phase(n))`/`unfold(folded)` using `{ T, i64 }` aggregate
+  lowering with phase-match assertion before extraction;
+- `if` expressions (condition, then/else branches, merged value);
 - labeled/unlabeled `superpose` sequential collapse;
-- `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`.
+- `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`;
+- `args_count()`/`args_get(i)` via `main(argc, argv)` globals.
 
 Verified parity: the 8 new examples, plus
 `examples/phasebridge_4d.tetra` (16-line protocol output), match the Rust
@@ -106,10 +110,9 @@ backend byte-for-byte in the validation script.
 
 Not yet lowered (returns a clear error, never silent miscompilation): structs,
 enums, impls, generics, arrays/slices, tuples, match, closures, method calls,
-`for` loops, `if` expressions, `MultiVector`, HTTP builtins, generic
-`fold`/`unfold`, `args_*` builtins, and string/formatting stdlib. Phase state
-in LLVM is process-global rather than thread-local, and phase-memory slots are
-bounded (256 per phase) in this experimental backend.
+`for` loops, `MultiVector`, HTTP builtins, and string/formatting stdlib. Phase
+state in LLVM is process-global rather than thread-local, and phase-memory slots
+are bounded (256 per phase) in this experimental backend.
 
 ## Known limitations
 
@@ -119,5 +122,7 @@ bounded (256 per phase) in this experimental backend.
   parser (they were already non-compiling at baseline); new runnable examples
   are listed in the progress document.
 - `Tetra fmt` is whitespace normalization only.
-- The benchmark suite reports throughput (`iter/s`) but does not yet compute
-  medians or memory measurements; no performance improvement is claimed.
+- The original benchmark suite reports throughput (`iter/s`); repeated-run
+  statistics are provided by `benchmarks/repeated_benchmark.py` (median/mean/
+  stdev/min/max + metadata). Memory (RSS) measurement is not yet implemented;
+  no performance improvement is claimed.

@@ -1,0 +1,9 @@
+// @expect-stdout: 42
+// @expect-exit: 0
+fn main_fn() {
+    phase_transition(2);
+    let value: u64 = 41;
+    let folded = fold(value, Phase(2));
+    let restored = unfold(folded);
+    emit_u64(restored + 1);
+}

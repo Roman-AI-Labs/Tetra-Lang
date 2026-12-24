@@ -217,3 +217,68 @@ Milestone achieved: `Tetra filename.tetra` compiles and executes real Tetra prog
 6. Benchmark framework: repeated runs/median/statistical reporting and memory measurements; preserve existing workload parity; report metadata/backend in aggregate output.
 7. Expand legacy example corpus by closing parser grammar gaps (`module` bodies, `fn@Phase`, result/error syntax, string formatting) without breaking existing accepted syntax.
 8. Consider signal-handler temp cleanup for interrupted `Tetra run` (currently RAII cleanup on normal/error paths; foreground SIGINT relies on OS process group behaviour).
+
+
+---
+
+## Follow-up build from `update_tetra_architecture.md`
+
+### Completed in this increment
+
+1. **Plan saved** to `update_tetra_architecture.md`.
+2. **Language specification draft** added at `docs/SPEC.md`, including resolved
+   ambiguities:
+   - `Phase(a..b)` is half-open `[a, b)` (`Phase(0..3)` = 0,1,2); implementation
+     (`PhaseId::contains`, `phases_overlap`, transition checks) updated and
+     tested.
+   - arbitrary valid phase transitions permitted (no transition graph enforced);
+   - duplicate labeled `superpose` branches allowed, evaluated in source order;
+   - wrong-phase scalar unfold returns deterministic garbage, while wrong-phase
+     generic unfold aborts/panics.
+3. **LLVM backend extended**:
+   - generic `fold(value, Phase(n))` / `unfold(folded)` lowered via `{ T, i64 }`
+     aggregates with phase assertion on unfold;
+   - `if` expressions lowered via result alloca + branches;
+   - `args_count()` / `args_get(i)` lowered via `@main(argc, argv)` globals.
+   - Verified Rust/LLVM parity for generic fold/unfold, `if` expressions, and
+     program arguments.
+4. **Project manifest workflow**:
+   - `Tetra new <name>` and `Tetra init [name]` commands.
+   - `Tetra.toml` parser with `[package]` name/version/entry and path-traversal
+     rejection.
+   - `Tetra run`, `Tetra build`, `Tetra check` with no source argument use the
+     nearest manifest entry; `Tetra build` outputs `target/<name>`.
+   - `Tetra test` in a project without `tests/tetra` no longer falls back to the
+     compiler checkout's tests.
+5. **Repeated benchmark statistics**:
+   - Added `benchmarks/repeated_benchmark.py` (median/mean/stdev/min/max,
+     per-run summaries, metadata with compilers/CPU/memory/commit/flags).
+   - Verified with `--quick --repeats 2` (both runs 4/4 C, 4/4 Rust, 5/5 Tetra;
+     stats JSON/Markdown generated).
+6. **Conformance tests expanded**:
+   - Added `tests/tetra/generic_fold_unfold.tetra`,
+     `tests/tetra/if_expression.tetra`, `tests/tetra/program_args.tetra`.
+   - CLI validation expanded to **29 checks** (project workflow, LLVM parity for
+     generic fold/if expression/args).
+
+### Validation results after this increment
+
+- `cargo test --release --target-dir /tmp/tetra-benchmark-build/tetra_target`:
+  **194 passed, 9 failed** (same 9 pre-existing failures as baseline; +4 new
+  passing tests).
+- `Tetra test`: **12 passed, 0 failed**.
+- `tests/cli_validation.sh`: **29 passed, 0 failed**.
+- Repeated benchmark smoke run (`--quick --repeats 2`): successful; stats
+  written; no performance improvement claims.
+
+### Next implementation steps
+
+1. LLVM backend: arrays/slices/tuples, structs/enums/match, `for` loops,
+   MultiVector/HTTP or explicit backend feature gates.
+2. IR v2: SSA/CFG verifier and IR interpreter for differential testing.
+3. Front-end: module bodies, `fn@Phase`, generics/monomorphization, ownership/
+   memory model.
+4. Benchmark stats: add peak RSS/allocation measurement and CI regression
+   thresholds.
+5. Tooling: LSP/debugger, token-aware formatter, package dependencies/lockfile,
+   CI matrix and release pipeline.

@@ -1,0 +1,7 @@
+// @expect-stdout: 42
+// @expect-exit: 0
+fn main_fn() {
+    let x: u64 = 5;
+    let y = if (x > 3) 42 else 0;
+    emit_u64(y);
+}
