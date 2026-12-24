@@ -29,10 +29,15 @@ object BluetoothSetupManager {
     private var appContext: Context? = null
     private var adapterRef: android.bluetooth.BluetoothAdapter? = null
 
+    @Volatile private var running = false
+
     @Volatile
     var discoveredPeers: MutableList<String> = mutableListOf()
 
+    fun isRunning(): Boolean = running
+
     fun start(context: Context) {
+        if (running) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             WorkerRuntime.bluetoothStatus = "Bluetooth auto-setup requires Android 12+"
             return
@@ -56,6 +61,7 @@ object BluetoothSetupManager {
             return
         }
         try {
+            running = true
             appContext = context.applicationContext
             adapterRef = adapter
             val advertiser = adapter.bluetoothLeAdvertiser
@@ -64,15 +70,15 @@ object BluetoothSetupManager {
                 .setConnectable(false)
                 .setTimeout(0)
                 .build()
-            val payload = (WorkerRuntime.pairingDeviceId ?: "tetramesh").take(20).toByteArray()
+            // Legacy BLE advertisements are capped at 31 bytes; a 128-bit
+            // service UUID alone fits, so keep the packet minimal.
             val data = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
                 .addServiceUuid(ParcelUuid(SERVICE_UUID))
-                .addServiceData(ParcelUuid(SERVICE_UUID), payload)
                 .build()
             val advCb = object : AdvertiseCallback() {
                 override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-                    WorkerRuntime.bluetoothStatus = "BLE advertising active"
+                    WorkerRuntime.bluetoothStatus = "BLE presence active (data transport pending)"
                 }
 
                 override fun onStartFailure(errorCode: Int) {
@@ -93,7 +99,7 @@ object BluetoothSetupManager {
                     val name = try { device.name } catch (_: Throwable) { null } ?: device.address
                     if (!discoveredPeers.contains(name)) discoveredPeers.add(name)
                     WorkerRuntime.bluetoothStatus =
-                        "BLE advertising + scanning (${discoveredPeers.size} peer(s))"
+                        "BLE presence + scanning (${discoveredPeers.size} peer(s)) · data transport pending"
                 }
 
                 override fun onScanFailed(errorCode: Int) {
@@ -103,14 +109,16 @@ object BluetoothSetupManager {
             scanCallback = cb
             scanner?.startScan(listOf(filter), scanSettings, cb)
             if (WorkerRuntime.bluetoothStatus == "Not started") {
-                WorkerRuntime.bluetoothStatus = "BLE advertising + scanning"
+                WorkerRuntime.bluetoothStatus = "BLE presence active (data transport pending)"
             }
         } catch (e: Throwable) {
+            running = false
             WorkerRuntime.bluetoothStatus = "Bluetooth error: ${e.message}"
         }
     }
 
     fun stop() {
+        running = false
         try {
             advertiseCallback?.let { cb -> adapterRef?.bluetoothLeAdvertiser?.stopAdvertising(cb) }
         } catch (_: Throwable) {

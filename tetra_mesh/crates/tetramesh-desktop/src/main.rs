@@ -11,12 +11,18 @@
 
 #![cfg(feature = "tauri-app")]
 
-use tetramesh_desktop::tauri_commands::{commands, DesktopState};
+use tetramesh_desktop::tauri_commands::{commands, telemetry_poll_loop, DesktopState};
 
 fn main() {
+    let state = DesktopState::new();
+    let poll_state = state.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(DesktopState::new())
+        .manage(state)
+        .setup(move |_app| {
+            tauri::async_runtime::spawn(telemetry_poll_loop(poll_state));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::initialize_tetramesh,
             commands::submit_job,

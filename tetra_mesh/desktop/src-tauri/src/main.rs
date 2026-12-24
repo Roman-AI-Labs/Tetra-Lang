@@ -6,19 +6,25 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use tetramesh_desktop::tauri_commands::{commands, DesktopState};
+use tetramesh_desktop::tauri_commands::{commands, telemetry_poll_loop, DesktopState};
 use tetramesh_desktop::tray::TrayMenu;
 
 fn main() {
-    // The tray menu model is defined in pure Rust (Section 25.5); log the
-    // intended items at startup. Creating the OS-level tray is done by the
-    // Tauri shell below when the platform supports it.
+    // The optional tray menu model is defined in pure Rust (Section 25.5).
+    // Front-ends with OS tray support can render this model; the browser
+    // launcher simply ignores it without touching other tray applications.
     let tray = TrayMenu::default();
     let _tray_item_ids: Vec<&str> = tray.items.iter().map(|i| i.id.as_str()).collect();
 
+    let state = DesktopState::new();
+    let poll_state = state.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(DesktopState::new())
+        .manage(state)
+        .setup(move |_app| {
+            tauri::async_runtime::spawn(telemetry_poll_loop(poll_state));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::initialize_tetramesh,
             commands::submit_job,

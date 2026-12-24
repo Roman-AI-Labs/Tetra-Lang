@@ -473,5 +473,111 @@ the allowlist, explicit-consent and loopback-token security boundaries:
   USB during the session, so on-device verification of the final APK after the
   last UI reorder awaits reconnection.
 
+### 25.10 Multi-Endpoint Ollama Request Routing (Revision 2.21)
+
+The desktop coordinator includes an isolated, additive Ollama-compatible HTTP
+router (`crates/tetramesh-desktop/src/ollama_router.rs`) for distributing
+**complete** inference requests across multiple endpoints (for example local
+Ollama plus Ollama/llama.cpp endpoints on other PCs). It does not shard a
+model, split one inference computation, accelerate inference kernels, modify
+the system Ollama service/model files, modify TetraKernel, or enable Android
+inference; those remain outside the current protocol and approval boundary.
+
+- **Endpoint registry:** `TETRAMESH_OLLAMA_ENDPOINTS` accepts comma-separated
+  `name=url` or `url` entries (falling back to `TETRAMESH_OLLAMA_ENDPOINT` or
+  `http://127.0.0.1:11434` as `local`); duplicate URLs are ignored.
+- **Health/RTT:** `GET /api/tags` probes measure health and round-trip time,
+  cached for `TETRAMESH_OLLAMA_PROBE_TTL_MS` (default 10 s). Routing strategies
+  are `latency` (default), `round_robin`, and `ordered`.
+- **Bounded queueing and failover:** each endpoint enforces
+  `TETRAMESH_OLLAMA_MAX_CONCURRENCY` (default 1) with a bounded condvar queue
+  (`TETRAMESH_OLLAMA_QUEUE_TIMEOUT_SECS`, default 30 s). Idle healthy endpoints
+  are preferred; each endpoint is attempted at most once per request with a
+  bounded connect/attempt timeout; failed endpoints are marked unhealthy and
+  the next candidate is tried.
+- **Honest accounting:** per-endpoint attempts/successes/failures, cumulative
+  `eval_tokens` and `eval_duration_ms` come only from real attempts and Ollama
+  response metadata; `measured_tokens_per_sec` stays `null` until positive
+  measured samples exist.
+- **Launcher API/UI:** token-gated `GET /api/ollama/endpoints`,
+  `POST /api/ollama/probe`, and `POST /api/ollama/generate` (response augmented
+  with `tetramesh_route` metadata); the embedded Advanced panel shows endpoint
+  health/RTT/measured tok/s with a **Probe endpoints** action.
+- **Verification:** 10 router unit tests plus 4 existing adapter tests pass;
+  live loopback smoke test with two mock endpoints returned
+  `ROUTER_SMOKE_OK`; full workspace tests pass (see Section 45.10).
+
+### 25.11 Desktop Remote Resource Monitoring and Optional Tray (Revision 2.22)
+
+The desktop coordinator automatically monitors trusted Android workers without
+any privileged system changes (details in Section 29.6):
+
+- **Automatic discovery/telemetry:** after the existing pairing/TLS/TMP
+  handshake and capability exchange, connect sends `ResourceRequest` and stores
+  the measured `ResourceResponse`; the launcher's 2-second background loop and
+  the Tauri `telemetry_poll_loop` continue bounded updates (skipped for busy
+  channels and paused sharing). No new pairing trust path is added.
+- **Honest dashboard model:** `RemoteResourceSnapshot` now carries device name,
+  transport, online/worker status, architecture, reported logical CPUs,
+  aggregate/per-core CPU utilisation, total/available memory and utilisation,
+  current/completed jobs, worker execution time, RTT, measured throughput,
+  temperature (or `Unavailable`), battery/thermal state, and reliability.
+  `ClusterSummary` separates local logical CPUs, remote logical CPUs, total
+  reported cluster resources, connected devices, available worker capacity,
+  and active distributed jobs. Offline workers stay visible as offline cards
+  with active CPU graphs removed and historical counters preserved.
+- **UI:** the embedded launcher Simple Mode and React dashboard add the
+  **TETRAMESH REMOTE RESOURCES** panel with LOCAL RESOURCES / REMOTE RESOURCES /
+  CLUSTER SUMMARY; Advanced Resource Monitor shows the same fields. Existing
+  Simple Mode controls and panels remain.
+- **Optional tray:** `TrayStatus`/`TrayMenu::from_status` models sharing
+  enabled/paused, connected worker count, active remote jobs, connection status,
+  and Open/Pause Sharing/Resume Sharing actions. It is a pure-Rust model with no
+  new dependencies and does not create or interfere with other tray apps;
+  front-ends without OS tray support (browser launcher) ignore it.
+- **Verification:** see Section 45.11; physical SM-S901W on-device telemetry
+  remains pending until the device is reconnected.
+
+### 25.12 Distributed Execution Verification, Combined Benchmark and Dashboard Visibility (Revision 2.23)
+
+Physical validation on the connected Samsung SM-S901W (`R3CT30DW0YE`,
+Android 16, arm64-v8a) confirmed the complete coordinator → scheduler →
+mutual-TLS/TMP transport → Android worker → result verification path:
+
+- **Real execution, not simulation:** `matrix_mul` jobs dispatched over USB
+  ADB-forwarded mutual TLS completed on the Android worker; the coordinator
+  verified worker checksums and deterministic local equivalence. The worker's
+  reported completed/execution counters and the coordinator history agreed.
+- **Combined local+remote execution:** `crates/tetramesh-desktop/src/combined.rs`
+  splits `matrix_mul` by output rows (top half local, bottom half remote,
+  concurrently) and assembles the full output. The coordinator uses the
+  existing scheduler to select/account the remote worker and the existing
+  mutual-TLS `dispatch_remote_job` interface; both half checksums and the
+  assembled result are verified bit-for-bit against a full local reference.
+- **Benchmark API/UI:** `DesktopApp::run_benchmark(matrix_size, runs)` measures
+  local, remote, and combined modes with fresh deterministic per-run seeds
+  (avoiding content-addressed memo-cache hits), computes medians and speedups,
+  separates worker execution from dispatch/transfer/verification overhead, and
+  stores a `BenchmarkReport` in dashboard state. Launcher endpoints
+  `POST /api/benchmark`, `GET /api/benchmark`, and `POST /api/submit_combined`
+  expose it; Simple Mode and the React mirror show active/completed/failed
+  jobs, local/remote/distributed execution medians, speedups, overheads,
+  worker connection/resource state, checksum/match status, and timestamp.
+  Unmeasured values render as `Not measured` / `Unknown`; no synthetic values.
+- **Measured physical result (3-run median, 512×512, USB, final APK):** local
+  44.97 ms, remote wall 342.00 ms (worker exec 44.00 ms, dispatch/transfer
+  overhead 298.00 ms), combined 241.51 ms (local half 28.88 ms, remote half
+  240.13 ms, worker exec 37.00 ms, verification 2.48 ms), speedup remote
+  0.131×, combined 0.186×, remote checksum verified and combined output matched
+  local bit-for-bit. These are honest measurements: USB/TMP transfer + remote
+  execution overhead dominated, so no acceleration is claimed (Section 38.8).
+  Host load varied between validation sessions; an earlier run measured
+  178.32/781.00/461.17 ms, so absolute values are session-specific.
+- **Failure/recovery verification:** host real-TLS/mock E2E tests plus physical
+  force-stop/reconnect verified worker offline state, scheduler deregistration,
+  active graph removal, cluster total update, historical counter preservation,
+  explicit job failure, bounded telemetry timeout, thermal-capacity removal,
+  and automatic reconnection. See Sections 29.7 and 45.12.
+
 ---
 

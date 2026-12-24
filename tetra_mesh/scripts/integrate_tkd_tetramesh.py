@@ -833,6 +833,31 @@ def main() -> int:
             "PyQt boost benchmark method",
         )
 
+    # --- Revision 2.21: honest telemetry labels + simple-mode wording ---
+    if "MONITORED / TELEMETRY PROCESSES" not in text:
+        text = text.replace("INJECTED PROCESSES", "MONITORED / TELEMETRY PROCESSES")
+    if "Telemetry / monitored processes only" not in text:
+        text = replace_once(
+            text,
+            "            table_layout.addLayout(table_hdr)\n",
+            "            table_layout.addLayout(table_hdr)\n"
+            "            self.lbl_table_note = QLabel(\n"
+            "                \"Telemetry / monitored processes only — not kernel acceleration of system daemons.\"\n"
+            "            )\n"
+            "            self.lbl_table_note.setStyleSheet(\n"
+            "                \"color:#888888;font-size:8px;font-family:monospace;\"\n"
+            "            )\n"
+            "            self.lbl_table_note.setWordWrap(True)\n"
+            "            table_layout.addWidget(self.lbl_table_note)\n",
+            "PyQt telemetry table note",
+        )
+    if "WARMUP TIMING TEST" not in text:
+        text = text.replace("BOOST DESKTOP + BENCHMARK", "WARMUP TIMING TEST")
+        text = text.replace(
+            "Warming TetraKernel + running 1 MiB benchmark…",
+            "Running local warmup timing test…",
+        )
+
     if text == original:
         print("tkd already integrated (no changes)")
         return 0

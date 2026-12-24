@@ -15,7 +15,9 @@ pub struct TelemetrySample {
     pub cpu_usage_pct: f32,
     pub cpu_usage_system_pct: f32,
     pub memory_rss_bytes: u64,
+    pub memory_total_bytes: u64,
     pub memory_available_bytes: u64,
+    pub memory_usage_pct: Option<f32>,
     pub network_rx_bytes_s: f64,
     pub network_tx_bytes_s: f64,
 }
@@ -83,12 +85,21 @@ impl LocalTelemetrySampler {
         self.prev_at = Some(now);
 
         let (total_mem, available_mem) = read_meminfo().unwrap_or((0, 0));
-        let _ = total_mem;
+        let memory_usage_pct = if total_mem > 0 {
+            let available = available_mem.min(total_mem);
+            let used = total_mem.saturating_sub(available);
+            let pct = (used as f64 / total_mem as f64 * 100.0) as f32;
+            pct.is_finite().then(|| pct.clamp(0.0, 100.0))
+        } else {
+            None
+        };
         TelemetrySample {
             cpu_usage_pct: process_pct.clamp(0.0, 100.0),
             cpu_usage_system_pct: system_pct.clamp(0.0, 100.0),
             memory_rss_bytes: read_process_rss().unwrap_or(0),
+            memory_total_bytes: total_mem,
             memory_available_bytes: available_mem,
+            memory_usage_pct,
             network_rx_bytes_s: rx_rate,
             network_tx_bytes_s: tx_rate,
         }

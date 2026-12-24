@@ -87,6 +87,62 @@ assert_eq!(
 );
 ```
 
+### 38.8 Distributed Benchmark Methodology and Physical Results (Revision 2.23)
+
+`DesktopApp::run_benchmark(matrix_size, runs)` provides a reproducible
+local/remote/combined benchmark using the existing `matrix_mul` workload and
+scheduler/transport interfaces:
+
+- **Identical work and verification:** each run generates a deterministic
+  seeded `matrix_mul` input (fresh seed per run to avoid content-addressed
+  memo-cache hits). Local mode executes the full matrix locally; remote mode
+  dispatches the full matrix to a scheduler-selected Android worker through
+  mutual TLS/TMP; combined mode splits output rows evenly (local top half,
+  remote bottom half, concurrently), verifies both half checksums and
+  phase-bound handles, and compares the assembled output bit-for-bit with the
+  local full result. Every sample records whether remote checksum and combined
+  match succeeded.
+- **Measurement separation:** local and combined local-half timings use the
+  deterministic software `WorkloadExecutor` without memoisation. Remote mode
+  reports remote wall-clock time (dispatch + worker execution + result
+  transfer) separately from worker execution time (session delta) and local
+  baseline time; remote dispatch/transfer overhead is `remote_wall −
+  worker_exec`. Combined mode reports total wall, local-half execution,
+  remote-half wall/worker execution, verification time, and orchestration
+  overhead `max(0, total_wall − max(local_half, remote_half_wall))`. Medians
+  are computed over repeated runs. No values are estimated or fabricated.
+- **Physical measured results (SM-S901W over USB, 512×512, 3 runs, median,
+  final APK):**
+
+  | Metric | Measured |
+  |--------|---------:|
+  | Local execution | 44.97 ms |
+  | Remote wall | 342.00 ms |
+  | Remote worker execution | 44.00 ms |
+  | Remote dispatch/transfer overhead | 298.00 ms |
+  | Combined total wall | 241.51 ms |
+  | Combined local half execution | 28.88 ms |
+  | Combined remote half wall | 240.13 ms |
+  | Combined remote worker execution | 37.00 ms |
+  | Combined verification | 2.48 ms |
+  | Combined orchestration overhead | 1.38 ms |
+  | Remote speedup (local/remote) | 0.131× |
+  | Combined speedup (local/combined) | 0.186× |
+  | Remote checksum verified | true (all runs) |
+  | Combined matches local | true (all runs) |
+
+- **Interpretation:** for this workload/transport/device, USB/TMP serialization,
+  transfer and remote execution overhead dominated; the platform demonstrated
+  correct distributed computation and verification but **no acceleration** for
+  512×512 `matrix_mul`. Combined execution was faster than remote-only because
+  half the rows ran locally concurrently, but still slower than local-only.
+  Host load/thermal variation affects absolute timings (an earlier validation
+  run measured local/remote/combined 178.32/781.00/461.17 ms); do not compare
+  these numbers as a controlled speedup claim.
+- **Reproduction:** `scripts/validate_physical_device.py` verifies target
+  identity/package/native APK, compares telemetry with Android diagnostics,
+  runs the benchmark through the launcher, and writes a JSON report.
+
 ---
 
 ## 39. Testing Strategy

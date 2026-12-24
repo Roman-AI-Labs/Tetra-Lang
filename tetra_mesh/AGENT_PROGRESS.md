@@ -213,3 +213,31 @@ Revision 2.8 outstanding list (verbatim criteria):
 - [x] **Desktop/PyQt:** PyQt panel adds **BOOST DESKTOP + BENCHMARK** and `boost_benchmark` client method; desktop dashboard adds boost+benchmark button; QR size 420px; remote job dispatch verified `RemoteOnly` to phone worker with checksum verified.
 - [x] **Builds/tests:** Android `assembleDebug` succeeded (Gradle 8.10.2; cleared a corrupted transform-cache directory caused by an unrelated host filesystem kernel oops); `TetraMesh-debug.apk` 21 MiB rebuilt; `cargo test --workspace` all green (47 transport, 40 runtime, 46 scheduler, 40 android, 33 desktop + 3 launcher + 4 E2E, core 5, fuzz 3); clippy clean for TetraMesh crates. Architecture Revision 2.20 Section 25.9 added with backup `Tetra_Mesh__Architecture.md.backup-pre-m2.20`; `validate_architecture.py` passes.
 - [ ] Final APK UI reorder + benchmark stability changes built but not yet reinstalled/on-device retested: the Samsung device disconnected from USB (`adb devices` empty) after earlier successful on-device tests. Awaiting phone reconnection for final sideload + smoke test.
+
+## Continuation — Recovery Verification + Multi-Endpoint Ollama Routing (Revision 2.21, 2026-12-23)
+
+### Recovery context and verification
+
+- [x] Recovered project state from `docs/development_checkpoint.md`, `AGENT_PROGRESS.md`, `AGENT_BLOCKERS.md`, `AGENT_DECISIONS.md`, `docs/benchmarks.md`, `docs/ollama_integration.md`, `docs/tetra_benchmark_audit.md`, and `Tetra_Mesh__Architecture.md` (Revision 2.20 at recovery).
+- [x] Confirmed `tetra_mesh` is untracked under the parent `/home/daniel/Desktop/Code` Git repo (no separate repository history for this tree); no Git reset/rewrite/commit performed.
+- [x] Verified host-side reported functionality:
+  - Mutual TLS + TMP loopback remote dispatch via `TK_DISABLE=1 cargo run --release -p tetramesh-desktop --example remote_bench` — `matrix_mul_512` and `sha256_1mb` completed with `verified=Some(true)`; measured speedups 0.440× / 0.382× (remote loopback overhead, not a speedup claim).
+  - Remote matrix multiplication / SHA-256 / checksum verification / multi-worker scheduling covered by real-TLS E2E tests (`desktop_dispatches_matrix_mul_to_android_worker`, `desktop_dispatches_large_512_matrix_mul_to_android_worker`, `desktop_distributes_jobs_across_two_android_workers`).
+  - Physical-device status at session start: `adb devices` showed Samsung `R3CT30DW0YE` connected, ADB forwards `tcp:15555/15556` and reverse `tcp:15557` active, installed `com.romainlabs.tetramesh` 0.2.0. The device physically disconnected (`dmesg: usb 1-5: USB disconnect`; `adb devices` empty) mid-session, so fresh on-device benchmark/APK reinstall remain pending reconnection.
+- [x] No Tetra-Lang or TetraKernel source files modified; no README.md modified; no privileged/system changes.
+
+### Implemented: multi-endpoint Ollama request routing
+
+- [x] Added `crates/tetramesh-desktop/src/ollama_router.rs`:
+  - env-configured endpoint registry (`TETRAMESH_OLLAMA_ENDPOINTS`, fallback `TETRAMESH_OLLAMA_ENDPOINT`/local default, `name=url` or `url`, duplicate suppression);
+  - measured `GET /api/tags` health/RTT probes with TTL cache;
+  - deterministic `latency` (default), `round_robin`, and `ordered` routing over healthy endpoints with idle-endpoint preference;
+  - bounded per-endpoint concurrency queue (`TETRAMESH_OLLAMA_MAX_CONCURRENCY` default 1, bounded condvar wait);
+  - bounded connect/attempt timeout and failover to the next endpoint (each endpoint attempted at most once per request);
+  - honest per-endpoint accounting (`attempts`/`successes`/`failures`, cumulative `eval_tokens`/`eval_duration_ms`, computed `measured_tokens_per_sec` only when positive measured samples exist; unmeasured values stay `null`).
+- [x] Wired `tetramesh-desktop`: `DesktopState` owns a shared `OllamaRouter`; launcher adds token-gated `GET /api/ollama/endpoints`, `POST /api/ollama/probe`, and routes `POST /api/ollama/generate` (Ollama response augmented with `tetramesh_route` metadata). Embedded Advanced dashboard shows endpoint health/RTT/measured tok/s with a **Probe endpoints** button.
+- [x] Added 10 router mock-server tests (registry parse/fallback, probe RTT/unreachable, fastest routing, HTTP-error failover, timeout failover, all-failed error, round-robin rotation, per-endpoint queue serialization, no fabricated eval metadata) plus existing 4 adapter tests.
+- [x] Verified: isolated module test run **14 passed, 0 failed**; live launcher smoke with two mock endpoints returned **`ROUTER_SMOKE_OK`** (latency chose fast endpoint, RTT 81.07 ms vs 1.17 ms, measured 12.0 tok/s, stats updated); full workspace tests **271 passed, 0 failed**; TetraMesh crate clippy clean; fuzz 10,000 iterations without panic; `python3 scripts/validate_architecture.py` passes (Revision 2.21).
+- [x] Architecture updated additively: Section 25.10, ADR-OLLAMA-01, Section 45.10, Revision 2.21, header/footer revision metadata; backup `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_125855.md` (SHA-256 `46344887e1b4891a0c5da7ce090c9be2854345dc09ab017f7c69cc56d8f6a4ad`) and `docs/architecture_backups/parts_20261223_125855/`.
+- [ ] Fresh SM-S901W on-device baseline (`scripts/benchmark_suite.py --remote`) and final APK sideload/smoke remain pending physical USB reconnection.
+- Note: another agent was concurrently adding richer remote resource telemetry in transport/android/desktop during this continuation; its edits were preserved, and full workspace verification above was run after its changes compiled.

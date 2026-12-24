@@ -1,8 +1,10 @@
 package com.romainlabs.tetramesh.ui.dashboard
 
 import android.app.Application
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.romainlabs.tetramesh.BluetoothSetupManager
 import com.romainlabs.tetramesh.BoostManager
 import com.romainlabs.tetramesh.JobRequest
 import com.romainlabs.tetramesh.LaptopBoostManager
@@ -10,6 +12,8 @@ import com.romainlabs.tetramesh.PairingManager
 import com.romainlabs.tetramesh.Promise
 import com.romainlabs.tetramesh.SubmitOutcome
 import com.romainlabs.tetramesh.TetraMeshBridge
+import com.romainlabs.tetramesh.TransportController
+import com.romainlabs.tetramesh.TransportUiState
 import com.romainlabs.tetramesh.WorkerRuntime
 import com.romainlabs.tetramesh.WorkerStatus
 import kotlinx.coroutines.Dispatchers
@@ -30,17 +34,28 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(DashboardUiState())
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
+    private val transportController = TransportController(app)
 
     init {
+        transportController.start {
+            viewModelScope.launch { refreshTransportInternal() }
+        }
         refresh()
-        // Keep the connected-device banner and USB/pairing state live without
-        // requiring the user to tap Refresh.
+        // Keep transport, connection, and boost state live without requiring
+        // the user to tap Refresh.
         viewModelScope.launch {
             while (isActive) {
                 delay(2000)
                 refreshPairingInternal()
+                refreshTransportInternal()
+                refreshBoostInternal()
             }
         }
+    }
+
+    override fun onCleared() {
+        transportController.stop()
+        super.onCleared()
     }
 
     fun refresh() {
@@ -53,6 +68,161 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             refreshPairingInternal()
+            refreshTransportInternal()
+            refreshBoostInternal()
+        }
+    }
+
+    private suspend fun refreshTransportInternal() {
+        val app = getApplication<Application>()
+        val snapshot = withContext(Dispatchers.IO) {
+            val state = transportController.snapshot()
+            if (state.bluetoothEnabled && state.bluetoothPermissionGranted) {
+                if (!BluetoothSetupManager.isRunning()) {
+                    BluetoothSetupManager.start(app)
+                }
+            } else if (BluetoothSetupManager.isRunning()) {
+                BluetoothSetupManager.stop()
+            }
+            state
+        }
+        _state.update { it.copy(transport = snapshot) }
+    }
+
+    fun toggleWifi(enable: Boolean) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { transportController.toggleWifi(enable) }
+            _state.update { it.copy(transportMessage = result.message) }
+            refreshTransportInternal()
+        }
+    }
+
+    fun toggleBluetooth(enable: Boolean) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            if (!TransportController.hasBluetoothPermissions(app)) {
+                _state.update {
+                    it.copy(
+                        pendingBluetoothEnable = enable,
+                        bluetoothPermissionPending = true,
+                        transportMessage = "Allow Nearby devices to control Bluetooth",
+                    )
+                }
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) { transportController.toggleBluetooth(enable) }
+            _state.update {
+                it.copy(
+                    transportMessage = result.message,
+                    pendingBluetoothEnable = enable,
+                    bluetoothPermissionPending = result.needsBluetoothPermission,
+                )
+            }
+            refreshTransportInternal()
+        }
+    }
+
+    fun onBluetoothPermissionResult() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val pending = _state.value.pendingBluetoothEnable
+            _state.update { it.copy(bluetoothPermissionPending = false) }
+            if (TransportController.hasBluetoothPermissions(app)) {
+                toggleBluetooth(pending)
+            } else {
+                withContext(Dispatchers.IO) { transportController.openAppSettings() }
+                _state.update {
+                    it.copy(
+                        transportMessage =
+                            "Bluetooth permission denied — enable Nearby devices in app settings",
+                    )
+                }
+            }
+        }
+    }
+
+    fun openUsbSettings() {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { transportController.openUsbSettings() }
+            _state.update { it.copy(transportMessage = result.message) }
+        }
+    }
+
+    fun clearTransportMessage() {
+        _state.update { it.copy(transportMessage = null) }
+    }
+
+    fun setAutoBoostPhone(enabled: Boolean) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            _state.update { it.copy(boostBusy = true) }
+            val boost = withContext(Dispatchers.IO) { BoostManager.setAutoBoost(app, enabled) }
+            _state.update {
+                it.copy(
+                    boostState = boost,
+                    boostBusy = false,
+                    boostMessage = boost.lastSummary,
+                )
+            }
+            refreshPairingInternal()
+        }
+    }
+
+    fun onAppForeground() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val current = _state.value.boostState
+            val autoOn = current?.let { it.enabled && it.autoMode } ?: true
+            if (autoOn) {
+                _state.update { it.copy(boostBusy = true) }
+                val boost = withContext(Dispatchers.IO) { BoostManager.autoTick(app) }
+                _state.update {
+                    it.copy(
+                        boostState = boost,
+                        boostBusy = false,
+                        boostMessage = boost.lastSummary,
+                    )
+                }
+            }
+            refreshTransportInternal()
+            if (_state.value.pcAutoBoostEnabled) {
+                _state.update { it.copy(laptopBoostBusy = true) }
+                val pcResult = withContext(Dispatchers.IO) { LaptopBoostManager.autoTick(app) }
+                _state.update {
+                    it.copy(
+                        laptopBoostBusy = false,
+                        laptopBoostMessage = pcResult?.summary ?: it.laptopBoostMessage,
+                    )
+                }
+            }
+        }
+    }
+
+    fun setAutoBoostPc(enabled: Boolean) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            withContext(Dispatchers.IO) { LaptopBoostManager.setAutoEnabled(app, enabled) }
+            _state.update {
+                it.copy(
+                    pcAutoBoostEnabled = enabled,
+                    laptopBoostMessage = if (enabled) "Auto-Boost PC enabled" else "Auto-Boost PC off",
+                )
+            }
+            if (enabled) {
+                val result = withContext(Dispatchers.IO) { LaptopBoostManager.autoTick(app) }
+                if (result != null) {
+                    _state.update { it.copy(laptopBoostMessage = result.summary) }
+                }
+            }
+        }
+    }
+
+    fun setAutoFloors(batteryFloorPct: Int, memoryCeilingPct: Int) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            withContext(Dispatchers.IO) {
+                BoostManager.setAutoFloors(app, batteryFloorPct, memoryCeilingPct)
+            }
             refreshBoostInternal()
         }
     }
@@ -84,6 +254,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                 connectedPeerAlias = WorkerRuntime.connectedPeerAlias,
                 connectedPeerTransport = WorkerRuntime.connectedPeerTransport,
                 laptopReady = !WorkerRuntime.laptopControlToken.isNullOrBlank(),
+                pcAutoBoostEnabled = LaptopBoostManager.isAutoEnabled(app),
                 error = WorkerRuntime.lastPairingError,
             )
         }
@@ -103,6 +274,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                 connectedPeerAlias = snapshot.connectedPeerAlias,
                 connectedPeerTransport = snapshot.connectedPeerTransport,
                 laptopReady = snapshot.laptopReady,
+                pcAutoBoostEnabled = snapshot.pcAutoBoostEnabled,
                 pairingMessage = snapshot.error ?: it.pairingMessage,
             )
         }
@@ -225,10 +397,12 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     fun boostNow() {
         viewModelScope.launch {
             val app = getApplication<Application>()
+            _state.update { it.copy(boostBusy = true) }
             val boost = withContext(Dispatchers.IO) { BoostManager.applyBoost(app) }
             _state.update {
                 it.copy(
                     boostState = boost,
+                    boostBusy = false,
                     boostMessage = boost.lastSummary,
                 )
             }
@@ -238,10 +412,12 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     fun runBenchmark() {
         viewModelScope.launch {
             val app = getApplication<Application>()
+            _state.update { it.copy(boostBusy = true) }
             val boost = withContext(Dispatchers.IO) { BoostManager.runBenchmark(app) }
             _state.update {
                 it.copy(
                     boostState = boost,
+                    boostBusy = false,
                     boostMessage = boost.benchmarkSummary,
                 )
             }
@@ -377,12 +553,17 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Submit a job to the local worker and record the measured outcome.
-     * Operation must be one of the compiled-in allowlist (ADR-008); the native
-     * side rejects anything else.
+     * Operation must be one of the compiled-in allowlist; the native side
+     * rejects anything else. The UI accepts plain UTF-8 text and encodes it for
+     * the native JSON boundary.
      */
-    fun submitJob(operation: String, inputBase64: String) {
+    fun submitJob(operation: String, inputText: String) {
         viewModelScope.launch {
             _state.update { it.copy(lastSubmission = null, submitting = true) }
+            val inputBase64 = Base64.encodeToString(
+                inputText.toByteArray(Charsets.UTF_8),
+                Base64.NO_WRAP,
+            )
             val result = withContext(Dispatchers.IO) {
                 TetraMeshBridge.submitJob(
                     JobRequest(operation = operation, inputBase64 = inputBase64),
@@ -426,6 +607,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         val connectedPeerAlias: String?,
         val connectedPeerTransport: String?,
         val laptopReady: Boolean,
+        val pcAutoBoostEnabled: Boolean,
         val error: String?,
     )
 
@@ -460,9 +642,16 @@ data class DashboardUiState(
     val connectedPeerAlias: String? = null,
     val connectedPeerTransport: String? = null,
     val laptopReady: Boolean = false,
+    val pcAutoBoostEnabled: Boolean = true,
     val laptopBoostBusy: Boolean = false,
     val laptopBoostMessage: String? = null,
     val pairingMessage: String? = null,
+    // Simple Mode transports + Auto-Boost
+    val transport: TransportUiState = TransportUiState(),
+    val transportMessage: String? = null,
+    val bluetoothPermissionPending: Boolean = false,
+    val pendingBluetoothEnable: Boolean = true,
+    val boostBusy: Boolean = false,
     // TetraKernel boost
     val boostState: BoostManager.BoostState? = null,
     val availableApps: List<BoostManager.AppEntry> = emptyList(),
@@ -480,4 +669,21 @@ data class DashboardUiState(
             ?: connectedPeerId
     val endpoint: String
         get() = "${localIp ?: "Unknown"}:${listenerAddress?.substringAfterLast(':') ?: "15555"}"
+    val autoBoostEnabled: Boolean
+        get() = boostState?.let { it.enabled && it.autoMode } ?: true
+    val boostingLabel: String
+        get() {
+            val b = boostState
+            return if (
+                boostBusy ||
+                (autoBoostEnabled && b != null && b.kernelReady && !b.killSwitch && b.pausedReason == null)
+            ) "Boosting" else "Idle"
+        }
+    val shizukuBadge: String
+        get() = when (status?.shizukuMode) {
+            "standard", "advanced" -> "Shizuku active"
+            else -> "Local mode"
+        }
+    val benchmarkSlower: Boolean
+        get() = boostState?.benchmarkSpeedup?.let { it < 1.0 } == true
 }

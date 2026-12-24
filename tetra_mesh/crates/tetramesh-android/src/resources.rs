@@ -66,6 +66,20 @@ pub struct ResourceReading {
     pub memory_used_ratio: f32,
     /// Shizuku mode, so the policy knows which thermal signal to trust.
     pub shizuku_mode: ShizukuMode,
+    /// Device temperature in degrees Celsius when the public Android battery
+    /// broadcast supplies it; `None` when unavailable (never fabricated).
+    #[serde(default)]
+    pub temperature_c: Option<f32>,
+    /// Cumulative bytes received across network interfaces from Android
+    /// `TrafficStats` (permission-free public API). Optional and
+    /// backward-compatible; used as a fallback when `/proc/net/dev` is
+    /// restricted by SELinux. The native side converts deltas to rates.
+    #[serde(default)]
+    pub network_rx_bytes_total: Option<u64>,
+    /// Cumulative bytes transmitted across network interfaces from Android
+    /// `TrafficStats`. Optional; `None` when unavailable.
+    #[serde(default)]
+    pub network_tx_bytes_total: Option<u64>,
 }
 
 /// Whether a job is CPU-bound or lightweight (Section 22.3 row 3).
@@ -91,6 +105,9 @@ pub enum ResourceVerdict {
     Healthy,
     /// Battery saver active: deprioritise remote jobs, keep local ones (22.3).
     Degraded { reason: String },
+    /// Reject this specific job (e.g. CPU-bound work under thermal or memory
+    /// pressure) while lightweight work may still be admitted.
+    Rejected { reason: String },
     /// Suspend: reject incoming jobs and cancel queued jobs (22.3).
     Suspend { reason: String },
 }
@@ -108,9 +125,9 @@ impl ResourceVerdict {
     pub fn reason(&self) -> Option<&str> {
         match self {
             ResourceVerdict::Healthy => None,
-            ResourceVerdict::Degraded { reason } | ResourceVerdict::Suspend { reason } => {
-                Some(reason)
-            }
+            ResourceVerdict::Degraded { reason }
+            | ResourceVerdict::Rejected { reason }
+            | ResourceVerdict::Suspend { reason } => Some(reason),
         }
     }
 }
@@ -163,7 +180,7 @@ impl AndroidResourceGuards {
         if thermal_throttled {
             // Reject CPU-bound jobs, accept lightweight ones (Section 22.3).
             if weight == JobWeight::CpuBound {
-                return ResourceVerdict::Degraded {
+                return ResourceVerdict::Rejected {
                     reason: "Thermal throttling: CPU-bound job rejected".into(),
                 };
             }
@@ -174,7 +191,7 @@ impl AndroidResourceGuards {
         if reading.memory_used_ratio > self.memory_pressure_threshold
             && weight == JobWeight::CpuBound
         {
-            return ResourceVerdict::Degraded {
+            return ResourceVerdict::Rejected {
                 reason: "Memory pressure: CPU-bound job rejected".into(),
             };
         }
@@ -212,6 +229,9 @@ mod tests {
             thermal_headroom: None,
             memory_used_ratio: mem,
             shizuku_mode: ShizukuMode::Standard,
+            temperature_c: None,
+            network_rx_bytes_total: None,
+            network_tx_bytes_total: None,
         }
     }
 
@@ -283,10 +303,9 @@ mod tests {
         let g = AndroidResourceGuards::default();
         let mut r = reading(80, 0.4, false);
         r.thermal_headroom = Some(0.2); // below 0.3 suspend threshold
-        assert!(matches!(
-            g.admit_job(&r, JobWeight::CpuBound),
-            ResourceVerdict::Degraded { .. }
-        ));
+        let verdict = g.admit_job(&r, JobWeight::CpuBound);
+        assert!(matches!(verdict, ResourceVerdict::Rejected { .. }));
+        assert!(!verdict.accepts_jobs());
         // Lightweight job still accepted under thermal pressure.
         assert_eq!(g.admit_job(&r, JobWeight::Lightweight), ResourceVerdict::Healthy);
     }
@@ -297,10 +316,9 @@ mod tests {
         let mut r = reading(80, 0.4, false);
         r.shizuku_mode = ShizukuMode::Unavailable;
         r.thermal_state = ThermalState::Throttling;
-        assert!(matches!(
-            g.admit_job(&r, JobWeight::CpuBound),
-            ResourceVerdict::Degraded { .. }
-        ));
+        let verdict = g.admit_job(&r, JobWeight::CpuBound);
+        assert!(matches!(verdict, ResourceVerdict::Rejected { .. }));
+        assert!(!verdict.accepts_jobs());
     }
 
     #[test]
@@ -315,10 +333,9 @@ mod tests {
     fn memory_pressure_rejects_cpu_bound() {
         let g = AndroidResourceGuards::default();
         let r = reading(80, 0.90, false); // above 0.85, below 0.95
-        assert!(matches!(
-            g.admit_job(&r, JobWeight::CpuBound),
-            ResourceVerdict::Degraded { .. }
-        ));
+        let verdict = g.admit_job(&r, JobWeight::CpuBound);
+        assert!(matches!(verdict, ResourceVerdict::Rejected { .. }));
+        assert!(!verdict.accepts_jobs());
         assert_eq!(g.admit_job(&r, JobWeight::Lightweight), ResourceVerdict::Healthy);
     }
 }

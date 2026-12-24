@@ -100,31 +100,61 @@ export interface LocalResourceSnapshot {
   cpu_usage_system_pct: number;
   memory_rss_bytes: number;
   memory_available_bytes: number;
+  memory_total_bytes: number | null;
+  memory_usage_pct: number | null;
   active_jobs: number;
   queued_jobs: number;
   network_rx_bytes_s: number;
   network_tx_bytes_s: number;
   uptime_ms: number;
+  logical_cpus: number;
 }
 
 export interface RemoteResourceSnapshot {
   device_id: string;
   device_id_short: string;
+  device_name: string;
+  transport: string | null;
+  online: boolean;
+  worker_status: string;
   timestamp: string;
+  arch: string | null;
+  cpu_usage_pct: number | null;
+  per_core_cpu_usage_pct: number[];
   cpu_available_pct: number | null;
-  memory_available_bytes: number;
+  memory_total_bytes: number | null;
+  memory_available_bytes: number | null;
+  memory_usage_pct: number | null;
   cpu_cores: number | null;
   active_jobs: number;
+  completed_jobs: number;
+  worker_execution_time_ms: number;
   battery_pct?: number;
   thermal_state: ThermalState;
+  temperature_c: number | null;
+  network_rx_bytes_s: number | null;
+  network_tx_bytes_s: number | null;
   network_latency_ms: number;
   network_throughput_bytes_s: number | null;
   worker_reliability: number;
 }
 
+export interface ClusterSummary {
+  local_logical_cpus: number;
+  remote_logical_cpus: number | null;
+  total_reported_cluster_cpus: number | null;
+  connected_remote_devices: number;
+  available_worker_capacity: number;
+  active_distributed_jobs: number;
+  local_memory_available_bytes: number | null;
+  remote_memory_available_bytes: number | null;
+  total_reported_cluster_memory_bytes: number | null;
+}
+
 export interface ResourceMonitorState {
   local: LocalResourceSnapshot;
   remotes: RemoteResourceSnapshot[];
+  cluster: ClusterSummary;
   /** Hex-enumerated CPU core slots (Section 29.5). */
   cpu_core_slots: boolean[];
   job_slots: boolean[];
@@ -269,7 +299,78 @@ export interface TetrakernelStatus {
   kill_switch_active: boolean;
 }
 
+export interface SimplePhoneLink {
+  device_id: string;
+  device_id_short: string;
+  device_name: string;
+  transport: string | null;
+  status: string;
+  trusted: boolean;
+  rtt_ms: number | null;
+}
+
+export interface SimpleModeState {
+  auto_boost_share: boolean;
+  sharing_paused: boolean;
+  status_line: string;
+  phone: SimplePhoneLink | null;
+  total_cores: number | null;
+  total_memory_bytes: number | null;
+  warmup_summary: string | null;
+  warmup_ratio: number | null;
+  online_workers: number;
+}
+
+export interface BenchmarkSample {
+  run: number;
+  local_ms: number;
+  remote_wall_ms: number;
+  remote_worker_exec_ms: number;
+  remote_local_baseline_ms: number;
+  remote_submit_wall_ms: number;
+  remote_checksum_verified: boolean;
+  combined_total_ms: number;
+  combined_local_half_exec_ms: number;
+  combined_remote_wall_ms: number;
+  combined_remote_worker_exec_ms: number;
+  combined_verification_ms: number;
+  combined_matches_local: boolean;
+}
+
+export interface BenchmarkReport {
+  timestamp: string | null;
+  workload: string | null;
+  matrix_size: number | null;
+  runs: number | null;
+  local_median_ms: number | null;
+  remote_median_ms: number | null;
+  combined_median_ms: number | null;
+  remote_worker_exec_median_ms: number | null;
+  remote_local_baseline_median_ms: number | null;
+  remote_dispatch_transfer_overhead_median_ms: number | null;
+  combined_local_half_median_ms: number | null;
+  combined_remote_wall_median_ms: number | null;
+  combined_remote_worker_exec_median_ms: number | null;
+  combined_verification_median_ms: number | null;
+  combined_orchestration_overhead_median_ms: number | null;
+  speedup_remote: number | null;
+  speedup_combined: number | null;
+  remote_checksum_verified: boolean | null;
+  combined_matches_local: boolean | null;
+  worker_device_id: string | null;
+  worker_device_name: string | null;
+  transport: string | null;
+  telemetry_cpu_pct: number | null;
+  telemetry_memory_usage_pct: number | null;
+  telemetry_temperature_c: number | null;
+  telemetry_battery_pct: number | null;
+  telemetry_thermal_state: ThermalState | null;
+  samples: BenchmarkSample[];
+  notes: string[];
+}
+
 export interface DashboardState {
+  simple: SimpleModeState;
   session: SessionStats;
   phase: PhaseExplorerState;
   resources: ResourceMonitorState;
@@ -278,6 +379,7 @@ export interface DashboardState {
   transport: AdaptiveTransportState;
   topology: TopologyState;
   tetrakernel: TetrakernelStatus;
+  benchmark: BenchmarkReport;
   recovery_history: RecoveryHistoryEntry[];
   snapshot_seq: number;
   generated_at: string;

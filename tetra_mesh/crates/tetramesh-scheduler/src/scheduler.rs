@@ -345,6 +345,37 @@ impl PhaseLinkScheduler {
             .record_local(operation, wall_ms);
     }
 
+    /// Record a measured control-plane RTT for a worker (used by the cost
+    /// model so Auto routing accounts for real link latency).
+    pub async fn set_worker_latency(&self, worker_id: &DeviceId, rtt_ms: f64) {
+        let mut workers = self.workers.lock().await;
+        workers.set_measured_rtt(worker_id, rtt_ms);
+    }
+
+    /// Feed live worker telemetry into the scheduler's capability snapshot so
+    /// thermal/battery/memory admission checks reflect current measurements.
+    pub async fn update_worker_telemetry(
+        &self,
+        worker_id: &DeviceId,
+        memory_available_bytes: Option<u64>,
+        battery_pct: Option<u8>,
+        thermal_state: Option<ThermalState>,
+    ) {
+        let updated = {
+            let mut workers = self.workers.lock().await;
+            workers.update_runtime_telemetry(
+                worker_id,
+                memory_available_bytes,
+                battery_pct,
+                thermal_state,
+            )
+        };
+        if let Some(caps) = updated {
+            let mut broker = self.capability_broker.lock().await;
+            broker.cache_capabilities(worker_id.clone(), caps);
+        }
+    }
+
     /// Record a measured remote execution outcome and update the worker's
     /// reliability score. Failed jobs update reliability but not the timing EMA.
     pub async fn record_remote_outcome(
@@ -888,7 +919,7 @@ impl PhaseLinkScheduler {
             remote_battery_pct: caps.battery_pct,
             remote_thermal_state: caps.thermal_state.clone(),
             remote_worker_reliability: worker.reliability_score,
-            network_latency_ms: DEFAULT_LATENCY_MS,
+            network_latency_ms: worker.measured_rtt_ms.unwrap_or(DEFAULT_LATENCY_MS),
             transfer_throughput_bytes_s: DEFAULT_TRANSFER_THROUGHPUT_BYTES_S,
             estimated_local_execution_ms: est_local,
             estimated_remote_execution_ms: est_remote,

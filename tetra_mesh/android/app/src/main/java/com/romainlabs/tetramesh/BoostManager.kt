@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import io.tetrakernel.NativeBridge
 
@@ -40,6 +41,9 @@ object BoostManager {
         val benchmarkAfterMs: Double?,
         val benchmarkSpeedup: Double?,
         val benchmarkSummary: String,
+        val autoBatteryFloorPct: Int,
+        val autoMemoryCeilingPct: Int,
+        val pausedReason: String?,
     )
 
     private const val PREFS = "tetramesh_boost"
@@ -47,6 +51,10 @@ object BoostManager {
     private const val KEY_AUTO = "auto_mode"
     private const val KEY_SELECTED = "selected_packages"
     private const val KEY_PROFILES = "selected_profiles"
+    private const val KEY_BATTERY_FLOOR = "auto_battery_floor"
+    private const val KEY_MEMORY_CEILING = "auto_memory_ceiling"
+    const val DEFAULT_BATTERY_FLOOR_PCT = 15
+    const val DEFAULT_MEMORY_CEILING_PCT = 85
 
     private val PROFILES = listOf(
         ProfileEntry(
@@ -82,6 +90,7 @@ object BoostManager {
     @Volatile private var benchmarkAfterMs: Double? = null
     @Volatile private var benchmarkSpeedup: Double? = null
     @Volatile private var benchmarkSummary = "Not run yet"
+    @Volatile private var pausedReason: String? = null
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -135,6 +144,9 @@ object BoostManager {
             benchmarkAfterMs = benchmarkAfterMs,
             benchmarkSpeedup = benchmarkSpeedup,
             benchmarkSummary = benchmarkSummary,
+            autoBatteryFloorPct = p.getInt(KEY_BATTERY_FLOOR, DEFAULT_BATTERY_FLOOR_PCT),
+            autoMemoryCeilingPct = p.getInt(KEY_MEMORY_CEILING, DEFAULT_MEMORY_CEILING_PCT),
+            pausedReason = pausedReason,
         )
     }
 
@@ -144,6 +156,63 @@ object BoostManager {
 
     fun setAutoMode(ctx: Context, auto: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_AUTO, auto).apply()
+    }
+
+    /** One-tap Simple Mode switch: controls both enable + Autopilot. */
+    fun setAutoBoost(ctx: Context, enabled: Boolean): BoostState {
+        prefs(ctx).edit()
+            .putBoolean(KEY_ENABLED, enabled)
+            .putBoolean(KEY_AUTO, enabled)
+            .apply()
+        if (!enabled) {
+            pausedReason = null
+            lastSummary = "Auto-Boost off"
+            return state(ctx)
+        }
+        return applyBoost(ctx)
+    }
+
+    /** Auto-Boost pause floors (native job guards still enforce their own limits). */
+    fun setAutoFloors(ctx: Context, batteryFloorPct: Int, memoryCeilingPct: Int) {
+        val battery = batteryFloorPct.coerceIn(5, 50)
+        val memory = memoryCeilingPct.coerceIn(50, 95)
+        prefs(ctx).edit()
+            .putInt(KEY_BATTERY_FLOOR, battery)
+            .putInt(KEY_MEMORY_CEILING, memory)
+            .apply()
+    }
+
+    private fun readBatteryPct(ctx: Context): Int {
+        return try {
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            pct.coerceIn(-1, 100)
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun isCharging(ctx: Context): Boolean {
+        return try {
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val status = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS) ?: -1
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun memoryUsedRatio(ctx: Context): Float {
+        return try {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            if (info.totalMem <= 0L) 0f
+            else ((info.totalMem - info.availMem).toFloat() / info.totalMem.toFloat()).coerceIn(0f, 1f)
+        } catch (_: Throwable) {
+            0f
+        }
     }
 
     fun setSelectedPackages(ctx: Context, packages: Set<String>) {
@@ -171,17 +240,35 @@ object BoostManager {
     fun applyBoost(ctx: Context): BoostState {
         val current = state(ctx)
         if (!current.enabled) {
+            pausedReason = null
             lastSummary = "Boost disabled"
             return state(ctx)
         }
         if (!current.kernelReady) {
+            pausedReason = null
             lastSummary = "TetraKernel unavailable — pure Rust fallback"
             return state(ctx)
         }
         if (current.killSwitch) {
+            pausedReason = null
             lastSummary = "TetraKernel kill-switch active"
             return state(ctx)
         }
+        // Honest Auto-Boost floors: pause warmup when the phone is hot/low on
+        // battery/memory. These are separate from the native job-guard floors.
+        val battery = readBatteryPct(ctx)
+        if (!isCharging(ctx) && battery >= 0 && battery < current.autoBatteryFloorPct) {
+            pausedReason = "Auto-Boost paused: battery $battery% below floor ${current.autoBatteryFloorPct}%"
+            lastSummary = pausedReason ?: "Auto-Boost paused"
+            return state(ctx)
+        }
+        val memPct = (memoryUsedRatio(ctx) * 100f).toInt()
+        if (memPct > current.autoMemoryCeilingPct) {
+            pausedReason = "Auto-Boost paused: memory ${memPct}% above ceiling ${current.autoMemoryCeilingPct}%"
+            lastSummary = pausedReason ?: "Auto-Boost paused"
+            return state(ctx)
+        }
+        pausedReason = null
         try {
             NativeBridge.tkInit()
             val ns = NativeBridge.tkBenchmarkArena(512)
@@ -251,12 +338,13 @@ object BoostManager {
             benchmarkAfterMs = afterMs
             benchmarkSpeedup = speedup
             val speedTxt = speedup?.let { "%.2fx".format(it) } ?: "—"
-            benchmarkSummary = "Before %.2f ms → After %.2f ms · %s · %,d arena ops".format(
-                beforeMs,
-                afterMs,
-                speedTxt,
-                ops,
-            )
+            val slowerNote = if (speedup != null && speedup < 1.0) {
+                " · slower run — not a speedup"
+            } else {
+                ""
+            }
+            benchmarkSummary = ("Warmup / transform timing: %.2f ms → %.2f ms · %s · %,d arena ops%s")
+                .format(beforeMs, afterMs, speedTxt, ops, slowerNote)
             state(ctx)
         } catch (e: Throwable) {
             benchmarkSummary = "Benchmark error: ${e.message}"

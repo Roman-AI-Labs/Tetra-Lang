@@ -3983,6 +3983,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

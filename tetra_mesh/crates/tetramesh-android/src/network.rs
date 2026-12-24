@@ -7,7 +7,7 @@
 //! before any TMP message is processed.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -30,6 +30,7 @@ pub struct WorkerServer {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    connections: Arc<StdMutex<Vec<JoinHandle<()>>>>,
 }
 
 impl WorkerServer {
@@ -39,6 +40,8 @@ impl WorkerServer {
     }
 
     /// Stop accepting new connections and wait for the accept loop to finish.
+    /// Active worker connections are aborted so a shutdown worker is
+    /// indistinguishable from a disappeared device to the coordinator.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -46,6 +49,17 @@ impl WorkerServer {
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
+        abort_connections(&self.connections);
+    }
+}
+
+fn abort_connections(connections: &Arc<StdMutex<Vec<JoinHandle<()>>>>) {
+    let handles: Vec<JoinHandle<()>> = connections
+        .lock()
+        .map(|mut guard| guard.drain(..).collect())
+        .unwrap_or_default();
+    for handle in handles {
+        handle.abort();
     }
 }
 
@@ -54,6 +68,7 @@ impl Drop for WorkerServer {
         if let Some(join) = self.join.take() {
             join.abort();
         }
+        abort_connections(&self.connections);
     }
 }
 
@@ -74,6 +89,8 @@ pub async fn start_worker_server(
     let _ = app.tls_config().await?;
     let (local_id, session_id) = app.session_identity().await;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let connections: Arc<StdMutex<Vec<JoinHandle<()>>>> = Arc::new(StdMutex::new(Vec::new()));
+    let connections_accept = connections.clone();
 
     let join = tokio::spawn(async move {
         loop {
@@ -85,7 +102,7 @@ pub async fn start_worker_server(
                             let app = app.clone();
                             let local_id = local_id.clone();
                             let session_id = session_id.clone();
-                            tokio::spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 // Build the TLS config per connection so newly
                                 // paired peers are trusted without a restart.
                                 let Ok(config) = app.tls_config().await else {
@@ -102,6 +119,10 @@ pub async fn start_worker_server(
                                     let _ = handle_connection(&app, &mut chan).await;
                                 }
                             });
+                            if let Ok(mut guard) = connections_accept.lock() {
+                                guard.retain(|h| !h.is_finished());
+                                guard.push(handle);
+                            }
                         }
                         Err(_) => {
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -116,6 +137,7 @@ pub async fn start_worker_server(
         addr,
         shutdown: Some(shutdown_tx),
         join: Some(join),
+        connections,
     })
 }
 

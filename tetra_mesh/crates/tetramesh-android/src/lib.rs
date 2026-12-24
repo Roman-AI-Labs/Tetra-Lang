@@ -18,12 +18,14 @@
 //! - [`shizuku`]   — the optional Shizuku PermissionBridge integration
 //!   (Sections 15-19).
 //! - [`resources`] — Android resource protection guards (Section 22).
+//! - [`telemetry`] — permission-free CPU/memory/network/temperature sampling.
 
 pub mod app;
 pub mod jni_bridge;
 pub mod network;
 pub mod resources;
 pub mod shizuku;
+pub mod telemetry;
 
 pub use app::{
     AndroidConfig, AndroidWorkerApp, JobExecutionResult, SubmitOutcome, WorkerStatus,

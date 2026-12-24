@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::DesktopApp;
 use crate::dashboard::{DashboardError, DashboardState, JobSubmissionForm};
+use crate::ollama_router::OllamaRouter;
 
 /// Desktop configuration consumed by `initialize_tetramesh` (Section 24.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +27,9 @@ pub struct TetraMeshConfig {
     /// Advertised device name (shown to peers).
     #[serde(default)]
     pub device_name: Option<String>,
+    /// Optional path for persisted trusted-peer pairing history.
+    #[serde(default)]
+    pub state_path: Option<String>,
 }
 
 impl Default for TetraMeshConfig {
@@ -33,6 +37,7 @@ impl Default for TetraMeshConfig {
         Self {
             device_id: uuid::Uuid::new_v4().to_string(),
             device_name: None,
+            state_path: None,
         }
     }
 }
@@ -50,6 +55,7 @@ pub struct InitializeResponse {
 #[derive(Clone)]
 pub struct DesktopState {
     app: Arc<tokio::sync::Mutex<Option<Arc<DesktopApp>>>>,
+    ollama_router: Arc<OllamaRouter>,
 }
 
 impl Default for DesktopState {
@@ -63,7 +69,13 @@ impl DesktopState {
     pub fn new() -> Self {
         Self {
             app: Arc::new(tokio::sync::Mutex::new(None)),
+            ollama_router: Arc::new(OllamaRouter::from_env()),
         }
+    }
+
+    /// Shared multi-endpoint Ollama router (endpoint registry + measured stats).
+    pub fn ollama_router(&self) -> Arc<OllamaRouter> {
+        self.ollama_router.clone()
     }
 
     /// Access the running backend, or an error if not yet initialised.
@@ -92,11 +104,15 @@ pub async fn initialize_tetramesh_impl(
         .device_name
         .clone()
         .unwrap_or_else(|| cfg.device_id.clone());
-    let app = DesktopApp::initialize_with_name(
+    let app = DesktopApp::initialize_with_storage(
         tetramesh_core::DeviceId(cfg.device_id.clone()),
         device_name,
+        cfg.state_path.map(std::path::PathBuf::from),
     )
     .map_err(|e| e.to_string())?;
+    // Simple Mode: Auto-Boost & Share is ON by default, so warm TetraKernel
+    // once at startup. This is a local warmup/transform timing only.
+    let _ = app.run_desktop_warmup().await;
     state.set_app(app).await;
     let response = InitializeResponse {
         session_id: uuid::Uuid::new_v4().to_string(),
@@ -182,6 +198,49 @@ pub async fn revoke_device_impl(state: &DesktopState, device_id: &str) -> Result
     app.revoke_device(&tetramesh_core::DeviceId(device_id.to_string()))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Master Simple Mode "Auto-Boost & Share" / "Pause Sharing" kill-switch.
+pub async fn set_sharing_enabled_impl(
+    state: &DesktopState,
+    enabled: bool,
+) -> Result<String, String> {
+    let app = state.app().await.map_err(|e| e.to_string())?;
+    app.set_sharing_enabled(enabled).await;
+    Ok(serde_json::json!({
+        "enabled": enabled,
+        "status_line": if enabled { "Sharing automatically" } else { "Paused" }
+    })
+    .to_string())
+}
+
+/// Run desktop warmup + connected phone warmup ("Boost Both").
+pub async fn boost_both_impl(state: &DesktopState) -> Result<String, String> {
+    let app = state.app().await.map_err(|e| e.to_string())?;
+    let result = app.boost_both().await;
+    Ok(result.to_string())
+}
+
+/// Bounded background telemetry loop for desktop shells (Tauri). Polls each
+/// connected worker on the documented 2s cadence; the backend skips paused
+/// sharing and busy channels.
+pub async fn telemetry_poll_loop(state: DesktopState) {
+    let interval = std::time::Duration::from_millis(
+        crate::remote_telemetry::REMOTE_TELEMETRY_INTERVAL_MS,
+    );
+    loop {
+        tokio::time::sleep(interval).await;
+        if let Ok(app) = state.app().await {
+            let _ = app.poll_remote_telemetry().await;
+        }
+    }
+}
+
+/// Reconnect trusted paired peers with known endpoints (no manual QR/key).
+pub async fn reconnect_trusted_impl(state: &DesktopState) -> Result<String, String> {
+    let app = state.app().await.map_err(|e| e.to_string())?;
+    let count = app.reconnect_trusted_peers().await;
+    Ok(serde_json::json!({ "reconnected": count }).to_string())
 }
 
 /// Connect to a paired worker over mutual TLS + TMP and register it with the
@@ -272,6 +331,24 @@ pub mod commands {
         device_id: String,
     ) -> Result<bool, String> {
         revoke_device_impl(state.inner(), &device_id).await
+    }
+
+    #[tauri::command]
+    pub async fn set_sharing_enabled(
+        state: State<'_, DesktopState>,
+        enabled: bool,
+    ) -> Result<String, String> {
+        set_sharing_enabled_impl(state.inner(), enabled).await
+    }
+
+    #[tauri::command]
+    pub async fn boost_both(state: State<'_, DesktopState>) -> Result<String, String> {
+        boost_both_impl(state.inner()).await
+    }
+
+    #[tauri::command]
+    pub async fn reconnect_trusted(state: State<'_, DesktopState>) -> Result<String, String> {
+        reconnect_trusted_impl(state.inner()).await
     }
 }
 

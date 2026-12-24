@@ -244,6 +244,147 @@ Job Slots: [J1][J2][  ][  ]  2/4 slots used
 
 This prevents the user from being misled about resource fragmentation.
 
+### 29.6 Remote Resource Monitoring (Revision 2.22)
+
+TetraMesh exposes honest, user-space remote resource monitoring when a trusted
+Android worker connects. Remote Android logical CPUs are **not** local Linux
+CPUs: the implementation does not modify the Linux kernel, `/proc/cpuinfo`, CPU
+hotplug configuration, or attempt to make remote processors appear as local
+scheduler-managed cores. Local CPU slots remain local-only; remote CPUs are
+reported separately by the worker and clearly labelled as remote.
+
+**Telemetry protocol (TMP Sections 14.3/14.4):** the existing
+`ResourceRequest {}` / `ResourceResponse { metrics: ResourceMetrics }` exchange
+is used over the mutually-authenticated TLS TMP channel. `ResourceMetrics`
+carries optional fields, all with `#[serde(default)]` so older peers still
+decode: `cpu_usage_pct`, `per_core_cpu_usage_pct`, `memory_total_bytes`,
+`memory_available_bytes`, `memory_usage_pct`, `network_rx_bytes_s`,
+`network_tx_bytes_s`, `battery_pct`, `thermal_state`, `temperature_c`,
+`active_jobs`, `completed_jobs`, `failed_jobs`, and `execution_time_ms`.
+Missing fields decode as `None`/empty and remain unknown; no telemetry value is
+fabricated. The coordinator sanitises every response before display: non-finite
+values are discarded, percentages are clamped to 0–100, per-core lists are
+bounded to 256 entries, memory availability is reconciled against the reported
+total (derived utilisation wins when both total and available are present),
+rates must be finite and non-negative, battery is bounded to 0–100, and
+temperatures must be finite within −40..150 °C.
+
+**CPU utilisation calculation:** the Android worker samples `/proc/stat`
+(no root, no Shizuku, no extra permission). Each CPU line sums the first eight
+numeric fields (`user..steal`); idle is `idle + iowait`. Utilisation between two
+samples is `(Δtotal − Δidle) / Δtotal × 100`, clamped to 0–100. The first sample
+establishes a baseline and reports `None`; per-core utilisation is reported
+only when per-core lines exist and the core count is unchanged between samples.
+If `/proc/stat` is restricted, aggregate/per-core values stay `None`/empty and
+the UI displays aggregate honestly (or `Unknown` when unavailable) rather than
+inventing per-core readings. Memory comes from `/proc/meminfo` (`MemTotal`,
+`MemAvailable`; utilisation = `(total − available) / total × 100`), network
+rates from `/proc/net/dev` deltas, and temperature from a readable
+`/sys/class/thermal/thermal_zone*/temp` sensor or the public Android
+`ACTION_BATTERY_CHANGED` battery-temperature broadcast. Unavailable
+temperature renders as `Unavailable`.
+
+**Sampling interval and lifecycle:** after the capability exchange, connect
+automatically requests an initial `ResourceResponse`. The desktop launcher and
+Tauri shell then poll each connected worker on a bounded 2-second cadence
+(`REMOTE_TELEMETRY_INTERVAL_MS = 2000`) with a 1.5-second per-request timeout.
+Polling skips a worker whose TMP channel is busy with a job (avoiding racing the
+job result) and skips all polling while sharing is paused to avoid unnecessary
+radio/battery wakeups. On transport failure or explicit disconnect the worker
+is marked `offline`, deregistered from the scheduler, active CPU graphs are
+removed (`cpu_usage_pct`/`per_core_cpu_usage_pct` cleared), historical counters
+and last memory/sample metadata are preserved, and cluster totals are
+recomputed from online workers only. A trusted reconnect restores `online`
+status and preserves historical completed-job/execution counters.
+
+**UI integration:** the existing Simple Mode desktop interface (embedded
+launcher UI and React mirror) adds a section named **TETRAMESH REMOTE
+RESOURCES** with three clearly separated columns: **LOCAL RESOURCES** (local
+logical CPUs, process/system CPU, local memory), **REMOTE RESOURCES** (per
+device: connected name/id, transport, worker status, architecture, reported
+logical CPU count, aggregate and per-core CPU utilisation, available/total
+memory, memory utilisation, current remote jobs, completed jobs, worker
+execution time, transport RTT, measured throughput, temperature when available,
+battery/thermal state), and **CLUSTER SUMMARY** (local logical CPUs, connected
+remote logical CPUs, total reported cluster resources, connected remote devices,
+available worker capacity, active distributed jobs). Offline devices retain
+their historical card without active utilisation graphs. Existing controls and
+Simple Mode are preserved. The optional tray model (`tray.rs`) exposes sharing
+enabled/paused, connected worker count, active remote jobs, connection status,
+and Open/Pause/Resume quick actions without touching other tray applications.
+
+**Security considerations:** telemetry is only requested over the existing
+mutually-authenticated TLS 1.3 TMP session to a pinned trusted worker; no
+pairing/trust check is bypassed and unknown/unpaired devices remain rejected.
+Sampling uses unprivileged read-only sources, requests no new Android
+permissions, and does not require root or Shizuku. Telemetry remains on the
+local coordinator and is not forwarded to any cloud service; the launcher's
+loopback-only bind and per-launch token are unchanged.
+
+**Android limitations:** Android/SELinux may restrict `/proc/stat`,
+`/proc/net/dev` or sysfs thermal zones on some devices/versions. The worker
+reports missing values honestly (per-core unavailable, temperature
+`Unavailable`, aggregate `Unknown` if unreadable) rather than fabricating data.
+There is no per-app CPU breakdown or native Linux-style CPU hotplug visibility.
+
+**Tests:** coordinator sanitisation/parsing/bounds tests in
+`crates/tetramesh-desktop/src/remote_telemetry.rs`; Android procfs/memory/network/
+temperature parser and sampler tests in
+`crates/tetramesh-android/src/telemetry.rs`; real mutual-TLS end-to-end tests
+cover trusted connection telemetry, unknown worker rejection, disconnection,
+reconnection, missing/invalid bounds, multiple workers, sharing paused/resumed,
+and worker disappearance during an active job. Host verification at Revision
+2.22: `cargo test --workspace` — **271 passed, 0 failed**; Clippy clean for
+TetraMesh crates; release workspace build passed; embedded UI DOM smoke passed.
+Physical SM-S901W on-device telemetry verification remains pending because no
+Android device was attached to ADB during this revision.
+
+### 29.7 Android Restricted-Procfs Fallbacks and Physical Telemetry Validation (Revision 2.23)
+
+Physical testing on Android 16 (SM-S901W, SDK 36) showed SELinux denies
+`/proc/stat` and `/proc/net/dev` to untrusted apps (`cat: Permission denied`
+under the app UID), while `/proc/meminfo`, `/sys/devices/system/cpu/online`,
+`/sys/devices/system/cpu/cpu*/cpuidle/state*/time`, thermal sysfs, and the
+public Android APIs remain readable. Honest permission-free fallbacks were
+added without root/Shizuku/new permissions:
+
+- **CPU aggregate/per-core:** when `/proc/stat` is unreadable, the worker reads
+  cumulative per-CPU cpuidle idle microseconds from sysfs and computes
+  `busy_pct = clamp(100 × (1 − Δidle_us / elapsed_us), 0, 100)` per core and
+  the mean for aggregate. First sample is a baseline (`None`/empty); counter
+  anomalies clamp to 0–100. This is an approximation of OS idle residency and
+  can differ from `/proc/stat` sample timing; `/proc/stat` remains preferred
+  whenever readable.
+- **Network RX/TX:** when `/proc/net/dev` is unreadable, Kotlin supplies
+  cumulative `TrafficStats.getTotalRxBytes()`/`getTotalTxBytes()` counters
+  through `ResourceReading.network_rx_bytes_total`/`network_tx_bytes_total`
+  (permission-free public API); native deltas produce measured rates. Values
+  remain `None` until two samples exist.
+- **Logical CPU count:** capabilities prefer the parsed
+  `/sys/devices/system/cpu/online` count (8 on SM-S901W), falling back to
+  `available_parallelism`. Cluster telemetry therefore reported 8 local + 8
+  remote = 16 total reported CPUs.
+- **Physical telemetry validation (measured, final APK):** worker reported 8 logical
+  CPUs, aggregate CPU 20.17% with 8 per-core values (all within 0–100%),
+  MemTotal 7,571,677,184 bytes (exactly matched Android `/proc/meminfo`),
+  MemAvailable 2,260,930,560 bytes (Android 2,260,901,888), memory utilisation
+  70.14%, battery 95% (matched `dumpsys battery` level 95), temperature
+  31.128 °C (matched `/sys/class/thermal/thermal_zone0/temp` 31.128 °C),
+  thermal state `Normal`, network RX/TX measured (~3.7/3.9 kB/s via
+  TrafficStats; shell `/proc/net/dev` 0/0 B/s at a different sample instant),
+  RTT ~50 ms. Aggregate cpuidle CPU differed from a shell `/proc/stat` 1 s
+  sample (20.17% vs 5.75%) due to source/interval differences; both were bounded
+  and reported side-by-side by `scripts/validate_physical_device.py`.
+- **Physical disconnect/recovery:** force-stopping the Android app caused the
+  coordinator to mark the worker offline within ~0.3 s (CPU/per-core cleared,
+  cluster remote devices/capacity 0, historical completed_jobs preserved at
+  6); the launcher's USB auto-connect restored online status/capacity within
+  ~2.8 s.
+- **Limitations:** cpuidle utilisation is a fallback approximation rather than
+  a kernel scheduler counter; TrafficStats totals may differ from per-interface
+  `/proc/net/dev`; physical results reflect USB/TMP overhead on the tested
+  host/device and are not a controlled cross-device comparison.
+
 ---
 
 ## 30. Workload Control Centre

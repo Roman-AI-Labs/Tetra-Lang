@@ -19,10 +19,15 @@
 //! independently testable.
 
 pub mod app;
+pub mod combined;
 pub mod dashboard;
+pub mod ollama;
+pub mod ollama_router;
+pub mod remote_telemetry;
 pub mod tauri_commands;
 pub mod telemetry;
 pub mod tray;
+pub mod warmup;
 
 pub use app::*;
 pub use dashboard::*;

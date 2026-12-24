@@ -42,6 +42,8 @@ pub struct WorkerInfo {
     pub total_completed: u64,
     pub total_failed: u64,
     pub status: WorkerStatus,
+    /// Measured control-plane round-trip latency, when available.
+    pub measured_rtt_ms: Option<f64>,
 }
 
 impl WorkerInfo {
@@ -111,7 +113,41 @@ impl WorkerRegistry {
                 total_completed: 0,
                 total_failed: 0,
                 status: WorkerStatus::Healthy,
+                measured_rtt_ms: None,
             });
+    }
+
+    /// Record a measured round-trip latency for scheduling decisions.
+    pub fn set_measured_rtt(&mut self, worker_id: &DeviceId, rtt_ms: f64) {
+        if let Some(w) = self.workers.get_mut(worker_id) {
+            if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+                w.measured_rtt_ms = Some(rtt_ms);
+            }
+        }
+    }
+
+    /// Update the capability snapshot with live telemetry so the scheduler's
+    /// rejection rules (thermal throttling, low battery, memory pressure) use
+    /// measured current state rather than stale handshake values. Returns the
+    /// updated capabilities for capability-cache refresh.
+    pub fn update_runtime_telemetry(
+        &mut self,
+        worker_id: &DeviceId,
+        memory_available_bytes: Option<u64>,
+        battery_pct: Option<u8>,
+        thermal_state: Option<tetramesh_transport::tmp::ThermalState>,
+    ) -> Option<DeviceCapabilities> {
+        let worker = self.workers.get_mut(worker_id)?;
+        if let Some(memory) = memory_available_bytes {
+            worker.capabilities.memory_available_bytes = memory;
+        }
+        if let Some(battery) = battery_pct {
+            worker.capabilities.battery_pct = Some(battery);
+        }
+        if let Some(thermal) = thermal_state {
+            worker.capabilities.thermal_state = thermal;
+        }
+        Some(worker.capabilities.clone())
     }
 
     /// Deregister a worker, marking it removed.

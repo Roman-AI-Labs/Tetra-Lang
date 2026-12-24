@@ -69,11 +69,13 @@ def main() -> int:
             errors.append(f"TOC anchor missing for {title!r}: #{anchor}")
 
     required = [
-        "### 4.8", "### 4.9", "### 23.7", "### 25.6",
+        "### 4.8", "### 4.9", "### 23.7", "### 25.6", "### 25.10", "### 25.11", "### 25.12",
+        "### 29.6 Remote Resource Monitoring", "### 29.7",
+        "### 38.8 Distributed Benchmark Methodology",
         "## 42. Development Milestones", "### 42.5", "### 42.6", "### 42.7",
         "## 43. Future Research", "### 43.1", "### 43.2",
         "## 44. Architecture Decision Records",
-        "## 45. Document Validation", "### 45.6", "### 45.7", "### 45.8", "### 45.9",
+        "## 45. Document Validation", "### 45.6", "### 45.7", "### 45.8", "### 45.9", "### 45.10", "### 45.11", "### 45.12",
         "## 46. Open Questions and Risk Register",
         "## Appendix A — NATIVE TETRA-LANG INTEGRATION",
         "### A.1 Integration Overview",
@@ -94,15 +96,18 @@ def main() -> int:
         "### A.16 Remaining Research Questions",
         "## Revision History",
         "ADR-013",
+        "ADR-OLLAMA-01",
+        "ADR-MONITOR-01",
+        "ADR-DIST-01",
     ]
     for item in required:
         if item not in master:
             errors.append(f"required section missing: {item}")
 
-    if "**Revision:** 2.20" not in master:
-        errors.append("header/footer revision metadata is not 2.20")
+    if "**Revision:** 2.23" not in master:
+        errors.append("header/footer revision metadata is not 2.23")
 
-    for rev in range(20, 1, -1):
+    for rev in range(23, 1, -1):
         marker = f"### Revision 2.{rev} —"
         if marker not in master:
             errors.append(f"missing revision history entry: {marker}")
@@ -118,8 +123,8 @@ def main() -> int:
         return 1
     print(
         f"Architecture validation OK: {len(parts)} parts, {len(nums)} numbered sections, "
-        f"{len(toc)} numbered TOC anchors + appendix, revision history 2.1–2.20 present, "
-        f"ADR-013 present"
+        f"{len(toc)} numbered TOC anchors + appendix, revision history 2.1–2.23 present, "
+        f"ADR-013, ADR-OLLAMA-01, ADR-MONITOR-01 and ADR-DIST-01 present"
     )
     return 0
 

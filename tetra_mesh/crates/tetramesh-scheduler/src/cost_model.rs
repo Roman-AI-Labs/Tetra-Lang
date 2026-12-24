@@ -165,9 +165,14 @@ pub fn compute_cost_model(input: &SchedulingInput) -> CostModelResult {
     let queue_delay = input.remote_workload as f64 * input.estimated_remote_execution_ms
         / REMOTE_WORKER_THREADS;
 
-    // R_cost = transfer_overhead + estimated_remote_execution + queue_delay + verification_overhead
-    let remote_cost =
-        transfer_overhead + input.estimated_remote_execution_ms + queue_delay + VERIFICATION_OVERHEAD_MS;
+    // R_cost = transfer_overhead + estimated_remote_execution + queue_delay
+    //          + verification_overhead + measured network round-trip latency
+    let latency_overhead = input.network_latency_ms.max(0.0);
+    let remote_cost = transfer_overhead
+        + input.estimated_remote_execution_ms
+        + queue_delay
+        + VERIFICATION_OVERHEAD_MS
+        + latency_overhead;
 
     // D_cost = R_cost + scheduling_overhead(5ms)
     let remote_cost = remote_cost + SCHEDULING_OVERHEAD_MS;
@@ -288,6 +293,20 @@ mod tests {
             result.recommended_execution,
             ExecutionRecommendation::RemoteRecommended
         ));
+    }
+
+    #[test]
+    fn test_network_latency_affects_recommendation() {
+        let mut input = base_input();
+        // Remote execution is 50ms faster in compute, but a 150ms RTT makes
+        // dispatching remotely slower than local execution.
+        input.network_latency_ms = 150.0;
+        let result = compute_cost_model(&input);
+        assert!(matches!(
+            result.recommended_execution,
+            ExecutionRecommendation::LocalOnly
+        ));
+        assert!(result.remote_cost_ms > result.local_cost_ms);
     }
 
     #[test]

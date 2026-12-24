@@ -2,6 +2,9 @@ package com.romainlabs.tetramesh.resources
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.TrafficStats
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -56,6 +59,7 @@ class ResourceProtectionManager(private val context: Context) {
         val memInfo = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
         val total = memInfo.totalMem.coerceAtLeast(1L)
         val usedRatio = (total - memInfo.availMem).toFloat() / total.toFloat()
+        val (netRx, netTx) = readNetworkTotals()
 
         return ResourceReading(
             batteryPct = readBatteryPct(),
@@ -65,7 +69,34 @@ class ResourceProtectionManager(private val context: Context) {
             thermalHeadroom = thermalHeadroom,
             memoryUsedRatio = usedRatio.coerceIn(0f, 1f),
             shizukuMode = shizukuMode,
+            temperatureC = readTemperatureC(),
+            networkRxBytesTotal = netRx,
+            networkTxBytesTotal = netTx,
         )
+    }
+
+    /**
+     * Cumulative bytes from the public, permission-free `TrafficStats` API.
+     * Prefers device-wide counters, then falls back to this app UID's counters
+     * when the platform reports device-wide stats as UNSUPPORTED. Used when
+     * `/proc/net/dev` is restricted by SELinux on newer Android releases.
+     */
+    private fun readNetworkTotals(): Pair<Long?, Long?> {
+        val totalRx = readTrafficStat { TrafficStats.getTotalRxBytes() }
+        val totalTx = readTrafficStat { TrafficStats.getTotalTxBytes() }
+        if (totalRx != null && totalTx != null) return totalRx to totalTx
+        val uid = android.os.Process.myUid()
+        return readTrafficStat { TrafficStats.getUidRxBytes(uid) } to
+            readTrafficStat { TrafficStats.getUidTxBytes(uid) }
+    }
+
+    private fun readTrafficStat(reader: () -> Long): Long? {
+        return try {
+            val value = reader()
+            if (value >= 0L) value else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Read the resource state and hand it to the native policy engine (Section 22). */
@@ -112,6 +143,24 @@ class ResourceProtectionManager(private val context: Context) {
         val status = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS) ?: return false
         return status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    /**
+     * Battery temperature from the public sticky `ACTION_BATTERY_CHANGED`
+     * broadcast (tenths of °C). No permission is required; returns null when
+     * the device does not expose the value.
+     */
+    private fun readTemperatureC(): Float? {
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: return null
+            if (tenths == Int.MIN_VALUE) return null
+            val celsius = tenths / 10f
+            if (celsius.isFinite() && celsius in -40f..150f) celsius else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     @VisibleForTesting

@@ -26,12 +26,17 @@ export function ResourceMonitor({
     <section className="panel panel--resource-monitor" aria-label="Resource Monitor">
       <h2 className="panel__title">Resource Monitor</h2>
 
-      <h3 className="panel__subtitle">This machine</h3>
+      <h3 className="panel__subtitle">LOCAL RESOURCES</h3>
       <dl className="metric-grid">
+        <Metric label="Local logical CPUs" value={String(local.logical_cpus)} />
         <Metric label="CPU" value={formatPercent(local.cpu_usage_pct)} />
         <Metric
           label="CPU (system)"
           value={formatPercent(local.cpu_usage_system_pct)}
+        />
+        <Metric
+          label="Memory used"
+          value={formatPercent(local.memory_usage_pct)}
         />
         <Metric label="Memory (RSS)" value={formatBytes(local.memory_rss_bytes)} />
         <Metric
@@ -41,6 +46,10 @@ export function ResourceMonitor({
               ? formatBytes(local.memory_available_bytes)
               : UNKNOWN
           }
+        />
+        <Metric
+          label="Memory total"
+          value={formatBytes(local.memory_total_bytes)}
         />
         <Metric label="Active jobs" value={String(local.active_jobs)} />
         <Metric label="Queued jobs" value={String(local.queued_jobs)} />
@@ -54,24 +63,40 @@ export function ResourceMonitor({
       <h3 className="panel__subtitle">Job slots</h3>
       <HexSlots slots={job_slots} label="Job slot occupancy" />
 
-      <h3 className="panel__subtitle">Remote workers</h3>
+      <h3 className="panel__subtitle">TETRAMESH REMOTE RESOURCES</h3>
       {remotes.length === 0 ? (
         <p className="muted">No remote workers connected.</p>
       ) : (
         <ul className="remote-list">
           {remotes.map((r) => (
             <li key={r.device_id} className="remote-list__item">
-              <span className="remote-list__name">{r.device_id_short}</span>
-              <span>
-                {r.cpu_available_pct === null
-                  ? UNKNOWN
-                  : formatPercent(r.cpu_available_pct)}{" "}
-                CPU free
+              <span className="remote-list__name">
+                {r.device_name || r.device_id_short}
               </span>
-              <span>{formatBytes(r.memory_available_bytes)} RAM free</span>
+              <span>{r.online ? r.worker_status : "offline"}</span>
               <span>
-                Cores:{" "}
-                {r.cpu_cores === null ? UNKNOWN : String(r.cpu_cores)}
+                {r.cpu_usage_pct === null
+                  ? UNKNOWN
+                  : formatPercent(r.cpu_usage_pct)}{" "}
+                CPU
+              </span>
+              <span>
+                {r.memory_available_bytes === null
+                  ? UNKNOWN
+                  : formatBytes(r.memory_available_bytes)}{" "}
+                RAM free
+              </span>
+              <span>
+                Cores: {r.cpu_cores === null ? UNKNOWN : String(r.cpu_cores)}
+              </span>
+              <span>
+                Jobs: {r.active_jobs} active / {r.completed_jobs} completed
+              </span>
+              <span>
+                Temperature:{" "}
+                {r.temperature_c === null
+                  ? "Unavailable"
+                  : `${r.temperature_c.toFixed(1)} °C`}
               </span>
               <span>
                 Battery:{" "}

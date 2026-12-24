@@ -30,6 +30,7 @@ uuid = { version = "=1.11.0", features = ["v4", "serde"] }
 tokio = { version = "=1.43.0", features = ["full"] }
 thiserror = "=2.0.9"
 libc = "0.2"
+rustls = { version = "0.21", features = ["dangerous_configuration"] }
 
 # Tauri is an optional dependency so the workspace builds cleanly on CI
 # machines without the webkit2gtk / WebView2 system libraries. The desktop

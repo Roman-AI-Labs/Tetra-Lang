@@ -111,7 +111,7 @@ class TetraMeshWorkerService : LifecycleService() {
             shizukuAdvancedConsent = permissionBridge.advancedConsent,
             apiLevel = Build.VERSION.SDK_INT,
         )
-        when (val r = withContext(Dispatchers.IO) { TetraMeshBridge.initialize(config) }) {
+        when (withContext(Dispatchers.IO) { TetraMeshBridge.initialize(config) }) {
             is Promise.Resolved -> Unit
             is Promise.Rejected -> {
                 // A failed init leaves the worker uninitialised; submitJob will
@@ -125,7 +125,8 @@ class TetraMeshWorkerService : LifecycleService() {
             PairingHttpServer.start()
             UsbAutoConnector.start(applicationContext)
             WorkerRuntime.connectedPeerAlias = PairingManager.loadPeerAlias(applicationContext)
-            BoostManager.applyBoost(applicationContext)
+            BoostManager.autoTick(applicationContext)
+            LaptopBoostManager.autoTick(applicationContext)
         }
     }
 

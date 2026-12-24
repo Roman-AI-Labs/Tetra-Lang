@@ -150,6 +150,58 @@
   #toast.error { border-color: #7f1d1d; color: #fecaca; }
   .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
   footer.app-footer { color: var(--muted); font-size: 11px; padding: 0 24px 24px; max-width: 1500px; margin: 0 auto; }
+  .simple-home { margin-bottom: 20px; }
+  .simple-hero { margin-bottom: 16px; }
+  .simple-hero h2 { margin-bottom: 4px; }
+  .simple-hero-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .toggle { display: inline-flex; align-items: center; cursor: pointer; }
+  .toggle input { display: none; }
+  .toggle-track {
+    width: 58px; height: 32px; border-radius: 999px; background: #334155;
+    position: relative; transition: background 0.15s; display: inline-block;
+    border: 1px solid #475569;
+  }
+  .toggle-thumb {
+    position: absolute; top: 3px; left: 3px; width: 24px; height: 24px;
+    border-radius: 50%; background: #fff; transition: left 0.15s;
+  }
+  .toggle input:checked + .toggle-track { background: var(--green); border-color: #00a651; }
+  .toggle input:checked + .toggle-track .toggle-thumb { left: 29px; }
+  .simple-phone .big, .simple-resources .big { font-size: 26px; }
+  .advanced-drawer { margin-top: 22px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .advanced-drawer > summary {
+    cursor: pointer; color: var(--muted); font-size: 13px; padding: 8px 0 14px;
+    user-select: none;
+  }
+  .advanced-drawer[open] > summary { color: var(--text); }
+  .resource-columns { display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 16px; }
+  @media (max-width: 1150px) { .resource-columns { grid-template-columns: 1fr; } }
+  .remote-cards { display: grid; gap: 10px; }
+  .remote-card {
+    background: rgba(8,11,18,0.55); border: 1px solid #1c2739; border-radius: 10px;
+    padding: 12px;
+  }
+  .remote-card.offline { border-color: #3b1111; opacity: 0.78; }
+  .usage-bar {
+    height: 10px; background: #0a0f1a; border: 1px solid #1c2739;
+    border-radius: 999px; overflow: hidden; margin-top: 4px;
+  }
+  .usage-bar > span {
+    display: block; height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #00d266, #38bdf8);
+  }
+  .core-grid { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .core-cell {
+    position: relative; width: 34px; height: 34px; overflow: hidden;
+    border: 1px solid #243044; border-radius: 5px; background: #0a0f1a;
+    display: grid; place-items: center; font-family: var(--mono);
+    font-size: 9px; line-height: 1.1; color: #e5e7eb; text-align: center;
+  }
+  .core-cell > .core-fill {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    background: rgba(0, 210, 102, 0.35); pointer-events: none;
+  }
+  .core-cell > .core-label { position: relative; }
 </style>
 </head>
 <body>
@@ -158,30 +210,106 @@
     <div class="brand-mark">T</div>
     <div>
       <h1>TetraMesh <span class="muted">×</span> TetraKernel</h1>
-      <small>PhaseLink Dashboard — local-only distributed compute fabric</small>
+      <small>Simple Mode — Auto-Boost &amp; Share compute fabric</small>
     </div>
   </div>
   <div class="pills" id="headerPills">
-    <span class="pill">Phase: <strong id="phasePill">—</strong></span>
     <span class="pill" id="kernelPill">TetraKernel: —</span>
     <span class="pill">Snapshot: <strong id="snapshotPill">—</strong></span>
   </div>
 </header>
 
 <main>
-  <div id="connectedBanner" class="connected-banner">
-    <div class="row">
-      <div>
-        <strong id="connectedTitle">Connected to device</strong>
-        <span class="muted" id="connectedMeta"></span>
+  <section class="simple-home" aria-label="Simple Mode">
+    <section class="panel simple-hero">
+      <div class="simple-hero-row">
+        <div>
+          <h2>Auto-Boost &amp; Share</h2>
+          <p class="muted" style="margin:0">Automatically warms this computer and shares compute with trusted phones.</p>
+        </div>
+        <label class="toggle" title="Auto-Boost &amp; Share">
+          <input type="checkbox" id="autoShareToggle" checked>
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        </label>
       </div>
+      <div class="row" style="margin-top:12px">
+        <span class="pill ok" id="simpleStatusPill">Sharing automatically</span>
+        <button type="button" class="secondary small" id="pauseShareBtn">Pause Sharing</button>
+        <span class="muted" id="simpleWarmup">Warmup: pending</span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="panel span-6 simple-phone">
+        <h2>Phone Link</h2>
+        <div class="headline" style="margin-bottom:6px">
+          <div class="big" id="phoneLinkName">No phone connected</div>
+        </div>
+        <div class="muted" id="phoneLinkMeta">Plug in USB or pair a phone in Advanced / Diagnostics.</div>
+        <div class="row" style="margin-top:12px">
+          <span class="pill" id="phoneTrustedPill">Not connected</span>
+          <button type="button" id="boostBothBtn">Boost Both</button>
+          <span class="muted" id="boostBothResult">Ready</span>
+        </div>
+      </section>
+
+      <section class="panel span-6 simple-resources">
+        <h2>Shared Resources</h2>
+        <div class="headline" style="margin-bottom:6px">
+          <div class="big" id="simpleResourceBar">Unknown</div>
+        </div>
+        <div class="muted" id="simpleResourceMeta">Local + connected workers · measured availability</div>
+        <div class="muted" id="simpleSharingLine" style="margin-top:8px">Sharing automatically</div>
+      </section>
+
+      <section class="panel span-12 remote-resources" aria-label="TETRAMESH REMOTE RESOURCES">
+        <h2>TETRAMESH REMOTE RESOURCES</h2>
+        <div class="resource-columns">
+          <div>
+            <h3>LOCAL RESOURCES</h3>
+            <div class="metrics" id="simpleLocalResources"></div>
+          </div>
+          <div>
+            <h3>REMOTE RESOURCES</h3>
+            <div class="remote-cards" id="simpleRemoteResources"></div>
+          </div>
+          <div>
+            <h3>CLUSTER SUMMARY</h3>
+            <div class="metrics" id="simpleClusterSummary"></div>
+            <div class="muted" style="font-size:11px;margin-top:8px">
+              Remote Android cores are user-space worker telemetry, never local Linux scheduler CPUs.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel span-12" aria-label="Distributed Benchmark">
+        <h2>Distributed Benchmark</h2>
+        <div class="row">
+          <button type="button" id="runBenchmarkBtn">Run benchmark (matrix_mul 512×512 ×3)</button>
+          <span class="muted" id="benchmarkStatus">Not run yet</span>
+        </div>
+        <div class="metrics" id="benchmarkMetrics" style="margin-top:10px"></div>
+        <div class="muted" id="benchmarkNotes" style="font-size:11px;margin-top:8px"></div>
+      </section>
+    </div>
+  </section>
+
+  <details class="advanced-drawer" id="advancedDrawer">
+    <summary>Advanced / Diagnostics</summary>
+    <div id="connectedBanner" class="connected-banner" style="margin:0 0 16px">
       <div class="row">
-        <input id="renameDeviceInput" placeholder="Rename device" style="width:190px">
-        <button type="button" class="small" id="renameDeviceBtn">Rename</button>
+        <div>
+          <strong id="connectedTitle">Connected to device</strong>
+          <span class="muted" id="connectedMeta"></span>
+        </div>
+        <div class="row">
+          <input id="renameDeviceInput" placeholder="Rename device" style="width:190px">
+          <button type="button" class="small" id="renameDeviceBtn">Rename</button>
+        </div>
       </div>
     </div>
-  </div>
-  <div class="grid">
+    <div class="grid">
     <section class="panel span-8">
       <h2>Session</h2>
       <div class="headline">
@@ -199,10 +327,19 @@
       <div class="metrics" id="kernelMetrics"></div>
       <h3>Active features</h3>
       <div id="kernelFeatures" class="empty">—</div>
-      <h3>Boost &amp; benchmark</h3>
+      <h3>Warmup timing</h3>
       <div class="row">
-        <button type="button" class="small" id="boostBenchBtn">Boost desktop + benchmark</button>
-        <span class="muted" id="boostBenchResult">Idle</span>
+        <button type="button" class="small" id="boostBenchBtn">Run warmup timing test</button>
+        <span class="muted" id="boostBenchResult">Not run yet</span>
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:6px">
+        Local warmup/transform timing only — not an OS-wide speedup claim.
+      </div>
+      <h3>Ollama endpoint routing</h3>
+      <div id="ollamaEndpoints" class="empty">Not probed yet — complete-request routing only (no kernel acceleration).</div>
+      <div class="row" style="margin-top:8px">
+        <button type="button" class="small" id="ollamaProbeBtn">Probe endpoints</button>
+        <span class="muted" id="ollamaProbeStatus"></span>
       </div>
     </section>
 
@@ -267,9 +404,11 @@
 
     <section class="panel span-6">
       <h2>Resource Monitor</h2>
-      <h3>This machine</h3>
+      <h3>LOCAL RESOURCES</h3>
       <div class="metrics" id="localMetrics"></div>
-      <h3>Remote workers</h3>
+      <h3>CLUSTER SUMMARY</h3>
+      <div class="metrics" id="advancedClusterSummary"></div>
+      <h3>TETRAMESH REMOTE RESOURCES</h3>
       <ul class="list" id="remoteList"></ul>
     </section>
 
@@ -325,7 +464,8 @@
       <h2>Recovery History</h2>
       <ul class="list" id="recoveryList"></ul>
     </section>
-  </div>
+    </div>
+  </details>
 </main>
 <footer class="app-footer">
   TetraMesh local launcher — loopback-only with per-launch token. TetraKernel is optional and
@@ -389,9 +529,84 @@
   function metric(label, value) {
     return `<div class="metric"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`;
   }
+  function usageBar(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) {
+      return `<div class="muted" style="font-size:11px">Unknown</div>`;
+    }
+    const v = Math.max(0, Math.min(100, Number(pct)));
+    return `<div class="usage-bar"><span style="width:${v.toFixed(1)}%"></span></div>`;
+  }
+  function renderCoreBars(r) {
+    if (r.online === false) {
+      return `<div class="muted" style="font-size:11px">Offline — active utilisation graph removed.</div>`;
+    }
+    const cores = Array.isArray(r.per_core_cpu_usage_pct) ? r.per_core_cpu_usage_pct : [];
+    if (!cores.length) {
+      return `<div class="muted" style="font-size:11px">Per-core utilisation unavailable — aggregate utilisation is shown above.</div>`;
+    }
+    return `<div class="core-grid">` + cores.map((p, i) => {
+      const v = Math.max(0, Math.min(100, Number(p) || 0));
+      return `<div class="core-cell" title="Remote core ${i}: ${v.toFixed(1)}%">` +
+        `<span class="core-fill" style="height:${v.toFixed(1)}%"></span>` +
+        `<span class="core-label">C${i}<br>${Math.round(v)}%</span></div>`;
+    }).join("") + `</div>`;
+  }
+  function renderRemoteCard(r) {
+    const online = r.online !== false;
+    const temp = r.temperature_c === null || r.temperature_c === undefined
+      ? "Unavailable" : Number(r.temperature_c).toFixed(1) + " °C";
+    const memAvail = r.memory_available_bytes === null || r.memory_available_bytes === undefined
+      ? "Unknown" : fmtBytes(r.memory_available_bytes);
+    const memTotal = r.memory_total_bytes === null || r.memory_total_bytes === undefined
+      ? "Unknown" : fmtBytes(r.memory_total_bytes);
+    const memPct = r.memory_usage_pct === null || r.memory_usage_pct === undefined
+      ? "Unknown" : fmtPct(r.memory_usage_pct);
+    const cpuPct = r.cpu_usage_pct === null || r.cpu_usage_pct === undefined
+      ? "Unknown" : fmtPct(r.cpu_usage_pct);
+    const throughput = r.network_throughput_bytes_s === null || r.network_throughput_bytes_s === undefined
+      ? "Not measured yet" : fmtRate(r.network_throughput_bytes_s);
+    const cores = Array.isArray(r.per_core_cpu_usage_pct) ? r.per_core_cpu_usage_pct.length : 0;
+    return `<div class="remote-card ${online ? "" : "offline"}">
+      <div class="row" style="justify-content:space-between">
+        <strong>${esc(r.device_name || r.device_id_short || r.device_id)}</strong>
+        <span class="pill ${online ? "ok" : "bad"}">${esc(r.worker_status || (online ? "ready" : "offline"))}</span>
+      </div>
+      <div class="muted mono" style="font-size:11px;margin-top:2px">
+        ${esc(r.device_id)} · ${esc((r.transport || "unknown").toUpperCase())} · ${esc(r.arch || "Unknown arch")} · ${esc(r.cpu_cores === null || r.cpu_cores === undefined ? "Unknown" : r.cpu_cores)} reported logical CPUs
+      </div>
+      <div class="metrics" style="margin-top:8px">
+        ${metric("CPU utilisation (remote)", cpuPct)}
+        ${metric("Per-core sampling", online ? (cores ? `${cores} cores sampled` : "Unavailable") : "Offline")}
+        ${metric("Available memory", memAvail)}
+        ${metric("Memory utilisation", memPct)}
+        ${metric("Current remote jobs", r.active_jobs ?? 0)}
+        ${metric("Completed jobs", r.completed_jobs ?? 0)}
+        ${metric("Worker execution time", fmtDuration(r.worker_execution_time_ms ?? 0))}
+        ${metric("Transport RTT", fmtMs(r.network_latency_ms))}
+        ${metric("Measured throughput", throughput)}
+        ${metric("Temperature", temp)}
+        ${metric("Network RX (worker)", r.network_rx_bytes_s === null || r.network_rx_bytes_s === undefined ? "Not measured" : fmtRate(r.network_rx_bytes_s))}
+        ${metric("Network TX (worker)", r.network_tx_bytes_s === null || r.network_tx_bytes_s === undefined ? "Not measured" : fmtRate(r.network_tx_bytes_s))}
+        ${metric("Battery", r.battery_pct === null || r.battery_pct === undefined ? "Unknown" : r.battery_pct + "%")}
+        ${metric("Thermal state", r.thermal_state || "Unknown")}
+        ${metric("Memory total", memTotal)}
+        ${metric("Reliability", Number(r.worker_reliability ?? 0).toFixed(2))}
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:8px">Aggregate CPU utilisation (remote)</div>
+      ${online ? usageBar(r.cpu_usage_pct) : `<div class="muted" style="font-size:11px">Offline — active utilisation graph removed.</div>`}
+      <div class="muted" style="font-size:11px;margin-top:8px">Per-core CPU utilisation (remote)</div>
+      ${renderCoreBars(r)}
+      <div class="muted" style="font-size:11px;margin-top:8px">Memory utilisation (remote)</div>
+      ${online ? usageBar(r.memory_usage_pct) : `<div class="muted" style="font-size:11px">Last known: ${esc(memPct)}</div>`}
+      <div class="muted" style="font-size:10px;margin-top:6px">Last sample: ${esc(r.timestamp || "Unknown")}</div>
+    </div>`;
+  }
   function renderState(state) {
     $("snapshotPill").textContent = "#" + state.snapshot_seq;
-    $("phasePill").textContent = state.phase.current_phase + " " + state.phase.current_phase_name;
+    const phasePill = $("phasePill");
+    if (phasePill) {
+      phasePill.textContent = state.phase.current_phase + " " + state.phase.current_phase_name;
+    }
     const tk = state.tetrakernel || { available: false, features: [], kill_switch_active: false };
     const kp = $("kernelPill");
     if (tk.available) {
@@ -404,6 +619,48 @@
       kp.textContent = "TetraKernel: software fallback";
       kp.className = "pill";
     }
+
+    // ---- Simple Mode home ----
+    const simple = state.simple || {};
+    const paused = simple.sharing_paused === true;
+    const autoShare = $("autoShareToggle");
+    if (autoShare && document.activeElement !== autoShare) {
+      autoShare.checked = simple.auto_boost_share !== false;
+    }
+    const simpleStatus = $("simpleStatusPill");
+    simpleStatus.textContent = simple.status_line || (paused ? "Paused" : "Sharing automatically");
+    simpleStatus.className = "pill " + (paused ? "warn" : "ok");
+    $("pauseShareBtn").textContent = paused ? "Resume Sharing" : "Pause Sharing";
+    $("simpleWarmup").textContent = simple.warmup_summary || "Warmup: pending";
+    const phone = simple.phone;
+    if (phone) {
+      $("phoneLinkName").textContent = phone.device_name || phone.device_id_short || "Phone";
+      const transport = phone.transport ? phone.transport.toUpperCase() : "UNKNOWN";
+      const rtt = phone.rtt_ms === null || phone.rtt_ms === undefined ? "" : " · RTT " + fmtMs(phone.rtt_ms);
+      $("phoneLinkMeta").textContent = `${transport} · ${phone.status || "Connected"}${rtt} · ${phone.device_id_short || ""}`;
+      const trustedPill = $("phoneTrustedPill");
+      trustedPill.textContent = phone.trusted ? "Trusted" : "Not trusted";
+      trustedPill.className = "pill " + (phone.trusted ? "ok" : "warn");
+    } else {
+      $("phoneLinkName").textContent = "No phone connected";
+      $("phoneLinkMeta").textContent = "Plug in USB or pair a phone in Advanced / Diagnostics.";
+      const trustedPill = $("phoneTrustedPill");
+      trustedPill.textContent = "Not connected";
+      trustedPill.className = "pill";
+    }
+    const cores = simple.total_cores;
+    const mem = simple.total_memory_bytes;
+    const workerCount = simple.online_workers || 0;
+    $("simpleResourceBar").textContent =
+      (cores === null || cores === undefined ? "Unknown cores" : cores + " cores") +
+      " · " +
+      (mem === null || mem === undefined ? "Unknown RAM" : fmtBytes(mem)) +
+      (workerCount > 0 ? " + " + workerCount + " phone worker" + (workerCount > 1 ? "s" : "") : "");
+    $("simpleResourceMeta").textContent =
+      "Local + connected workers · measured availability (not a synthetic estimate)";
+    $("simpleSharingLine").textContent = paused
+      ? "Sharing paused — allowlisted jobs run locally only."
+      : "Sharing automatically — allowlisted jobs can route to trusted workers by cost/RTT.";
 
     const s = state.session;
     $("avgSpeedup").textContent = fmtSpeedup(s.average_speedup);
@@ -474,26 +731,106 @@
     `).join("");
 
     const loc = state.resources.local;
-    $("localMetrics").innerHTML = [
-      metric("CPU", fmtPct(loc.cpu_usage_pct)),
-      metric("CPU system", fmtPct(loc.cpu_usage_system_pct)),
+    const remotes = state.resources.remotes || [];
+    const cluster = state.resources.cluster || {};
+    const localCores = loc.logical_cpus ?? cluster.local_logical_cpus ?? "Unknown";
+    const localMemPct = loc.memory_usage_pct === null || loc.memory_usage_pct === undefined
+      ? "Unknown" : fmtPct(loc.memory_usage_pct);
+    const localMemTotal = loc.memory_total_bytes === null || loc.memory_total_bytes === undefined
+      ? "Unknown" : fmtBytes(loc.memory_total_bytes);
+    const localMetricsHtml = [
+      metric("Logical CPUs (local)", localCores),
+      metric("CPU (process)", fmtPct(loc.cpu_usage_pct)),
+      metric("CPU (system)", fmtPct(loc.cpu_usage_system_pct)),
+      metric("Memory utilisation (local)", localMemPct),
+      metric("Memory available (local)", loc.memory_available_bytes > 0 ? fmtBytes(loc.memory_available_bytes) : "Unknown"),
+      metric("Memory total (local)", localMemTotal),
       metric("RSS", fmtBytes(loc.memory_rss_bytes)),
-      metric("Memory available", loc.memory_available_bytes > 0 ? fmtBytes(loc.memory_available_bytes) : "Unknown"),
-      metric("Active jobs", loc.active_jobs),
+      metric("Active local jobs", loc.active_jobs),
       metric("Queued jobs", loc.queued_jobs),
       metric("Net RX", fmtRate(loc.network_rx_bytes_s)),
       metric("Net TX", fmtRate(loc.network_tx_bytes_s))
     ].join("");
-    $("remoteList").innerHTML = (state.resources.remotes || []).map((r) => `
+    $("localMetrics").innerHTML = localMetricsHtml;
+    if ($("simpleLocalResources")) {
+      $("simpleLocalResources").innerHTML = [
+        metric("Local logical CPUs", localCores),
+        metric("Local CPU (process)", fmtPct(loc.cpu_usage_pct)),
+        metric("Local CPU (system)", fmtPct(loc.cpu_usage_system_pct)),
+        metric("Local memory used", localMemPct),
+        metric("Local memory available", loc.memory_available_bytes > 0 ? fmtBytes(loc.memory_available_bytes) : "Unknown")
+      ].join("");
+    }
+    const clusterMetricsHtml = [
+      metric("Local logical CPUs", cluster.local_logical_cpus ?? localCores),
+      metric("Remote logical CPUs", cluster.remote_logical_cpus === null || cluster.remote_logical_cpus === undefined ? "Unknown" : cluster.remote_logical_cpus),
+      metric("Total reported cluster CPUs", cluster.total_reported_cluster_cpus === null || cluster.total_reported_cluster_cpus === undefined ? "Unknown" : cluster.total_reported_cluster_cpus),
+      metric("Connected remote devices", cluster.connected_remote_devices ?? 0),
+      metric("Available worker capacity", cluster.available_worker_capacity ?? 0),
+      metric("Active distributed jobs", cluster.active_distributed_jobs ?? 0),
+      metric("Local memory available", cluster.local_memory_available_bytes === null || cluster.local_memory_available_bytes === undefined ? "Unknown" : fmtBytes(cluster.local_memory_available_bytes)),
+      metric("Remote memory available", cluster.remote_memory_available_bytes === null || cluster.remote_memory_available_bytes === undefined ? "Unknown" : fmtBytes(cluster.remote_memory_available_bytes)),
+      metric("Total reported cluster memory", cluster.total_reported_cluster_memory_bytes === null || cluster.total_reported_cluster_memory_bytes === undefined ? "Unknown" : fmtBytes(cluster.total_reported_cluster_memory_bytes))
+    ].join("");
+    if ($("simpleClusterSummary")) $("simpleClusterSummary").innerHTML = clusterMetricsHtml;
+    if ($("advancedClusterSummary")) $("advancedClusterSummary").innerHTML = clusterMetricsHtml;
+    if ($("simpleRemoteResources")) {
+      $("simpleRemoteResources").innerHTML = remotes.length
+        ? remotes.map(renderRemoteCard).join("")
+        : `<div class="muted">No trusted Android workers connected. Connect over USB or pair a device to see its reported resources automatically.</div>`;
+    }
+    const bench = state.benchmark || {};
+    const onlineRemote = remotes.find((r) => r.online !== false);
+    const workerState = onlineRemote
+      ? `${onlineRemote.device_name || onlineRemote.device_id_short || "worker"} · ${onlineRemote.worker_status || "ready"}`
+      : (state.simple && state.simple.phone ? `${state.simple.phone.status || "paired"} (offline)` : "No worker connected");
+    const optMs = (v) => (v === null || v === undefined ? "Not measured" : fmtMs(v));
+    const optNum = (v, suffix, digits) =>
+      (v === null || v === undefined ? "Not measured" : Number(v).toFixed(digits ?? 2) + suffix);
+    $("benchmarkStatus").textContent = bench.timestamp
+      ? `Last run: ${bench.timestamp}${bench.workload ? " · " + bench.workload : ""}`
+      : "Not run yet";
+    $("benchmarkMetrics").innerHTML = [
+      metric("Active distributed jobs", cluster.active_distributed_jobs ?? 0),
+      metric("Completed jobs", s.total_jobs_completed ?? 0),
+      metric("Failed jobs", s.total_jobs_failed ?? 0),
+      metric("Local execution (median)", optMs(bench.local_median_ms)),
+      metric("Remote execution (median)", optMs(bench.remote_median_ms)),
+      metric("Distributed execution (median)", optMs(bench.combined_median_ms)),
+      metric("Remote worker exec (median)", optMs(bench.remote_worker_exec_median_ms)),
+      metric("Combined local half (median)", optMs(bench.combined_local_half_median_ms)),
+      metric("Combined remote half (median)", optMs(bench.combined_remote_wall_median_ms)),
+      metric("Combined verification (median)", optMs(bench.combined_verification_median_ms)),
+      metric("Remote dispatch/transfer overhead", optMs(bench.remote_dispatch_transfer_overhead_median_ms)),
+      metric("Combined orchestration overhead", optMs(bench.combined_orchestration_overhead_median_ms)),
+      metric("Measured speedup (remote)", optNum(bench.speedup_remote, "×")),
+      metric("Measured speedup (combined)", optNum(bench.speedup_combined, "×")),
+      metric("Remote checksum verified", bench.remote_checksum_verified === null || bench.remote_checksum_verified === undefined ? "Not run" : (bench.remote_checksum_verified ? "Yes" : "No")),
+      metric("Combined matches local", bench.combined_matches_local === null || bench.combined_matches_local === undefined ? "Not run" : (bench.combined_matches_local ? "Yes" : "No")),
+      metric("Worker connection state", workerState),
+      metric("Worker CPU utilisation", onlineRemote && onlineRemote.cpu_usage_pct !== null && onlineRemote.cpu_usage_pct !== undefined ? fmtPct(onlineRemote.cpu_usage_pct) : "Unknown"),
+      metric("Worker memory utilisation", onlineRemote && onlineRemote.memory_usage_pct !== null && onlineRemote.memory_usage_pct !== undefined ? fmtPct(onlineRemote.memory_usage_pct) : "Unknown"),
+      metric("Worker temperature", onlineRemote && onlineRemote.temperature_c !== null && onlineRemote.temperature_c !== undefined ? Number(onlineRemote.temperature_c).toFixed(1) + " °C" : "Unavailable"),
+      metric("Benchmark timestamp", bench.timestamp || "Not run yet")
+    ].join("");
+    $("benchmarkNotes").textContent = (bench.notes || []).join(" · ");
+    $("remoteList").innerHTML = remotes.map((r) => `
       <li>
-        <span><strong>${esc(r.device_id_short)}</strong> <span class="muted">(${esc(r.device_id)})</span></span>
-        <span>CPU free: ${r.cpu_available_pct === null ? "Unknown" : esc(fmtPct(r.cpu_available_pct))}</span>
-        <span>RAM free: ${esc(fmtBytes(r.memory_available_bytes))}</span>
-        <span>Cores: ${r.cpu_cores === null ? "Unknown" : esc(r.cpu_cores)}</span>
-        <span>Battery: ${r.battery_pct === undefined ? "Unknown" : esc(r.battery_pct + "%")}</span>
-        <span>Thermal: ${esc(r.thermal_state)}</span>
+        <span><strong>${esc(r.device_name || r.device_id_short)}</strong> <span class="muted">(${esc(r.device_id)})</span></span>
+        <span>${esc((r.transport || "unknown").toUpperCase())} · ${esc(r.worker_status || (r.online === false ? "offline" : "ready"))}</span>
+        <span>${esc(r.arch || "Unknown arch")} · ${r.cpu_cores === null || r.cpu_cores === undefined ? "Unknown" : esc(r.cpu_cores)} cores</span>
+        <span>CPU: ${r.cpu_usage_pct === null || r.cpu_usage_pct === undefined ? "Unknown" : esc(fmtPct(r.cpu_usage_pct))}</span>
+        <span>Per-core: ${r.online === false ? "Offline" : (Array.isArray(r.per_core_cpu_usage_pct) && r.per_core_cpu_usage_pct.length ? esc(r.per_core_cpu_usage_pct.map((p) => Math.round(Number(p)) + "%").join(" ")) : "Unavailable")}</span>
+        <span>Memory: ${r.memory_usage_pct === null || r.memory_usage_pct === undefined ? "Unknown" : esc(fmtPct(r.memory_usage_pct))} (${r.memory_available_bytes === null || r.memory_available_bytes === undefined ? "Unknown" : esc(fmtBytes(r.memory_available_bytes))} free)</span>
+        <span>Jobs: ${r.active_jobs ?? 0} active / ${r.completed_jobs ?? 0} completed</span>
+        <span>Worker exec: ${esc(fmtDuration(r.worker_execution_time_ms ?? 0))}</span>
+        <span>Battery: ${r.battery_pct === undefined || r.battery_pct === null ? "Unknown" : esc(r.battery_pct + "%")}</span>
+        <span>Thermal: ${esc(r.thermal_state || "Unknown")}</span>
+        <span>Temperature: ${r.temperature_c === null || r.temperature_c === undefined ? "Unavailable" : esc(Number(r.temperature_c).toFixed(1) + " °C")}</span>
+        <span>Net RX/TX: ${r.network_rx_bytes_s === null || r.network_rx_bytes_s === undefined ? "Not measured" : esc(fmtRate(r.network_rx_bytes_s))} / ${r.network_tx_bytes_s === null || r.network_tx_bytes_s === undefined ? "Not measured" : esc(fmtRate(r.network_tx_bytes_s))}</span>
         <span>RTT: ${esc(fmtMs(r.network_latency_ms))}</span>
-        <span>Reliability: ${esc(Number(r.worker_reliability).toFixed(2))}</span>
+        <span>Throughput: ${r.network_throughput_bytes_s === null || r.network_throughput_bytes_s === undefined ? "Not measured yet" : esc(fmtRate(r.network_throughput_bytes_s))}</span>
+        <span>Reliability: ${esc(Number(r.worker_reliability ?? 0).toFixed(2))}</span>
       </li>`).join("") || `<li class="muted">No remote workers connected.</li>`;
 
     $("peerList").innerHTML = (state.connections.peers || []).map((p) => `
@@ -557,19 +894,94 @@
       toast("Dashboard refresh failed: " + e.message, true);
     }
   }
+  function renderOllamaEndpoints(data) {
+    const list = data.endpoints || [];
+    if (!list.length) {
+      $("ollamaEndpoints").innerHTML = `<span class="muted">No endpoints configured.</span>`;
+      return;
+    }
+    $("ollamaEndpoints").innerHTML = list.map((e) => {
+      const health = e.healthy === true ? "healthy" : e.healthy === false ? "unhealthy" : "unprobed";
+      const rtt = e.rtt_ms === null || e.rtt_ms === undefined ? "Unknown" : fmtMs(e.rtt_ms);
+      const stats = e.stats || {};
+      const tok = e.measured_tokens_per_sec === null || e.measured_tokens_per_sec === undefined
+        ? "Unknown" : Number(e.measured_tokens_per_sec).toFixed(2) + " tok/s";
+      const err = stats.last_error ? ` · ${esc(stats.last_error)}` : "";
+      return `<div class="metric"><div class="label">${esc(e.name)} · ${esc(health)}</div>` +
+        `<div class="value mono" style="font-size:12px">${esc(e.endpoint)}</div>` +
+        `<div class="muted" style="font-size:11px">RTT ${esc(rtt)} · ${esc(tok)} · ok ${esc(stats.successes ?? 0)}/${esc(stats.attempts ?? 0)}${err}</div></div>`;
+    }).join("");
+  }
+  async function refreshOllama(probe) {
+    try {
+      const res = probe
+        ? await api("/api/ollama/probe", { method: "POST", body: "{}" })
+        : await api("/api/ollama/endpoints");
+      renderOllamaEndpoints(res);
+      if (probe) {
+        $("ollamaProbeStatus").textContent = "Routing: " + (res.routing || "latency") + " · probed";
+      }
+    } catch (e) {
+      $("ollamaProbeStatus").textContent = "Probe failed: " + e.message;
+    }
+  }
+  $("ollamaProbeBtn").addEventListener("click", () => refreshOllama(true));
 
   $("refreshBtn").addEventListener("click", refresh);
-  $("boostBenchBtn").addEventListener("click", async () => {
-    const out = $("boostBenchResult");
-    out.textContent = "Running warmup + 1 MiB benchmark…";
+  async function setSharing(enabled) {
     try {
-      const res = await api("/api/boost", { method: "POST", body: "{}" });
+      await api("/api/sharing", { method: "POST", body: JSON.stringify({ enabled }) });
+      toast(enabled ? "Auto-Boost & Share ON" : "Sharing paused");
+      await refresh();
+    } catch (e) {
+      toast("Sharing update failed: " + e.message, true);
+    }
+  }
+  $("autoShareToggle").addEventListener("change", (ev) => setSharing(ev.target.checked));
+  $("pauseShareBtn").addEventListener("click", async () => {
+    const paused = $("simpleStatusPill").textContent.trim() === "Paused";
+    await setSharing(paused);
+  });
+  $("boostBothBtn").addEventListener("click", async () => {
+    const out = $("boostBothResult");
+    out.textContent = "Warming desktop + phone…";
+    try {
+      const res = await api("/api/boost_both", { method: "POST", body: "{}" });
       out.textContent = res.summary || JSON.stringify(res);
-      toast("Boost + benchmark complete");
+      toast("Boost Both complete");
       await refresh();
     } catch (e) {
       out.textContent = "Boost failed: " + e.message;
-      toast("Boost failed: " + e.message, true);
+      toast("Boost Both failed: " + e.message, true);
+    }
+  });
+  $("runBenchmarkBtn").addEventListener("click", async () => {
+    const status = $("benchmarkStatus");
+    status.textContent = "Running local, remote and combined matrix_mul benchmark…";
+    try {
+      const report = await api("/api/benchmark", {
+        method: "POST",
+        body: JSON.stringify({ matrix_size: 512, runs: 3 })
+      });
+      status.textContent = "Benchmark complete: " + (report.timestamp || "");
+      toast("Distributed benchmark complete");
+      await refresh();
+    } catch (e) {
+      status.textContent = "Benchmark failed: " + e.message;
+      toast("Benchmark failed: " + e.message, true);
+    }
+  });
+  $("boostBenchBtn").addEventListener("click", async () => {
+    const out = $("boostBenchResult");
+    out.textContent = "Running local warmup timing test…";
+    try {
+      const res = await api("/api/boost", { method: "POST", body: "{}" });
+      out.textContent = res.summary || JSON.stringify(res);
+      toast("Warmup timing test complete");
+      await refresh();
+    } catch (e) {
+      out.textContent = "Warmup failed: " + e.message;
+      toast("Warmup failed: " + e.message, true);
     }
   });
   $("jobForm").addEventListener("submit", async (ev) => {
@@ -766,6 +1178,7 @@
   });
 
   refresh();
+  refreshOllama(false);
   setInterval(refresh, 1000);
 })();
 </script>

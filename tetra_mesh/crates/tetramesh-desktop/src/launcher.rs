@@ -26,9 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use tetramesh_desktop::tauri_commands::{
-    connect_worker_impl, get_dashboard_state_impl, get_pairing_bundle_impl,
-    initialize_tetramesh_impl, pair_device_impl, revoke_device_impl, submit_job_impl,
-    DesktopState, TetraMeshConfig,
+    boost_both_impl, connect_worker_impl, get_dashboard_state_impl, get_pairing_bundle_impl,
+    initialize_tetramesh_impl, pair_device_impl, revoke_device_impl, set_sharing_enabled_impl,
+    submit_job_impl, DesktopState, TetraMeshConfig,
 };
 
 const DEFAULT_PORT: u16 = 38421;
@@ -94,6 +94,20 @@ fn parse_args() -> Cli {
         i += 1;
     }
     cli
+}
+
+fn default_state_path() -> String {
+    if let Ok(p) = std::env::var("TETRAMESH_STATE_PATH") {
+        if !p.trim().is_empty() {
+            return p.trim().to_string();
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return format!("{home}/.local/share/tetramesh/desktop_pairings.json");
+        }
+    }
+    "tetramesh_desktop_pairings.json".to_string()
 }
 
 fn default_device_id() -> String {
@@ -359,65 +373,7 @@ fn json_error(message: impl Into<String>) -> serde_json::Value {
 }
 
 fn desktop_boost_benchmark() -> serde_json::Value {
-    if tetramesh_runtime::is_tetrakernel_disabled() {
-        return serde_json::json!({
-            "status": "disabled",
-            "summary": "TetraKernel kill-switch active — Rust fallback remains active"
-        });
-    }
-    let Some(kernel) = tetramesh_runtime::TetraKernel::load_optional() else {
-        return serde_json::json!({
-            "status": "fallback",
-            "summary": "TetraKernel not loaded — pure Rust fallback active"
-        });
-    };
-    let mut before_buf = vec![0x5Au8; 1024 * 1024];
-    let before_start = std::time::Instant::now();
-    let before_ok = kernel
-        .batch_xor_transform(&mut before_buf, 0x9e37_79b9_7f4a_7c15)
-        .is_ok();
-    let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
-
-    let warm_start = std::time::Instant::now();
-    let _ = kernel.arena_fini(42);
-    let arena_ok = kernel.arena_init(42, 64 * 1024).is_ok();
-    let ring_ok = kernel
-        .create_ring("tetramesh_laptop_boost", 64 * 1024, 4096, 0)
-        .is_ok();
-    let warmup_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
-
-    let mut after_buf = vec![0xA5u8; 1024 * 1024];
-    let after_start = std::time::Instant::now();
-    let after_ok = kernel
-        .batch_xor_transform(&mut after_buf, 0x9e37_79b9_7f4a_7c15)
-        .is_ok();
-    let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
-    let speedup = if after_ms > 0.0 {
-        before_ms / after_ms
-    } else {
-        0.0
-    };
-    let summary = format!(
-        "TetraKernel {} warmed in {:.2} ms · 1 MiB transform {:.2} ms → {:.2} ms ({:.2}×)",
-        kernel.version(),
-        warmup_ms,
-        before_ms,
-        after_ms,
-        speedup
-    );
-    serde_json::json!({
-        "status": if before_ok && after_ok { "boosted" } else { "partial" },
-        "kernel_version": kernel.version(),
-        "library_path": kernel.library_path().display().to_string(),
-        "warmup_ms": warmup_ms,
-        "before_ms": before_ms,
-        "after_ms": after_ms,
-        "speedup": speedup,
-        "arena": arena_ok,
-        "ring": ring_ok,
-        "benchmark": "TetraKernel batch_xor_transform 1 MiB before/after warmup",
-        "summary": summary
-    })
+    tetramesh_desktop::warmup::desktop_boost_benchmark()
 }
 
 async fn handle_client(
@@ -489,9 +445,12 @@ async fn handle_client(
             .await;
             return Ok(());
         }
-        let result = tokio::task::spawn_blocking(desktop_boost_benchmark)
-            .await
-            .unwrap_or_else(|e| serde_json::json!({ "status": "error", "summary": e.to_string() }));
+        let result = match state.app().await {
+            Ok(app) => app.run_desktop_warmup().await,
+            Err(_) => tokio::task::spawn_blocking(desktop_boost_benchmark)
+                .await
+                .unwrap_or_else(|e| serde_json::json!({ "status": "error", "summary": e.to_string() })),
+        };
         json_response(&mut stream, 200, result).await;
         return Ok(());
     }
@@ -526,13 +485,121 @@ async fn handle_client(
             Err(e) => json_response(&mut stream, 500, json_error(e)).await,
         },
         ("POST", "/api/boost") => {
-            let result = tokio::task::spawn_blocking(desktop_boost_benchmark)
-                .await
-                .unwrap_or_else(|e| {
-                    serde_json::json!({ "status": "error", "summary": e.to_string() })
-                });
+            let result = match state.app().await {
+                Ok(app) => app.run_desktop_warmup().await,
+                Err(_) => tokio::task::spawn_blocking(desktop_boost_benchmark)
+                    .await
+                    .unwrap_or_else(|e| {
+                        serde_json::json!({ "status": "error", "summary": e.to_string() })
+                    }),
+            };
             json_response(&mut stream, 200, result).await;
         }
+        ("POST", "/api/sharing") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            match set_sharing_enabled_impl(&state, enabled).await {
+                Ok(body) => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or_else(|_| json_error(body));
+                    json_response(&mut stream, 200, parsed).await;
+                }
+                Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+            }
+        }
+        ("GET", "/api/ollama/endpoints") => {
+            let router = state.ollama_router();
+            let payload = serde_json::json!({
+                "routing": router.strategy().as_str(),
+                "endpoints": router.status(),
+            });
+            json_response(&mut stream, 200, payload).await;
+        }
+        ("POST", "/api/ollama/probe") => {
+            let router = state.ollama_router();
+            let routing = router.strategy().as_str();
+            let statuses = tokio::task::spawn_blocking(move || router.probe_all())
+                .await
+                .unwrap_or_default();
+            json_response(
+                &mut stream,
+                200,
+                serde_json::json!({ "routing": routing, "endpoints": statuses }),
+            )
+            .await;
+        }
+        ("POST", "/api/ollama/generate") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let prompt = value
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let model = value
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| std::env::var("TETRAMESH_OLLAMA_MODEL").ok())
+                .unwrap_or_else(|| "gemma2:2b".to_string());
+            let keep_alive = value
+                .get("keep_alive")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| std::env::var("TETRAMESH_OLLAMA_KEEP_ALIVE").ok())
+                .unwrap_or_else(|| "30m".to_string());
+            let options = value
+                .get("options")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let router = state.ollama_router();
+            let request = tetramesh_desktop::ollama_router::GenerateRequest {
+                model,
+                prompt,
+                keep_alive,
+                options,
+            };
+            let result = tokio::task::spawn_blocking(move || router.route_generate(&request))
+                .await
+                .unwrap_or_else(|e| Err(format!("generate task failed: {e}")));
+            match result {
+                Ok(routed) => json_response(&mut stream, 200, routed.into_api_value()).await,
+                Err(e) => json_response(&mut stream, 502, json_error(e)).await,
+            }
+        }
+        ("POST", "/api/boost_both") => match boost_both_impl(&state).await {
+            Ok(body) => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or_else(|_| json_error(body));
+                json_response(&mut stream, 200, parsed).await;
+            }
+            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+        },
+        ("POST", "/api/reconnect") => match state.app().await {
+            Ok(app) => {
+                let count = app.reconnect_trusted_peers().await;
+                json_response(
+                    &mut stream,
+                    200,
+                    serde_json::json!({ "reconnected": count }),
+                )
+                .await
+            }
+            Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+        },
         ("POST", "/api/pair_connect") => {
             let value: serde_json::Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -692,6 +759,78 @@ async fn handle_client(
                 Err(e) => json_response(&mut stream, 400, json_error(e)).await,
             }
         }
+        ("POST", "/api/submit_combined") => {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            let form: tetramesh_desktop::JobSubmissionForm =
+                match serde_json::from_str(&body) {
+                    Ok(form) => form,
+                    Err(e) => {
+                        json_response(&mut stream, 400, json_error(format!("invalid job form: {e}")))
+                            .await;
+                        return Ok(());
+                    }
+                };
+            match state.app().await {
+                Ok(app) => match app.submit_combined_job(form).await {
+                    Ok(job_id) => json_response(
+                        &mut stream,
+                        200,
+                        serde_json::json!({ "job_id": job_id }),
+                    )
+                    .await,
+                    Err(e) => json_response(&mut stream, 400, json_error(e.to_string())).await,
+                },
+                Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+            }
+        }
+        ("GET", "/api/benchmark") => match state.app().await {
+            Ok(app) => {
+                let report = app.dashboard_state().await.benchmark;
+                json_response(
+                    &mut stream,
+                    200,
+                    serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
+                )
+                .await
+            }
+            Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+        },
+        ("POST", "/api/benchmark") => {
+            let value: serde_json::Value = if req.body.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}")))
+                            .await;
+                        return Ok(());
+                    }
+                }
+            };
+            let matrix_size = value
+                .get("matrix_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512)
+                .clamp(2, 1024) as u32;
+            let runs = value
+                .get("runs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .clamp(1, 20) as usize;
+            match state.app().await {
+                Ok(app) => match app.run_benchmark(matrix_size, runs).await {
+                    Ok(report) => json_response(
+                        &mut stream,
+                        200,
+                        serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
+                    )
+                    .await,
+                    Err(e) => json_response(&mut stream, 400, json_error(e.to_string())).await,
+                },
+                Err(e) => json_response(&mut stream, 500, json_error(e.to_string())).await,
+            }
+        }
         ("POST", "/api/cancel") => {
             let value: serde_json::Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -840,6 +979,7 @@ async fn main() {
     let config = TetraMeshConfig {
         device_id: device_id.clone(),
         device_name: Some(device_name.clone()),
+        state_path: Some(default_state_path()),
     };
     let config_json = match serde_json::to_string(&config) {
         Ok(v) => v,
@@ -904,15 +1044,27 @@ async fn main() {
         open_browser(&url);
     }
 
-    // Automatic USB pairing/connection: when an authorized ADB device is
-    // attached, bridge both loopback pairing endpoints and connect the worker
-    // without manual steps. Wi-Fi/Bluetooth setup prompt remains on Android.
+    // Automatic USB pairing/connection + trusted-peer reconnect: when an
+    // authorized ADB device is attached, bridge both loopback pairing
+    // endpoints and connect the worker without manual steps. Trusted peers
+    // with known endpoints are retried while sharing is enabled.
     let auto_state = state.clone();
     let launcher_port = addr.port();
     tokio::spawn(async move {
+        let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            tick += 1;
             let _ = usb_auto_tick(&auto_state, launcher_port).await;
+            if let Ok(app) = auto_state.app().await {
+                if tick.is_multiple_of(5) {
+                    let _ = app.reconnect_trusted_peers().await;
+                }
+                // Bounded remote telemetry update on the same 2s cadence
+                // (skipped automatically while sharing is paused or a worker
+                // channel is busy with a job).
+                let _ = app.poll_remote_telemetry().await;
+            }
         }
     });
 
@@ -981,6 +1133,9 @@ async fn usb_auto_tick(state: &DesktopState, launcher_port: u16) {
     let Ok(app) = state.app().await else {
         return;
     };
+    if !app.is_sharing_enabled().await {
+        return;
+    }
     for (serial, device_state) in devices {
         if device_state != "device" {
             continue;

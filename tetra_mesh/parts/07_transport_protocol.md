@@ -561,6 +561,16 @@ enum TmpBody {
 }
 ```
 
+**Remote resource telemetry (Revision 2.22):** `ResourceMetrics` in
+`ResourceRequest`/`ResourceResponse`/`ResourceUpdate` carries optional,
+backward-compatible fields (all `#[serde(default)]`): aggregate
+`cpu_usage_pct`, `per_core_cpu_usage_pct`, `memory_total_bytes`,
+`memory_available_bytes`, `memory_usage_pct`, `network_rx_bytes_s`,
+`network_tx_bytes_s`, `battery_pct`, `thermal_state`, `temperature_c`,
+`active_jobs`, `completed_jobs`, `failed_jobs`, and `execution_time_ms`.
+Missing fields decode as `None`/empty and are displayed as unknown; the
+coordinator sanitises/clamps values before display (Section 29.6).
+
 ### 14.4 Message Flow Examples
 
 **Job Submission:**

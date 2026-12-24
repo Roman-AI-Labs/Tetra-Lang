@@ -42,8 +42,8 @@ local.properties
 .continue/
 opencode.jsonc
 ~/
-home/
-tmp/
+/home/
+/tmp/
 showcase_out/
 benchmarks/results/
 benchmarks/results_live/

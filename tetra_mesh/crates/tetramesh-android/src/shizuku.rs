@@ -35,6 +35,17 @@ pub enum ShizukuMode {
 }
 
 impl ShizukuMode {
+    /// Canonical snake_case wire label (matches the serde representation and
+    /// the Kotlin `PermissionBridge` / `ResourceReading` contract).
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            ShizukuMode::Unavailable => "unavailable",
+            ShizukuMode::Standard => "standard",
+            ShizukuMode::Advanced => "advanced",
+            ShizukuMode::Degraded => "degraded",
+        }
+    }
+
     /// Whether fine-grained telemetry is available (STANDARD or ADVANCED).
     pub fn telemetry_available(self) -> bool {
         matches!(self, ShizukuMode::Standard | ShizukuMode::Advanced)
@@ -628,5 +639,21 @@ mod tests {
             ShizukuMode::Standard.to_wire(),
             Some(tetramesh_transport::tmp::ShizukuMode::Standard)
         );
+        // The JSON/JNI contract with Kotlin uses snake_case strings; a
+        // Debug-format mismatch previously made every ResourceReading fail
+        // deserialisation on device.
+        assert_eq!(ShizukuMode::Unavailable.as_wire_str(), "unavailable");
+        assert_eq!(ShizukuMode::Standard.as_wire_str(), "standard");
+        assert_eq!(ShizukuMode::Advanced.as_wire_str(), "advanced");
+        assert_eq!(ShizukuMode::Degraded.as_wire_str(), "degraded");
+        for mode in [
+            ShizukuMode::Unavailable,
+            ShizukuMode::Standard,
+            ShizukuMode::Advanced,
+            ShizukuMode::Degraded,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", mode.as_wire_str()));
+        }
     }
 }

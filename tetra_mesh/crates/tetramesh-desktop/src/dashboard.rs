@@ -34,6 +34,8 @@ pub enum DeviceRole {
 /// (Section 24.3). This is the single snapshot the frontend renders from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardState {
+    /// Simple Mode summary (default home screen; Advanced keeps full details).
+    pub simple: SimpleModeState,
     /// Session summary (Section 27.2).
     pub session: SessionStats,
     /// Phase lifecycle header and trail (Sections 26.3, 28).
@@ -50,6 +52,9 @@ pub struct DashboardState {
     pub topology: TopologyState,
     /// Optional TetraKernel acceleration status (Section 23).
     pub tetrakernel: TetrakernelStatus,
+    /// Last measured local/remote/combined distributed benchmark report.
+    #[serde(default)]
+    pub benchmark: BenchmarkReport,
     /// Recovery audit history (Section 33.7 / M12).
     pub recovery_history: Vec<RecoveryHistoryEntry>,
     /// Monotonic snapshot sequence, so the frontend can detect stale polls.
@@ -58,6 +63,41 @@ pub struct DashboardState {
     pub generated_at: String,
     /// The desktop backend version.
     pub desktop_version: String,
+}
+
+/// Simple Mode summary for the default home screen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimpleModeState {
+    /// Master "Auto-Boost & Share" toggle (ON by default).
+    pub auto_boost_share: bool,
+    /// Single "Pause Sharing" kill-switch state (inverse of auto_boost_share).
+    pub sharing_paused: bool,
+    /// Plain-English status: "Sharing automatically" / "Paused".
+    pub status_line: String,
+    /// Connected phone/worker summary for the Phone Link card.
+    pub phone: Option<SimplePhoneLink>,
+    /// Combined measured cores across local + online workers (None if unknown).
+    pub total_cores: Option<u32>,
+    /// Combined measured memory across local + online workers (None if unknown).
+    pub total_memory_bytes: Option<u64>,
+    /// Local desktop warmup result summary (honest warmup/transform timing).
+    pub warmup_summary: Option<String>,
+    /// Local desktop warmup ratio, when measured.
+    pub warmup_ratio: Option<f64>,
+    /// Number of online workers contributing resources.
+    pub online_workers: u32,
+}
+
+/// Phone Link card entry for Simple Mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimplePhoneLink {
+    pub device_id: String,
+    pub device_id_short: String,
+    pub device_name: String,
+    pub transport: Option<String>,
+    pub status: String,
+    pub trusted: bool,
+    pub rtt_ms: Option<f64>,
 }
 
 /// Session statistics (Section 27.2).
@@ -134,10 +174,34 @@ pub struct PhaseDetail {
 pub struct ResourceMonitorState {
     pub local: LocalResourceSnapshot,
     pub remotes: Vec<RemoteResourceSnapshot>,
+    /// Explicit local/remote/cluster summary so remote Android CPU cores are
+    /// never presented as local Linux scheduler-managed processors.
+    pub cluster: ClusterSummary,
     /// Hex-enumerated CPU core slots (Section 29.5), e.g. `[1,1,0,0]`.
     pub cpu_core_slots: Vec<bool>,
     /// Hex-enumerated job slots, e.g. `[true, true, false, false]`.
     pub job_slots: Vec<bool>,
+}
+
+/// Cluster resource summary distinguishing local, remote, and total reported
+/// capacity. Only online workers contribute; missing values stay `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClusterSummary {
+    /// Logical CPUs available to the local Linux host.
+    pub local_logical_cpus: u32,
+    /// Sum of reported logical CPUs across online remote workers.
+    pub remote_logical_cpus: Option<u32>,
+    /// Local + remote reported logical CPUs when every online worker reported.
+    pub total_reported_cluster_cpus: Option<u32>,
+    /// Number of online remote devices.
+    pub connected_remote_devices: u32,
+    /// Online workers currently able to accept jobs (ready/busy, not throttled).
+    pub available_worker_capacity: u32,
+    /// Remote jobs currently executing across online workers.
+    pub active_distributed_jobs: u32,
+    pub local_memory_available_bytes: Option<u64>,
+    pub remote_memory_available_bytes: Option<u64>,
+    pub total_reported_cluster_memory_bytes: Option<u64>,
 }
 
 /// Local resource metrics (Section 29.2).
@@ -148,29 +212,68 @@ pub struct LocalResourceSnapshot {
     pub cpu_usage_system_pct: f32,
     pub memory_rss_bytes: u64,
     pub memory_available_bytes: u64,
+    /// Local physical memory total, when procfs supplied it.
+    pub memory_total_bytes: Option<u64>,
+    /// Local memory utilisation percentage (used / total), when measured.
+    pub memory_usage_pct: Option<f32>,
     pub active_jobs: usize,
     pub queued_jobs: usize,
     pub network_rx_bytes_s: f64,
     pub network_tx_bytes_s: f64,
     pub uptime_ms: u64,
+    /// Logical CPUs visible to the local host scheduler.
+    pub logical_cpus: u32,
 }
 
 /// Remote resource metrics (Section 29.3).
+///
+/// All values are honest user-space measurements reported by the remote worker
+/// or observed by the coordinator. Remote logical CPUs are **not** local Linux
+/// CPUs and never appear in local CPU slots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteResourceSnapshot {
     pub device_id: String,
     /// Truncated device id for display (Section 26.2 rule 5: PII never shown).
     pub device_id_short: String,
+    pub device_name: String,
+    /// `"usb"`, `"usb-consumer"`, `"wifi"`, or `"bluetooth"` when known.
+    pub transport: Option<String>,
+    /// Whether a live authenticated TMP channel is currently connected.
+    pub online: bool,
+    /// `"ready"`, `"busy"`, `"throttled"`, or `"offline"`.
+    pub worker_status: String,
     pub timestamp: String,
-    /// `None` until the worker supplies a live CPU sample (Section 26.2 rule 1).
+    /// Worker CPU architecture reported in capability negotiation.
+    pub arch: Option<String>,
+    /// Aggregate CPU utilisation percentage (0-100), when measured.
+    pub cpu_usage_pct: Option<f32>,
+    /// Per-logical-core utilisation percentages (0-100), empty if unavailable.
+    pub per_core_cpu_usage_pct: Vec<f32>,
+    /// Derived idle percentage for compatibility (`100 - cpu_usage_pct`).
     pub cpu_available_pct: Option<f32>,
-    pub memory_available_bytes: u64,
-    /// Worker CPU core count reported in capability negotiation, if known.
+    /// Total device memory in bytes, when reported.
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    /// Memory utilisation percentage (used / total), when measured.
+    pub memory_usage_pct: Option<f32>,
+    /// Worker logical CPU count reported in capability negotiation, if known.
     pub cpu_cores: Option<u32>,
+    /// Current remote jobs executing on this worker.
     pub active_jobs: usize,
+    /// Jobs completed by this worker in the coordinator session/history.
+    pub completed_jobs: u64,
+    /// Cumulative worker execution time in milliseconds.
+    pub worker_execution_time_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_pct: Option<u8>,
     pub thermal_state: ThermalState,
+    /// Device temperature in °C when available; `None` renders as Unavailable.
+    pub temperature_c: Option<f32>,
+    /// Measured worker network receive rate in bytes/second, when reported.
+    pub network_rx_bytes_s: Option<f64>,
+    /// Measured worker network transmit rate in bytes/second, when reported.
+    pub network_tx_bytes_s: Option<f64>,
+    /// Measured control-plane round-trip latency in milliseconds.
     pub network_latency_ms: f64,
     /// `None` until throughput is actually measured (Section 26.2 rule 1).
     pub network_throughput_bytes_s: Option<f64>,
@@ -373,6 +476,61 @@ pub struct TetrakernelStatus {
     pub library_path: Option<String>,
     pub features: Vec<String>,
     pub kill_switch_active: bool,
+}
+
+/// One measured benchmark repetition (all fields measured; no estimates).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BenchmarkSample {
+    pub run: u32,
+    pub local_ms: f64,
+    pub remote_wall_ms: f64,
+    pub remote_worker_exec_ms: u64,
+    pub remote_local_baseline_ms: u64,
+    pub remote_submit_wall_ms: f64,
+    pub remote_checksum_verified: bool,
+    pub combined_total_ms: f64,
+    pub combined_local_half_exec_ms: f64,
+    pub combined_remote_wall_ms: f64,
+    pub combined_remote_worker_exec_ms: u64,
+    pub combined_verification_ms: f64,
+    pub combined_matches_local: bool,
+}
+
+/// Reproducible distributed benchmark visibility (Section 38).
+///
+/// Fields stay `None` until a real benchmark run has measured them; the UI
+/// never substitutes synthetic performance numbers.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BenchmarkReport {
+    pub timestamp: Option<String>,
+    pub workload: Option<String>,
+    pub matrix_size: Option<u32>,
+    pub runs: Option<u32>,
+    pub local_median_ms: Option<f64>,
+    pub remote_median_ms: Option<f64>,
+    pub combined_median_ms: Option<f64>,
+    pub remote_worker_exec_median_ms: Option<f64>,
+    pub remote_local_baseline_median_ms: Option<f64>,
+    pub remote_dispatch_transfer_overhead_median_ms: Option<f64>,
+    pub combined_local_half_median_ms: Option<f64>,
+    pub combined_remote_wall_median_ms: Option<f64>,
+    pub combined_remote_worker_exec_median_ms: Option<f64>,
+    pub combined_verification_median_ms: Option<f64>,
+    pub combined_orchestration_overhead_median_ms: Option<f64>,
+    pub speedup_remote: Option<f64>,
+    pub speedup_combined: Option<f64>,
+    pub remote_checksum_verified: Option<bool>,
+    pub combined_matches_local: Option<bool>,
+    pub worker_device_id: Option<String>,
+    pub worker_device_name: Option<String>,
+    pub transport: Option<String>,
+    pub telemetry_cpu_pct: Option<f32>,
+    pub telemetry_memory_usage_pct: Option<f32>,
+    pub telemetry_temperature_c: Option<f32>,
+    pub telemetry_battery_pct: Option<u8>,
+    pub telemetry_thermal_state: Option<ThermalState>,
+    pub samples: Vec<BenchmarkSample>,
+    pub notes: Vec<String>,
 }
 
 /// A recovery audit entry surfaced in the dashboard "Recovery History" tab
@@ -673,6 +831,17 @@ mod tests {
     #[test]
     fn dashboard_state_serialises_to_json() {
         let state = DashboardState {
+            simple: SimpleModeState {
+                auto_boost_share: true,
+                sharing_paused: false,
+                status_line: "Sharing automatically".into(),
+                phone: None,
+                total_cores: None,
+                total_memory_bytes: None,
+                warmup_summary: None,
+                warmup_ratio: None,
+                online_workers: 0,
+            },
             session: SessionStats::default(),
             phase: PhaseExplorerState {
                 current_phase: 0,
@@ -687,13 +856,17 @@ mod tests {
                     cpu_usage_system_pct: 0.0,
                     memory_rss_bytes: 0,
                     memory_available_bytes: 0,
+                    memory_total_bytes: None,
+                    memory_usage_pct: None,
                     active_jobs: 0,
                     queued_jobs: 0,
                     network_rx_bytes_s: 0.0,
                     network_tx_bytes_s: 0.0,
                     uptime_ms: 0,
+                    logical_cpus: 1,
                 },
                 remotes: vec![],
+                cluster: ClusterSummary::default(),
                 cpu_core_slots: vec![],
                 job_slots: vec![],
             },
@@ -733,6 +906,7 @@ mod tests {
                 },
             },
             tetrakernel: TetrakernelStatus::default(),
+            benchmark: BenchmarkReport::default(),
             recovery_history: vec![],
             snapshot_seq: 0,
             generated_at: "now".into(),

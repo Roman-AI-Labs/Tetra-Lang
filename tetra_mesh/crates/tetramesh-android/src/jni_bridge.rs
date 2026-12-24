@@ -469,7 +469,7 @@ mod tests {
 
         // The Shizuku probe path transitions the mode to STANDARD.
         let mode = NativeBridge::update_shizuku(true, true, true, false, 34);
-        assert!(mode.contains("Standard"), "mode: {mode}");
+        assert!(mode.contains("standard"), "mode: {mode}");
     }
 
     #[test]

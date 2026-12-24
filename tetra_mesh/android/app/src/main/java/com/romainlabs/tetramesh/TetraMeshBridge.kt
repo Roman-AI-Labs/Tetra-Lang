@@ -234,6 +234,12 @@ data class ResourceReading(
     @SerialName("thermal_headroom") val thermalHeadroom: Float? = null,
     @SerialName("memory_used_ratio") val memoryUsedRatio: Float,
     @SerialName("shizuku_mode") val shizukuMode: String,
+    /** Device temperature in °C when the public battery broadcast provides it. */
+    @SerialName("temperature_c") val temperatureC: Float? = null,
+    /** Cumulative network RX bytes from Android TrafficStats (permission-free). */
+    @SerialName("network_rx_bytes_total") val networkRxBytesTotal: Long? = null,
+    /** Cumulative network TX bytes from Android TrafficStats (permission-free). */
+    @SerialName("network_tx_bytes_total") val networkTxBytesTotal: Long? = null,
 )
 
 /** Mirrors `ResourceVerdict` (`resources.rs`, tagged by `verdict`). */

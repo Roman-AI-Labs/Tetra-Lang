@@ -17,16 +17,19 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use tetramesh_core::{
-    job_phase_key, DeviceId, Job, JobError, JobId, JobState, OperationId, Phase,
-    PhaseBoundHandle, ResourceBudget, SessionId, TetraPhaseRuntime,
+    job_phase_key, DeviceId, ExecutionMode, Job, JobError, JobId, JobMetadata, JobState,
+    OperationCategory, OperationId, Phase, PhaseBoundHandle, ResourceBudget, SessionId,
+    TetraPhaseRuntime,
 };
 use tetramesh_runtime::{RecoveryManager, WorkloadExecutor};
 use tetramesh_scheduler::scheduler::SchedulingTarget;
@@ -34,21 +37,30 @@ use tetramesh_scheduler::{
     CapabilityBroker, DistributionStrategy, PhaseLinkScheduler, QueuePolicy, WorkloadRegistry,
 };
 use tetramesh_transport::tmp::{
-    DeviceCapabilities, DeviceInfo as TmpDeviceInfo, JobPayload, Platform as TmpPlatform, TmpBody,
-    TransportType,
+    DeviceCapabilities, DeviceInfo as TmpDeviceInfo, JobPayload, Platform as TmpPlatform,
+    ResourceMetrics, TmpBody, TransportType,
 };
 use tetramesh_transport::{
     DeviceIdentity, PairingPayload, TlsConfig, TmpChannel, TrustStore,
 };
 
+use crate::combined::{
+    assemble_matrix_mul_output, matrix_mul_input_seeded, parse_matrix_mul_input,
+    split_matrix_mul_input,
+};
 use crate::dashboard::{
-    phase_name, short_id, AdaptiveTransportState, ClusterStats, ConnectionControlState,
-    DashboardError, DashboardState, DeviceRole, FailoverEvent, JobRow, JobStatusLabel,
-    JobSubmissionForm, LocalResourceSnapshot, OperationSummary, PairingRecord, PeerView,
-    PhaseDetail, PhaseExplorerState, PhaseTrailEntry, RecoveryHistoryEntry,
-    RemoteResourceSnapshot, ResourceMonitorState, SessionStats, SpeedupPoint, TetrakernelStatus,
-    TopologyEdge, TopologyNode, TopologyState, TransportHealth, TransportPreferenceMode,
-    TransportPreferences, TransportStatusView, TrustStatus, WorkloadControlState,
+    phase_name, short_id, AdaptiveTransportState, BenchmarkReport, BenchmarkSample, ClusterStats,
+    ClusterSummary, ConnectionControlState, DashboardError, DashboardState, DeviceRole,
+    FailoverEvent, InputSource, JobRow, JobStatusLabel, JobSubmissionForm, LocalResourceSnapshot,
+    OperationSummary, PairingRecord, PeerView, PhaseDetail, PhaseExplorerState, PhaseTrailEntry,
+    RecoveryHistoryEntry, RemoteResourceSnapshot, ResourceMonitorState, SessionStats,
+    SimpleModeState, SimplePhoneLink, SpeedupPoint, TetrakernelStatus, TopologyEdge, TopologyNode,
+    TopologyState, TransportHealth, TransportPreferenceMode, TransportPreferences,
+    TransportStatusView, TrustStatus, WorkloadControlState,
+};
+use crate::remote_telemetry::{
+    architecture_label, derive_worker_status, sanitize_resource_metrics, SanitizedTelemetry,
+    REMOTE_TELEMETRY_TIMEOUT_MS,
 };
 use crate::telemetry::LocalTelemetrySampler;
 
@@ -109,15 +121,46 @@ struct DesktopInner {
     transport_preferences: TransportPreferences,
     transport_failover_history: Vec<FailoverEvent>,
     snapshot_seq: u64,
+
+    // Simple Mode: Auto-Boost & Share master switch + honest warmup summary.
+    sharing_enabled: bool,
+    warmup_summary: Option<String>,
+    warmup_ratio: Option<f64>,
+    benchmark: BenchmarkReport,
+    state_path: Option<PathBuf>,
 }
 
 struct PairedDeviceInfo {
     device_id: DeviceId,
     device_name: String,
     fingerprint: String,
+    certificate_hex: String,
     first_paired_at: DateTime<Utc>,
     last_connected_at: Option<DateTime<Utc>>,
     trust_status: TrustStatus,
+    last_endpoint: Option<String>,
+    last_transport: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedDesktopState {
+    #[serde(default)]
+    pairings: Vec<PersistedPairing>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedPairing {
+    device_id: String,
+    device_name: String,
+    fingerprint: String,
+    certificate_hex: String,
+    first_paired_at: String,
+    last_connected_at: Option<String>,
+    trust_status: String,
+    #[serde(default)]
+    last_endpoint: Option<String>,
+    #[serde(default)]
+    last_transport: Option<String>,
 }
 
 struct RemoteWorker {
@@ -131,6 +174,7 @@ struct RemoteWorkerView {
     endpoint: String,
     rtt_ms: Option<f64>,
     throughput_bytes_s: Option<f64>,
+    online: bool,
 }
 
 struct RemoteJobOutcome {
@@ -138,6 +182,18 @@ struct RemoteJobOutcome {
     checksum: [u8; 32],
     execution_time_ms: u64,
     distributed_wall_ms: f64,
+}
+
+struct CombinedOutcome {
+    worker_id: DeviceId,
+    local_exec_ms: f64,
+    local_execution_time_ms: u64,
+    remote_wall_ms: f64,
+    remote_worker_exec_ms: u64,
+    remote_transfer_bytes: u64,
+    total_wall_ms: f64,
+    verification_ms: f64,
+    output: Vec<u8>,
 }
 
 impl DesktopApp {
@@ -152,6 +208,16 @@ impl DesktopApp {
         local_device: DeviceId,
         device_name: String,
     ) -> Result<Arc<Self>, DashboardError> {
+        Self::initialize_with_storage(local_device, device_name, None)
+    }
+
+    /// Create and initialise the desktop backend with optional persisted
+    /// trusted-peer pairing history (used by the installed desktop launcher).
+    pub fn initialize_with_storage(
+        local_device: DeviceId,
+        device_name: String,
+        state_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>, DashboardError> {
         let registry = WorkloadRegistry::load_embedded()
             .map_err(|e| DashboardError::Runtime(format!("workload registry: {e}")))?;
         let executor = WorkloadExecutor::with_auto_tetrakernel();
@@ -165,8 +231,7 @@ impl DesktopApp {
         let identity = DeviceIdentity::generate(&local_device.0)
             .map_err(|e| DashboardError::Runtime(format!("identity generation: {e}")))?;
 
-        let app = DesktopApp {
-            inner: Mutex::new(DesktopInner {
+        let mut inner = DesktopInner {
                 initialized: true,
                 session_id: SessionId(uuid::Uuid::new_v4()),
                 local_device,
@@ -201,9 +266,14 @@ impl DesktopApp {
                 transport_preferences: TransportPreferences::default(),
                 transport_failover_history: Vec::new(),
                 snapshot_seq: 0,
-            }),
+                sharing_enabled: true,
+                warmup_summary: None,
+                warmup_ratio: None,
+                benchmark: BenchmarkReport::default(),
+                state_path,
         };
-        Ok(Arc::new(app))
+        load_persisted_pairings(&mut inner);
+        Ok(Arc::new(DesktopApp { inner: Mutex::new(inner) }))
     }
 
     /// This desktop's QR pairing payload (Sections 31.2, 36.4).
@@ -226,6 +296,8 @@ impl DesktopApp {
             .verified_certificate()
             .map_err(|e| DashboardError::InvalidInput(format!("pairing QR: {e}")))?;
         let fp = tetramesh_transport::certificate_fingerprint(&cert).to_colon_hex();
+        let cert_hex = hex_encode(&cert.0);
+        let advertised = payload.socket_addr().ok().flatten();
         let mut inner = self.inner.lock().await;
         payload
             .pin_into(&mut inner.trust_store)
@@ -238,16 +310,27 @@ impl DesktopApp {
             .and_modify(|info| {
                 info.device_name = payload.device_name.clone();
                 info.fingerprint = fp.clone();
+                info.certificate_hex = cert_hex.clone();
                 info.trust_status = TrustStatus::Trusted;
+                if let Some(addr) = advertised {
+                    info.last_endpoint = Some(addr.to_string());
+                    if info.last_transport.is_none() {
+                        info.last_transport = Some("wifi".to_string());
+                    }
+                }
             })
             .or_insert_with(|| PairedDeviceInfo {
                 device_id: device_id.clone(),
                 device_name: payload.device_name.clone(),
                 fingerprint: fp,
+                certificate_hex: cert_hex,
                 first_paired_at: now,
                 last_connected_at: None,
                 trust_status: TrustStatus::Trusted,
+                last_endpoint: advertised.map(|a| a.to_string()),
+                last_transport: advertised.map(|_| "wifi".to_string()),
             });
+        save_persisted_pairings(&inner);
         Ok(device_id)
     }
 
@@ -270,6 +353,7 @@ impl DesktopApp {
             .remote_resources
             .retain(|r| r.device_id != device_id.0);
         inner.scheduler.deregister_worker(device_id).await;
+        save_persisted_pairings(&inner);
         Ok(removed)
     }
 
@@ -445,6 +529,23 @@ impl DesktopApp {
             )));
         }
 
+        // Request the initial resource telemetry as part of the automatic
+        // discovery sequence (Section 29.3). A worker that does not support
+        // telemetry may reply with a TMP Error; a hung peer fails the connect
+        // rather than leaving the channel desynchronised.
+        let telemetry_reply = tokio::time::timeout(
+            Duration::from_millis(REMOTE_TELEMETRY_TIMEOUT_MS.max(2_000)),
+            channel.request(TmpBody::ResourceRequest {}),
+        )
+        .await
+        .map_err(|_| DashboardError::Runtime("resource telemetry request timed out".into()))?
+        .map_err(|e| DashboardError::Runtime(format!("resource telemetry: {e}")))?;
+        let initial_metrics: Option<ResourceMetrics> = match telemetry_reply.body {
+            TmpBody::ResourceResponse { metrics } => Some(metrics),
+            TmpBody::Error { .. } => None,
+            _ => None,
+        };
+
         let remote_worker = Arc::new(Mutex::new(RemoteWorker { channel }));
 
         let mut inner = self.inner.lock().await;
@@ -455,6 +556,10 @@ impl DesktopApp {
             .try_register_worker(expected_device_id.clone(), capabilities.clone())
             .await
             .map_err(|e| DashboardError::Runtime(format!("register worker: {e}")))?;
+        inner
+            .scheduler
+            .set_worker_latency(expected_device_id, rtt_ms)
+            .await;
         let previous_transport = inner
             .remote_views
             .get(expected_device_id)
@@ -487,30 +592,45 @@ impl DesktopApp {
             RemoteWorkerView {
                 device_id: expected_device_id.clone(),
                 device_name: device_name.clone(),
-                transport,
+                transport: transport.clone(),
                 endpoint: addr.to_string(),
                 rtt_ms: Some(rtt_ms),
                 throughput_bytes_s: None,
+                online: true,
             },
         );
         if let Some(info) = inner.paired_devices.get_mut(expected_device_id) {
             info.last_connected_at = Some(Utc::now());
+            info.last_endpoint = Some(addr.to_string());
+            info.last_transport = Some(transport_kind(transport.clone()).to_string());
         }
-        let now = Utc::now().to_rfc3339();
-        let snapshot = RemoteResourceSnapshot {
-            device_id: expected_device_id.0.clone(),
-            device_id_short: short_id(&expected_device_id.0),
-            timestamp: now,
-            cpu_available_pct: None,
-            memory_available_bytes: capabilities.memory_available_bytes,
-            cpu_cores: Some(capabilities.cpu_cores as u32),
-            active_jobs: 0,
-            battery_pct: capabilities.battery_pct,
-            thermal_state: capabilities.thermal_state.clone(),
-            network_latency_ms: rtt_ms,
-            network_throughput_bytes_s: None,
-            worker_reliability: 1.0,
-        };
+        save_persisted_pairings(&inner);
+        let previous = inner
+            .remote_resources
+            .iter()
+            .find(|r| r.device_id == expected_device_id.0)
+            .cloned();
+        let mut snapshot = remote_snapshot_from_capabilities(
+            expected_device_id,
+            &device_name,
+            &transport,
+            &capabilities,
+            initial_metrics.as_ref(),
+            rtt_ms,
+        );
+        if let Some(prev) = previous {
+            // Preserve historical per-device counters across reconnects.
+            snapshot.completed_jobs = snapshot.completed_jobs.max(prev.completed_jobs);
+            snapshot.worker_execution_time_ms = snapshot
+                .worker_execution_time_ms
+                .max(prev.worker_execution_time_ms);
+            snapshot.worker_reliability = prev.worker_reliability;
+            snapshot.worker_status = derive_worker_status(
+                true,
+                snapshot.active_jobs,
+                &snapshot.thermal_state,
+            );
+        }
         inner
             .remote_resources
             .retain(|r| r.device_id != expected_device_id.0);
@@ -682,10 +802,11 @@ impl DesktopApp {
             inner.queue.push(row);
         }
 
-        // Ask the PhaseLink scheduler for a target (local vs remote).
-        let target = {
+        // Ask the PhaseLink scheduler for a target (local vs remote), unless
+        // the Simple Mode "Pause Sharing" kill-switch is active.
+        let (scheduled_target, sharing_enabled) = {
             let inner = self.inner.lock().await;
-            match inner.scheduler.schedule_jobs().await {
+            let target = match inner.scheduler.schedule_jobs().await {
                 Ok(decisions) => decisions
                     .into_iter()
                     .find(|d| d.job_id == job_id)
@@ -694,7 +815,13 @@ impl DesktopApp {
                         reason: "job was not scheduled".into(),
                     }),
                 Err(e) => SchedulingTarget::Reject { reason: e },
-            }
+            };
+            (target, inner.sharing_enabled)
+        };
+        let target = if sharing_enabled {
+            scheduled_target
+        } else {
+            SchedulingTarget::Local
         };
 
         match target {
@@ -711,6 +838,708 @@ impl DesktopApp {
         }
 
         Ok(job_id.0.to_string())
+    }
+
+    /// Submit a combined local+remote `matrix_mul` job: the top half of the
+    /// output rows runs locally while the bottom half runs concurrently on a
+    /// scheduler-selected Android worker. The assembled output is verified
+    /// against a deterministic full local reference before recording success.
+    pub async fn submit_combined_job(
+        &self,
+        form: JobSubmissionForm,
+    ) -> Result<String, DashboardError> {
+        if form.operation != "matrix_mul" {
+            return Err(DashboardError::InvalidInput(
+                "combined execution currently supports matrix_mul only".into(),
+            ));
+        }
+        let input = form.input_source.resolve()?;
+        let (rows, _inner_dim, cols) =
+            parse_matrix_mul_input(&input).map_err(DashboardError::InvalidInput)?;
+        if rows < 2 {
+            return Err(DashboardError::InvalidInput(
+                "combined matrix_mul requires at least 2 rows".into(),
+            ));
+        }
+        let (session_id, local_device, category, max_output, max_cpu_ms) = {
+            let inner = self.inner.lock().await;
+            if !inner.executor.registry().is_supported("matrix_mul") {
+                return Err(DashboardError::UnknownOperation("matrix_mul".into()));
+            }
+            let category = inner
+                .executor
+                .registry()
+                .get("matrix_mul")
+                .map(|op| op.category())
+                .unwrap_or(tetramesh_core::OperationCategory::LinearAlgebra);
+            let profile = inner
+                .scheduler
+                .workload_registry_ref()
+                .get_resource_profile("matrix_mul");
+            let max_output = profile.map(|p| p.estimated_output_bytes[1]);
+            let max_cpu_ms = profile.map(|p| p.estimated_cpu_ms[1]);
+            (
+                inner.session_id.clone(),
+                inner.local_device.clone(),
+                category,
+                max_output,
+                max_cpu_ms,
+            )
+        };
+        let operation = OperationId("matrix_mul".into());
+        let job_id = JobId(uuid::Uuid::new_v4());
+        let output_bytes = (rows as u64)
+            .saturating_mul(cols as u64)
+            .saturating_mul(8);
+        let budget = ResourceBudget {
+            cpu_time_ms: max_cpu_ms.unwrap_or(1_000).max(1_000),
+            memory_bytes: input.len() as u64,
+            output_size_bytes: max_output.unwrap_or(output_bytes).max(output_bytes),
+        };
+        let job = Job {
+            job_id: job_id.clone(),
+            session_id,
+            phase_id: Phase::RemoteExecution.id(),
+            originating_device: local_device,
+            assigned_worker: None,
+            operation: operation.clone(),
+            input_checksum: tetramesh_runtime::blake3_hash(&input),
+            expected_output_schema: tetramesh_core::OutputSchema {
+                schema_id: "bytes".into(),
+                version: "1.0.0".into(),
+                schema: serde_json::json!({}),
+            },
+            priority: form.priority,
+            resource_budget: budget,
+            execution_deadline: Duration::from_secs(30),
+            retry_budget: 1,
+            state: JobState::Queued,
+            created_at: Utc::now(),
+            phase_trail: vec![],
+            metadata: tetramesh_core::JobMetadata {
+                category,
+                tags: vec!["combined".into()],
+                user_label: Some("Combined local+remote".into()),
+            },
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.total_submitted += 1;
+            let mut row = crate::dashboard::job_row(
+                &job,
+                JobStatusLabel::Executing,
+                Some(0.0),
+                None,
+                None,
+                None,
+            );
+            row.execution_mode = form.execution_mode.clone();
+            inner.queue.push(row);
+        }
+
+        let outcome = match self.execute_combined_matrix_mul(&input, form.priority).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.mark_job_failed(&job_id, e.to_string(), None).await;
+                return Err(e);
+            }
+        };
+
+        // Deterministic full local reference: verifies assembled output and
+        // provides an honest measured local baseline for the combined job row.
+        let reference_start = Instant::now();
+        let reference_executor = WorkloadExecutor::with_mvp_operations();
+        let reference_result = reference_executor.execute(&operation, &input);
+        let reference_wall_ms = reference_start.elapsed().as_secs_f64() * 1000.0;
+        let reference = match reference_result {
+            Ok(result) => result,
+            Err(e) => {
+                self.mark_job_failed(&job_id, format!("local reference failed: {e}"), None)
+                    .await;
+                return Err(DashboardError::Runtime(format!(
+                    "local reference failed: {e}"
+                )));
+            }
+        };
+        if reference.output != outcome.output {
+            self.mark_job_failed(
+                &job_id,
+                "combined output differs from deterministic local result".into(),
+                Some(outcome.total_wall_ms.round() as u64),
+            )
+            .await;
+            return Err(DashboardError::Runtime(
+                "combined output differs from deterministic local result".into(),
+            ));
+        }
+        let speedup = if outcome.total_wall_ms > 0.0 {
+            reference_wall_ms / outcome.total_wall_ms
+        } else {
+            1.0
+        };
+        let _ = self.advance_phase(Phase::ResultVerification.id()).await;
+        {
+            let mut inner = self.inner.lock().await;
+            inner.recovery.record_success();
+            inner.total_completed += 1;
+            inner.total_cpu_remote_ms += outcome.remote_worker_exec_ms;
+            inner.total_cpu_local_ms += outcome.local_execution_time_ms;
+            inner.total_bytes_transferred +=
+                outcome.remote_transfer_bytes + outcome.output.len() as u64;
+            inner.speedup_series.push(SpeedupPoint {
+                at: Utc::now().to_rfc3339(),
+                speedup,
+            });
+            if inner.speedup_series.len() > SPEEDUP_SERIES_CAP {
+                let drain = inner.speedup_series.len() - SPEEDUP_SERIES_CAP;
+                inner.speedup_series.drain(0..drain);
+            }
+            let row_id = job_id.0.to_string();
+            if let Some(row) = inner.queue.iter_mut().find(|r| r.job_id == row_id) {
+                row.worker = Some(format!(
+                    "local+{}",
+                    short_id(&outcome.worker_id.0)
+                ));
+            }
+            inner.completed_row(
+                &row_id,
+                outcome.total_wall_ms.round() as u64,
+                speedup,
+                outcome.output.len() as u64,
+            );
+        }
+        let _ = self.advance_phase(Phase::Completion.id()).await;
+        let _ = self.advance_phase(Phase::Idle.id()).await;
+        Ok(job_id.0.to_string())
+    }
+
+    async fn fail_combined_execution(
+        &self,
+        remote_job_id: &JobId,
+        worker_id: &DeviceId,
+        operation: &OperationId,
+        reason: String,
+    ) -> DashboardError {
+        {
+            let mut inner = self.inner.lock().await;
+            inner.fold_handles.remove(remote_job_id);
+            inner.scheduler.complete_job(remote_job_id).await;
+            inner
+                .scheduler
+                .record_remote_outcome(operation, worker_id, 0.0, false)
+                .await;
+            record_remote_job_finished(&mut inner, worker_id, false, 0, None);
+        }
+        DashboardError::Runtime(reason)
+    }
+
+    async fn execute_combined_matrix_mul(
+        &self,
+        input: &[u8],
+        priority: u8,
+    ) -> Result<CombinedOutcome, DashboardError> {
+        let (rows, _inner_dim, cols) =
+            parse_matrix_mul_input(input).map_err(DashboardError::InvalidInput)?;
+        if rows < 2 {
+            return Err(DashboardError::InvalidInput(
+                "combined matrix_mul requires at least 2 rows".into(),
+            ));
+        }
+        let local_rows = rows / 2;
+        let remote_rows = rows - local_rows;
+        let (local_input, remote_input) = split_matrix_mul_input(input, local_rows)
+            .map_err(DashboardError::InvalidInput)?;
+        let remote_input_len = remote_input.len();
+        let remote_output_len = (remote_rows as u64)
+            .saturating_mul(cols as u64)
+            .saturating_mul(8);
+
+        let (session_id, local_device, category, max_output, max_cpu_ms, sharing_enabled) = {
+            let inner = self.inner.lock().await;
+            let category = inner
+                .executor
+                .registry()
+                .get("matrix_mul")
+                .map(|op| op.category())
+                .unwrap_or(tetramesh_core::OperationCategory::LinearAlgebra);
+            let profile = inner
+                .scheduler
+                .workload_registry_ref()
+                .get_resource_profile("matrix_mul");
+            (
+                inner.session_id.clone(),
+                inner.local_device.clone(),
+                category,
+                profile.map(|p| p.estimated_output_bytes[1]),
+                profile.map(|p| p.estimated_cpu_ms[1]),
+                inner.sharing_enabled,
+            )
+        };
+        if !sharing_enabled {
+            return Err(DashboardError::Runtime(
+                "sharing is paused; combined execution requires a connected worker".into(),
+            ));
+        }
+        let operation = OperationId("matrix_mul".into());
+        let remote_job_id = JobId(uuid::Uuid::new_v4());
+        let remote_budget = ResourceBudget {
+            cpu_time_ms: max_cpu_ms.unwrap_or(1_000).max(1_000),
+            memory_bytes: remote_input.len() as u64,
+            output_size_bytes: max_output.unwrap_or(remote_output_len).max(remote_output_len),
+        };
+        let remote_job = Job {
+            job_id: remote_job_id.clone(),
+            session_id: session_id.clone(),
+            phase_id: Phase::RemoteExecution.id(),
+            originating_device: local_device,
+            assigned_worker: None,
+            operation: operation.clone(),
+            input_checksum: tetramesh_runtime::blake3_hash(&remote_input),
+            expected_output_schema: tetramesh_core::OutputSchema {
+                schema_id: "bytes".into(),
+                version: "1.0.0".into(),
+                schema: serde_json::json!({}),
+            },
+            priority,
+            resource_budget: remote_budget,
+            execution_deadline: Duration::from_secs(30),
+            retry_budget: 1,
+            state: JobState::Queued,
+            created_at: Utc::now(),
+            phase_trail: vec![],
+            metadata: tetramesh_core::JobMetadata {
+                category,
+                tags: vec!["combined-half".into()],
+                user_label: Some("Combined remote half".into()),
+            },
+        };
+
+        {
+            let inner = self.inner.lock().await;
+            inner
+                .scheduler
+                .submit_job_with_mode(remote_job.clone(), ExecutionMode::RemoteOnly)
+                .await
+                .map_err(DashboardError::Runtime)?;
+        }
+        let target = {
+            let inner = self.inner.lock().await;
+            let decisions = inner
+                .scheduler
+                .schedule_jobs()
+                .await
+                .map_err(DashboardError::Runtime)?;
+            decisions
+                .into_iter()
+                .find(|d| d.job_id == remote_job_id)
+                .map(|d| d.target)
+        };
+        let worker_id = match target {
+            Some(SchedulingTarget::Remote(worker_id)) => worker_id,
+            other => {
+                let inner = self.inner.lock().await;
+                inner.scheduler.complete_job(&remote_job_id).await;
+                return Err(DashboardError::Runtime(format!(
+                    "combined execution rejected: {other:?}"
+                )));
+            }
+        };
+        let remote = {
+            let inner = self.inner.lock().await;
+            inner.remote_workers.get(&worker_id).cloned()
+        };
+        let Some(remote) = remote else {
+            let inner = self.inner.lock().await;
+            inner.scheduler.complete_job(&remote_job_id).await;
+            return Err(DashboardError::Runtime(format!(
+                "worker {} is not connected",
+                worker_id.0
+            )));
+        };
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.scheduler.mark_job_dispatched(&worker_id).await;
+            if let Some(snapshot) = inner
+                .remote_resources
+                .iter_mut()
+                .find(|r| r.device_id == worker_id.0)
+            {
+                snapshot.active_jobs = snapshot.active_jobs.saturating_add(1);
+                snapshot.worker_status = derive_worker_status(
+                    true,
+                    snapshot.active_jobs,
+                    &snapshot.thermal_state,
+                );
+            }
+        }
+        for phase in [
+            Phase::WorkloadPreparation,
+            Phase::WorkloadDistribution,
+            Phase::RemoteExecution,
+        ] {
+            let _ = self.advance_phase(phase.id()).await;
+        }
+
+        let phase_key = job_phase_key(&session_id, &remote_job_id);
+        let input_bits = u64::from_le_bytes(remote_job.input_checksum[..8].try_into().unwrap());
+        let phase_handle =
+            TetraPhaseRuntime::fold_u64_bits(input_bits, Phase::WorkloadDistribution, phase_key);
+        {
+            let mut inner = self.inner.lock().await;
+            inner.fold_handles.insert(remote_job_id.clone(), phase_handle);
+        }
+
+        let local_op = operation.clone();
+        let local_task = tokio::task::spawn_blocking(move || {
+            let executor = WorkloadExecutor::with_mvp_operations();
+            let started = Instant::now();
+            let result = executor.execute(&local_op, &local_input);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            (result, elapsed_ms)
+        });
+        let overall_start = Instant::now();
+        let remote_task = dispatch_remote_job(remote, &remote_job, &remote_input);
+        let (local_join, remote_result) = tokio::join!(local_task, remote_task);
+        let total_wall_ms = overall_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (local_result, local_exec_ms) = match local_join {
+            Ok(value) => value,
+            Err(e) => {
+                return Err(self
+                    .fail_combined_execution(
+                        &remote_job_id,
+                        &worker_id,
+                        &operation,
+                        format!("local half task failed: {e}"),
+                    )
+                    .await)
+            }
+        };
+        let local_exec = match local_result {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(self
+                    .fail_combined_execution(
+                        &remote_job_id,
+                        &worker_id,
+                        &operation,
+                        format!("local half execution failed: {e}"),
+                    )
+                    .await)
+            }
+        };
+        let outcome = match remote_result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                let connection_lost = is_connection_failure(&reason);
+                let err = self
+                    .fail_combined_execution(
+                        &remote_job_id,
+                        &worker_id,
+                        &operation,
+                        reason,
+                    )
+                    .await;
+                if connection_lost {
+                    self.mark_remote_worker_offline(&worker_id).await;
+                }
+                return Err(err);
+            }
+        };
+
+        let verify_start = Instant::now();
+        let remote_checksum_ok = tetramesh_runtime::blake3_hash(&outcome.data) == outcome.checksum;
+        let local_checksum_ok =
+            tetramesh_runtime::blake3_hash(&local_exec.output) == local_exec.checksum;
+        let unfolded = {
+            let prev = TetraPhaseRuntime::enter_phase(Phase::WorkloadDistribution);
+            let result = {
+                let inner = self.inner.lock().await;
+                inner
+                    .fold_handles
+                    .get(&remote_job_id)
+                    .copied()
+                    .map(|handle| TetraPhaseRuntime::unfold_u64_bits(&handle, phase_key))
+                    .unwrap_or(Ok(u64::MAX))
+            };
+            let _ = TetraPhaseRuntime::enter_phase(prev.unwrap_or(Phase::Idle));
+            result
+        };
+        let assembled = assemble_matrix_mul_output(
+            &local_exec.output,
+            &outcome.data,
+            local_rows,
+            remote_rows,
+            cols,
+        );
+        let verification_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+
+        if !remote_checksum_ok || !local_checksum_ok || unfolded != Ok(input_bits) {
+            return Err(self
+                .fail_combined_execution(
+                    &remote_job_id,
+                    &worker_id,
+                    &operation,
+                    "combined result verification failed".into(),
+                )
+                .await);
+        }
+        let full_output = match assembled {
+            Ok(output) => output,
+            Err(e) => {
+                return Err(self
+                    .fail_combined_execution(&remote_job_id, &worker_id, &operation, e)
+                    .await)
+            }
+        };
+        let throughput_bytes_s = if outcome.distributed_wall_ms > 0.0 {
+            Some(
+                (remote_input_len + outcome.data.len()) as f64
+                    / (outcome.distributed_wall_ms / 1000.0),
+            )
+        } else {
+            None
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.fold_handles.remove(&remote_job_id);
+            inner.scheduler.complete_job(&remote_job_id).await;
+            inner
+                .scheduler
+                .record_remote_outcome(
+                    &operation,
+                    &worker_id,
+                    outcome.distributed_wall_ms,
+                    true,
+                )
+                .await;
+            record_remote_job_finished(
+                &mut inner,
+                &worker_id,
+                true,
+                outcome.execution_time_ms,
+                throughput_bytes_s,
+            );
+        }
+        Ok(CombinedOutcome {
+            worker_id,
+            local_exec_ms,
+            local_execution_time_ms: local_exec.execution_time_ms,
+            remote_wall_ms: outcome.distributed_wall_ms,
+            remote_worker_exec_ms: outcome.execution_time_ms,
+            remote_transfer_bytes: (remote_input_len + outcome.data.len()) as u64,
+            total_wall_ms,
+            verification_ms,
+            output: full_output,
+        })
+    }
+
+    /// Run a reproducible local / remote / combined `matrix_mul` benchmark.
+    /// Every run uses a fresh deterministic input seed to avoid memo-cache
+    /// hits; all reported times are measured wall-clock or worker-reported
+    /// values. Median values are computed across `runs` repetitions.
+    pub async fn run_benchmark(
+        &self,
+        matrix_size: u32,
+        runs: usize,
+    ) -> Result<BenchmarkReport, DashboardError> {
+        if !(2..=1024).contains(&matrix_size) {
+            return Err(DashboardError::InvalidInput(
+                "matrix_size must be between 2 and 1024".into(),
+            ));
+        }
+        let runs = runs.clamp(1, 20);
+        let online_worker = {
+            let inner = self.inner.lock().await;
+            inner
+                .remote_resources
+                .iter()
+                .find(|r| r.online)
+                .map(|r| {
+                    (
+                        r.device_id.clone(),
+                        r.device_name.clone(),
+                        r.transport.clone(),
+                    )
+                })
+        };
+        if online_worker.is_none() {
+            return Err(DashboardError::Runtime(
+                "benchmark requires a connected trusted worker".into(),
+            ));
+        }
+        let operation = OperationId("matrix_mul".into());
+        let mut samples = Vec::with_capacity(runs);
+        for run in 1..=(runs as u32) {
+            let input = matrix_mul_input_seeded(matrix_size, run);
+            let input_for_form = input.clone();
+            let data_uri = format!(
+                "data:application/octet-stream;base64,{}",
+                base64_encode(&input_for_form)
+            );
+
+            // A. Local execution (deterministic software path, no memo cache).
+            let local_start = Instant::now();
+            let local_executor = WorkloadExecutor::with_mvp_operations();
+            let local_result = local_executor
+                .execute(&operation, &input)
+                .map_err(|e| DashboardError::Runtime(format!("local benchmark failed: {e}")))?;
+            let local_ms = local_start.elapsed().as_secs_f64() * 1000.0;
+            if tetramesh_runtime::blake3_hash(&local_result.output) != local_result.checksum {
+                return Err(DashboardError::Runtime(
+                    "local benchmark checksum mismatch".into(),
+                ));
+            }
+
+            // B. Remote execution through the existing scheduler/transport path.
+            let before = self.dashboard_state().await;
+            let submit_start = Instant::now();
+            let form = JobSubmissionForm {
+                operation: "matrix_mul".into(),
+                execution_mode: ExecutionMode::RemoteOnly,
+                priority: 128,
+                input_source: InputSource::DataUri {
+                    value: data_uri.clone(),
+                },
+                custom_parameters: Default::default(),
+            };
+            let remote_job_id = self.submit_job(form).await?;
+            let remote_submit_wall_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
+            let after = self.dashboard_state().await;
+            let row = after
+                .jobs
+                .history
+                .iter()
+                .find(|r| r.job_id == remote_job_id)
+                .cloned()
+                .ok_or_else(|| DashboardError::Runtime("remote benchmark job row missing".into()))?;
+            if row.status != JobStatusLabel::Completed {
+                return Err(DashboardError::Runtime(format!(
+                    "remote benchmark job did not complete: {:?}",
+                    row.status
+                )));
+            }
+            if row.worker.as_deref() == Some("local") {
+                return Err(DashboardError::Runtime(
+                    "remote benchmark unexpectedly ran locally".into(),
+                ));
+            }
+            let remote_wall_ms = row.duration_ms.unwrap_or(0) as f64;
+            let remote_worker_exec_ms = after
+                .session
+                .total_cpu_time_remote_ms
+                .saturating_sub(before.session.total_cpu_time_remote_ms);
+            let remote_local_baseline_ms = after
+                .session
+                .total_cpu_time_local_ms
+                .saturating_sub(before.session.total_cpu_time_local_ms);
+            let remote_checksum_verified = row.checksum_verified == Some(true);
+
+            // C. Combined local+remote execution on the same input/work.
+            let combined = self
+                .execute_combined_matrix_mul(&input, 128)
+                .await?;
+            let combined_matches_local = combined.output == local_result.output;
+
+            samples.push(BenchmarkSample {
+                run,
+                local_ms,
+                remote_wall_ms,
+                remote_worker_exec_ms,
+                remote_local_baseline_ms,
+                remote_submit_wall_ms,
+                remote_checksum_verified,
+                combined_total_ms: combined.total_wall_ms,
+                combined_local_half_exec_ms: combined.local_exec_ms,
+                combined_remote_wall_ms: combined.remote_wall_ms,
+                combined_remote_worker_exec_ms: combined.remote_worker_exec_ms,
+                combined_verification_ms: combined.verification_ms,
+                combined_matches_local,
+            });
+        }
+
+        let median = |f: fn(&BenchmarkSample) -> f64| -> Option<f64> {
+            median_f64(&samples.iter().map(f).collect::<Vec<_>>())
+        };
+        let local_median = median(|s| s.local_ms);
+        let remote_median = median(|s| s.remote_wall_ms);
+        let combined_median = median(|s| s.combined_total_ms);
+        let remote_worker_median = median(|s| s.remote_worker_exec_ms as f64);
+        let remote_local_median = median(|s| s.remote_local_baseline_ms as f64);
+        let remote_overhead = median(|s| s.remote_wall_ms - s.remote_worker_exec_ms as f64);
+        let combined_local_median = median(|s| s.combined_local_half_exec_ms);
+        let combined_remote_wall_median = median(|s| s.combined_remote_wall_ms);
+        let combined_worker_median =
+            median(|s| s.combined_remote_worker_exec_ms as f64);
+        let combined_verification_median = median(|s| s.combined_verification_ms);
+        let combined_orchestration = median(|s| {
+            let parallel_floor = s
+                .combined_local_half_exec_ms
+                .max(s.combined_remote_wall_ms);
+            (s.combined_total_ms - parallel_floor).max(0.0)
+        });
+        let speedup_remote = match (local_median, remote_median) {
+            (Some(local), Some(remote)) if remote > 0.0 => Some(local / remote),
+            _ => None,
+        };
+        let speedup_combined = match (local_median, combined_median) {
+            (Some(local), Some(combined)) if combined > 0.0 => Some(local / combined),
+            _ => None,
+        };
+        let all_remote_verified = samples.iter().all(|s| s.remote_checksum_verified);
+        let all_combined_match = samples.iter().all(|s| s.combined_matches_local);
+        let state = self.dashboard_state().await;
+        let worker_snapshot = state
+            .resources
+            .remotes
+            .iter()
+            .find(|r| r.online)
+            .cloned();
+        let report = BenchmarkReport {
+            timestamp: Some(Utc::now().to_rfc3339()),
+            workload: Some(format!("matrix_mul {matrix_size}x{matrix_size}")),
+            matrix_size: Some(matrix_size),
+            runs: Some(runs as u32),
+            local_median_ms: local_median,
+            remote_median_ms: remote_median,
+            combined_median_ms: combined_median,
+            remote_worker_exec_median_ms: remote_worker_median,
+            remote_local_baseline_median_ms: remote_local_median,
+            remote_dispatch_transfer_overhead_median_ms: remote_overhead,
+            combined_local_half_median_ms: combined_local_median,
+            combined_remote_wall_median_ms: combined_remote_wall_median,
+            combined_remote_worker_exec_median_ms: combined_worker_median,
+            combined_verification_median_ms: combined_verification_median,
+            combined_orchestration_overhead_median_ms: combined_orchestration,
+            speedup_remote,
+            speedup_combined,
+            remote_checksum_verified: Some(all_remote_verified),
+            combined_matches_local: Some(all_combined_match),
+            worker_device_id: worker_snapshot.as_ref().map(|r| r.device_id.clone()),
+            worker_device_name: worker_snapshot.as_ref().map(|r| r.device_name.clone()),
+            transport: worker_snapshot.as_ref().and_then(|r| r.transport.clone()),
+            telemetry_cpu_pct: worker_snapshot.as_ref().and_then(|r| r.cpu_usage_pct),
+            telemetry_memory_usage_pct: worker_snapshot
+                .as_ref()
+                .and_then(|r| r.memory_usage_pct),
+            telemetry_temperature_c: worker_snapshot.as_ref().and_then(|r| r.temperature_c),
+            telemetry_battery_pct: worker_snapshot.as_ref().and_then(|r| r.battery_pct),
+            telemetry_thermal_state: worker_snapshot.as_ref().map(|r| r.thermal_state.clone()),
+            samples,
+            notes: vec![
+                "Measured wall-clock values only; no synthetic estimates.".into(),
+                "Local and combined local-half timings use deterministic software WorkloadExecutor without memoisation.".into(),
+                "Remote runs use the existing scheduler + mutual-TLS TMP worker path.".into(),
+                "Combined execution splits matrix_mul rows evenly between local and remote concurrently; assembled output is compared bit-for-bit with local.".into(),
+                "Inputs use a fresh deterministic seed per run to avoid content-addressed memo-cache hits.".into(),
+            ],
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.benchmark = report.clone();
+        }
+        Ok(report)
     }
 
     /// Execute a job locally and record the measured timing (speedup 1.0 is the
@@ -811,6 +1640,18 @@ impl DesktopApp {
                 row.status = JobStatusLabel::Dispatched;
             }
             inner.scheduler.mark_job_dispatched(&worker_id).await;
+            if let Some(snapshot) = inner
+                .remote_resources
+                .iter_mut()
+                .find(|r| r.device_id == worker_id.0)
+            {
+                snapshot.active_jobs = snapshot.active_jobs.saturating_add(1);
+                snapshot.worker_status = derive_worker_status(
+                    true,
+                    snapshot.active_jobs,
+                    &snapshot.thermal_state,
+                );
+            }
         }
 
         for phase in [
@@ -862,7 +1703,7 @@ impl DesktopApp {
                 };
                 if unfolded_handle != Ok(input_bits) {
                     {
-                        let inner = self.inner.lock().await;
+                        let mut inner = self.inner.lock().await;
                         inner
                             .scheduler
                             .record_remote_outcome(
@@ -872,6 +1713,7 @@ impl DesktopApp {
                                 false,
                             )
                             .await;
+                        record_remote_job_finished(&mut inner, &worker_id, false, 0, None);
                     }
                     self.mark_job_failed(
                         job_id,
@@ -883,7 +1725,7 @@ impl DesktopApp {
                 }
                 if outcome.data.len() as u64 > job.resource_budget.output_size_bytes {
                     {
-                        let inner = self.inner.lock().await;
+                        let mut inner = self.inner.lock().await;
                         inner
                             .scheduler
                             .record_remote_outcome(
@@ -893,6 +1735,7 @@ impl DesktopApp {
                                 false,
                             )
                             .await;
+                        record_remote_job_finished(&mut inner, &worker_id, false, 0, None);
                     }
                     self.mark_job_failed(
                         job_id,
@@ -919,7 +1762,7 @@ impl DesktopApp {
                         "remote output differs from deterministic local result".to_string()
                     };
                     {
-                        let inner = self.inner.lock().await;
+                        let mut inner = self.inner.lock().await;
                         inner
                             .scheduler
                             .record_remote_outcome(
@@ -929,6 +1772,7 @@ impl DesktopApp {
                                 false,
                             )
                             .await;
+                        record_remote_job_finished(&mut inner, &worker_id, false, 0, None);
                     }
                     self.mark_job_failed(
                         job_id,
@@ -945,6 +1789,12 @@ impl DesktopApp {
                     1.0
                 };
                 let _ = self.advance_phase(Phase::ResultVerification.id()).await;
+                let throughput_bytes_s = if outcome.distributed_wall_ms > 0.0 {
+                    let transferred = (input.len() + outcome.data.len()) as f64;
+                    Some(transferred / (outcome.distributed_wall_ms / 1000.0))
+                } else {
+                    None
+                };
 
                 {
                     let mut inner = self.inner.lock().await;
@@ -959,6 +1809,13 @@ impl DesktopApp {
                             true,
                         )
                         .await;
+                    record_remote_job_finished(
+                        &mut inner,
+                        &worker_id,
+                        true,
+                        outcome.execution_time_ms,
+                        throughput_bytes_s,
+                    );
                     inner.recovery.record_success();
                     inner.total_completed += 1;
                     inner.total_cpu_remote_ms += outcome.execution_time_ms;
@@ -988,11 +1845,16 @@ impl DesktopApp {
             }
             Err(reason) => {
                 {
-                    let inner = self.inner.lock().await;
+                    let mut inner = self.inner.lock().await;
                     inner
                         .scheduler
                         .record_remote_outcome(operation, &worker_id, 0.0, false)
                         .await;
+                    record_remote_job_finished(&mut inner, &worker_id, false, 0, None);
+                }
+                let connection_lost = is_connection_failure(&reason);
+                if connection_lost {
+                    self.mark_remote_worker_offline(&worker_id).await;
                 }
                 self.mark_job_failed(job_id, reason, None).await;
             }
@@ -1119,6 +1981,200 @@ impl DesktopApp {
             .collect()
     }
 
+    /// Master Simple Mode toggle: Auto-Boost & Share (also the Pause Sharing
+    /// kill-switch when false).
+    pub async fn set_sharing_enabled(&self, enabled: bool) {
+        let mut inner = self.inner.lock().await;
+        inner.sharing_enabled = enabled;
+    }
+
+    pub async fn is_sharing_enabled(&self) -> bool {
+        self.inner.lock().await.sharing_enabled
+    }
+
+    pub async fn set_warmup_result(&self, summary: String, ratio: Option<f64>) {
+        let mut inner = self.inner.lock().await;
+        inner.warmup_summary = Some(summary);
+        inner.warmup_ratio = ratio;
+    }
+
+    /// Run the desktop TetraKernel warmup + local 1 MiB transform timing.
+    pub async fn run_desktop_warmup(&self) -> serde_json::Value {
+        let result = tokio::task::spawn_blocking(crate::warmup::desktop_boost_benchmark)
+            .await
+            .unwrap_or_else(|e| {
+                serde_json::json!({
+                    "status": "error",
+                    "summary": format!("Warmup task failed: {e}"),
+                    "label": "error"
+                })
+            });
+        if let Some(summary) = result.get("summary").and_then(|v| v.as_str()) {
+            let ratio = result.get("speedup").and_then(|v| v.as_f64());
+            self.set_warmup_result(summary.to_string(), ratio).await;
+        }
+        result
+    }
+
+    /// "Boost Both": warm the desktop TetraKernel and run a small allowlisted
+    /// blake3 job on every connected phone worker (verifying its checksum).
+    pub async fn boost_both(&self) -> serde_json::Value {
+        let desktop = self.run_desktop_warmup().await;
+        let desktop_summary = desktop
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Desktop warmup unavailable")
+            .to_string();
+        // Optional isolated Ollama warm-up/keep-alive (no service modification).
+        let ollama = tokio::task::spawn_blocking(crate::ollama::warm_default_if_available)
+            .await
+            .ok()
+            .flatten();
+        let ollama_summary = ollama
+            .as_ref()
+            .filter(|o| o.warmed)
+            .map(|o| format!(" · {}", o.summary));
+        let (session_id, local_device, workers) = {
+            let inner = self.inner.lock().await;
+            let workers: Vec<(DeviceId, Arc<Mutex<RemoteWorker>>)> = inner
+                .remote_workers
+                .iter()
+                .map(|(id, w)| (id.clone(), w.clone()))
+                .collect();
+            (inner.session_id.clone(), inner.local_device.clone(), workers)
+        };
+        if workers.is_empty() {
+            return serde_json::json!({
+                "status": "desktop_only",
+                "summary": format!("Desktop: {desktop_summary}{} · No phone connected", ollama_summary.unwrap_or_default()),
+                "desktop": desktop,
+                "ollama": ollama,
+                "workers": []
+            });
+        }
+        let input = b"tetramesh-boost".to_vec();
+        let expected = tetramesh_runtime::blake3_hash(&input);
+        let mut worker_results = Vec::new();
+        let mut ok_count = 0usize;
+        for (worker_id, remote) in &workers {
+            let job = Job {
+                job_id: JobId(uuid::Uuid::new_v4()),
+                session_id: session_id.clone(),
+                phase_id: Phase::RemoteExecution.id(),
+                originating_device: local_device.clone(),
+                assigned_worker: Some(tetramesh_core::WorkerId(worker_id.clone())),
+                operation: OperationId("blake3".into()),
+                input_checksum: expected,
+                expected_output_schema: tetramesh_core::OutputSchema {
+                    schema_id: "bytes".into(),
+                    version: "1.0.0".into(),
+                    schema: serde_json::json!({}),
+                },
+                priority: 128,
+                resource_budget: ResourceBudget {
+                    cpu_time_ms: 5_000,
+                    memory_bytes: 64,
+                    output_size_bytes: 64,
+                },
+                execution_deadline: Duration::from_secs(5),
+                retry_budget: 1,
+                state: JobState::Queued,
+                created_at: Utc::now(),
+                phase_trail: vec![],
+                metadata: JobMetadata {
+                    category: OperationCategory::Cryptography,
+                    tags: vec!["warmup".into()],
+                    user_label: Some("Boost Both".into()),
+                },
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(8),
+                dispatch_remote_job(remote.clone(), &job, &input),
+            )
+            .await;
+            let (ok, detail) = match result {
+                Ok(Ok(outcome)) => {
+                    let checksum_ok = tetramesh_runtime::blake3_hash(&outcome.data) == outcome.checksum;
+                    let output_ok = outcome.data == expected.to_vec();
+                    if checksum_ok && output_ok {
+                        ok_count += 1;
+                        (true, format!("warmed in {:.1} ms", outcome.distributed_wall_ms))
+                    } else {
+                        (false, "worker result verification failed".to_string())
+                    }
+                }
+                Ok(Err(e)) => (false, e),
+                Err(_) => (false, "worker warmup timed out".to_string()),
+            };
+            worker_results.push(serde_json::json!({
+                "device_id": worker_id.0,
+                "ok": ok,
+                "detail": detail
+            }));
+        }
+        let status = if ok_count == workers.len() {
+            "both"
+        } else if ok_count > 0 {
+            "partial"
+        } else {
+            "desktop_only"
+        };
+        let phone_summary = if ok_count == workers.len() {
+            format!("Phone: {ok_count}/{} worker(s) warmed", workers.len())
+        } else {
+            format!("Phone: {ok_count}/{} worker(s) warmed (see Advanced diagnostics)", workers.len())
+        };
+        serde_json::json!({
+            "status": status,
+            "summary": format!("Desktop: {desktop_summary}{} · {phone_summary}", ollama_summary.unwrap_or_default()),
+            "desktop": desktop,
+            "ollama": ollama,
+            "workers": worker_results
+        })
+    }
+
+    /// Reconnect trusted paired peers that have a previously known endpoint
+    /// (no manual QR/key copy needed). Used on startup and periodically by the
+    /// desktop launcher while sharing is enabled.
+    pub async fn reconnect_trusted_peers(&self) -> usize {
+        let candidates = {
+            let inner = self.inner.lock().await;
+            if !inner.sharing_enabled {
+                return 0;
+            }
+            inner
+                .paired_devices
+                .values()
+                .filter(|p| {
+                    p.trust_status == TrustStatus::Trusted
+                        && !inner.remote_workers.contains_key(&p.device_id)
+                })
+                .filter_map(|p| {
+                    let endpoint = p.last_endpoint.as_ref()?;
+                    let addr = endpoint.parse::<SocketAddr>().ok()?;
+                    let transport = match p.last_transport.as_deref() {
+                        Some("usb") => TransportType::UsbAdb,
+                        Some("usb-consumer") => TransportType::UsbConsumer,
+                        _ => TransportType::WiFi,
+                    };
+                    Some((p.device_id.clone(), addr, transport))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut reconnected = 0;
+        for (device_id, addr, transport) in candidates {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.connect_remote_worker_via(addr, &device_id, transport),
+            )
+            .await;
+            if matches!(attempt, Ok(Ok(_))) {
+                reconnected += 1;
+            }
+        }
+        reconnected
+    }
+
     /// Produce a full [`DashboardState`] snapshot (the `get_dashboard_state`
     /// command, Section 24.3). This is the only path the frontend reads from.
     pub async fn dashboard_state(&self) -> DashboardState {
@@ -1131,54 +2187,25 @@ impl DesktopApp {
         let connections = build_connections(&inner);
         let transport = build_transport(&inner);
         let recovery_history = inner.recovery_history.clone();
-        let connected = inner.remote_views.len() as u32;
+        let connected = inner.remote_workers.len() as u32;
+        let simple_phone = build_simple_phone(&inner);
 
-        // Aggregate cluster statistics (Section 34.7, M15). Only report values
-        // when every contributing source is measured (Section 26.2).
-        let local_cores = resources.cpu_core_slots.len() as u32;
-        let total_cluster_cores = if resources
-            .remotes
-            .iter()
-            .all(|r| r.cpu_cores.is_some())
-        {
-            Some(
-                local_cores
-                    + resources
-                        .remotes
-                        .iter()
-                        .filter_map(|r| r.cpu_cores)
-                        .sum::<u32>(),
-            )
-        } else {
-            None
-        };
-        let total_cluster_memory_bytes = if resources.local.memory_available_bytes > 0 {
-            Some(
-                resources.local.memory_available_bytes
-                    + resources
-                        .remotes
-                        .iter()
-                        .map(|r| r.memory_available_bytes)
-                        .sum::<u64>(),
-            )
-        } else {
-            None
-        };
-        let total_active_jobs = resources.local.active_jobs as u32
-            + resources
-                .remotes
-                .iter()
-                .map(|r| r.active_jobs as u32)
-                .sum::<u32>();
-        let aggregate_throughput_bytes_s = if !resources.remotes.is_empty()
-            && resources
-                .remotes
+        // Aggregate cluster statistics (Section 34.7, M15). Only online
+        // workers contribute; report values only when every source is measured
+        // (Section 26.2). Local and remote CPU counts stay explicitly separate.
+        let total_cluster_cores = resources.cluster.total_reported_cluster_cpus;
+        let total_cluster_memory_bytes = resources.cluster.total_reported_cluster_memory_bytes;
+        let total_active_jobs =
+            resources.local.active_jobs as u32 + resources.cluster.active_distributed_jobs;
+        let online_remotes: Vec<&RemoteResourceSnapshot> =
+            resources.remotes.iter().filter(|r| r.online).collect();
+        let aggregate_throughput_bytes_s = if !online_remotes.is_empty()
+            && online_remotes
                 .iter()
                 .all(|r| r.network_throughput_bytes_s.is_some())
         {
             Some(
-                resources
-                    .remotes
+                online_remotes
                     .iter()
                     .filter_map(|r| r.network_throughput_bytes_s)
                     .sum::<f64>(),
@@ -1230,7 +2257,24 @@ impl DesktopApp {
             },
         };
 
+        let simple = SimpleModeState {
+            auto_boost_share: inner.sharing_enabled,
+            sharing_paused: !inner.sharing_enabled,
+            status_line: if inner.sharing_enabled {
+                "Sharing automatically".to_string()
+            } else {
+                "Paused".to_string()
+            },
+            phone: simple_phone,
+            total_cores: total_cluster_cores,
+            total_memory_bytes: total_cluster_memory_bytes,
+            warmup_summary: inner.warmup_summary.clone(),
+            warmup_ratio: inner.warmup_ratio,
+            online_workers: connected,
+        };
+
         DashboardState {
+            simple,
             session: SessionStats {
                 session_id: inner.session_id.0.to_string(),
                 session_duration_ms: inner.started_at.elapsed().as_millis() as u64,
@@ -1257,6 +2301,7 @@ impl DesktopApp {
             transport,
             topology,
             tetrakernel,
+            benchmark: inner.benchmark.clone(),
             recovery_history,
             snapshot_seq: inner.snapshot_seq,
             generated_at: Utc::now().to_rfc3339(),
@@ -1322,6 +2367,117 @@ impl DesktopApp {
             .remote_resources
             .retain(|r| r.device_id != snapshot.device_id);
         inner.remote_resources.push(snapshot);
+    }
+
+    /// Poll every connected worker once with a bounded TMP `ResourceRequest`.
+    /// Workers whose channel is currently busy with a job are skipped (the
+    /// request would otherwise race the job result on the same TMP stream).
+    /// Transport failures mark the worker offline, preserve its historical
+    /// metrics, clear active CPU samples, and update cluster totals.
+    pub async fn poll_remote_telemetry(&self) -> usize {
+        let targets: Vec<(DeviceId, Arc<Mutex<RemoteWorker>>)> = {
+            let inner = self.inner.lock().await;
+            if !inner.sharing_enabled {
+                // Paused sharing: skip unnecessary polling to avoid waking the
+                // remote radio/battery while no remote work is being shared.
+                return 0;
+            }
+            inner
+                .remote_workers
+                .iter()
+                .map(|(id, w)| (id.clone(), w.clone()))
+                .collect()
+        };
+        let mut updated = 0usize;
+        for (device_id, worker) in targets {
+            let Ok(mut guard) = worker.try_lock() else {
+                continue;
+            };
+            let started = Instant::now();
+            let reply = tokio::time::timeout(
+                Duration::from_millis(REMOTE_TELEMETRY_TIMEOUT_MS),
+                guard.channel.request(TmpBody::ResourceRequest {}),
+            )
+            .await;
+            let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+            drop(guard);
+            match reply {
+                Ok(Ok(msg)) => match msg.body {
+                    TmpBody::ResourceResponse { metrics } => {
+                        let mut inner = self.inner.lock().await;
+                        let sanitized = if let Some(snapshot) = inner
+                            .remote_resources
+                            .iter_mut()
+                            .find(|r| r.device_id == device_id.0)
+                        {
+                            apply_telemetry_to_snapshot(snapshot, &metrics, Some(rtt_ms))
+                        } else {
+                            sanitize_resource_metrics(&metrics)
+                        };
+                        if let Some(view) = inner.remote_views.get_mut(&device_id) {
+                            view.rtt_ms = Some(rtt_ms);
+                            view.online = true;
+                        }
+                        inner.scheduler.set_worker_latency(&device_id, rtt_ms).await;
+                        inner
+                            .scheduler
+                            .update_worker_telemetry(
+                                &device_id,
+                                sanitized.memory_available_bytes,
+                                sanitized.battery_pct,
+                                sanitized.thermal_state.clone(),
+                            )
+                            .await;
+                        updated += 1;
+                    }
+                    TmpBody::Error { .. } => {
+                        // Worker is alive but does not support telemetry; keep
+                        // the connection and existing capability snapshot.
+                    }
+                    _ => {
+                        // Unexpected reply on the telemetry request leaves the
+                        // channel stream desynchronised; drop the worker.
+                        self.mark_remote_worker_offline(&device_id).await;
+                    }
+                },
+                Ok(Err(_)) | Err(_) => {
+                    self.mark_remote_worker_offline(&device_id).await;
+                }
+            }
+        }
+        updated
+    }
+
+    /// Mark a worker offline after a clean disconnect or transport failure.
+    /// Returns true if the worker was previously connected/online.
+    pub async fn disconnect_remote_worker(&self, device_id: &DeviceId) -> bool {
+        self.mark_remote_worker_offline(device_id).await
+    }
+
+    async fn mark_remote_worker_offline(&self, device_id: &DeviceId) -> bool {
+        let mut inner = self.inner.lock().await;
+        let was_connected = inner.remote_workers.remove(device_id).is_some();
+        let mut changed = was_connected;
+        if let Some(view) = inner.remote_views.get_mut(device_id) {
+            if view.online {
+                view.online = false;
+                changed = true;
+            }
+        }
+        for snapshot in inner
+            .remote_resources
+            .iter_mut()
+            .filter(|r| r.device_id == device_id.0)
+        {
+            if snapshot.online {
+                changed = true;
+            }
+            mark_snapshot_offline(snapshot);
+        }
+        if was_connected {
+            inner.scheduler.deregister_worker(device_id).await;
+        }
+        changed
     }
 }
 
@@ -1438,13 +2594,279 @@ fn average_speedup(series: &[SpeedupPoint]) -> Option<f64> {
     Some(sum / series.len() as f64)
 }
 
+fn compute_memory_usage_pct(total: Option<u64>, available: Option<u64>) -> Option<f32> {
+    let (Some(total), Some(available)) = (total, available) else {
+        return None;
+    };
+    if total == 0 {
+        return None;
+    }
+    let used = total.saturating_sub(available.min(total));
+    let pct = (used as f64 / total as f64 * 100.0) as f32;
+    pct.is_finite().then(|| pct.clamp(0.0, 100.0))
+}
+
+fn mark_snapshot_offline(snapshot: &mut RemoteResourceSnapshot) {
+    snapshot.online = false;
+    snapshot.worker_status = "offline".to_string();
+    // Active utilisation graphs are removed; historical counters/memory stay.
+    snapshot.cpu_usage_pct = None;
+    snapshot.cpu_available_pct = None;
+    snapshot.per_core_cpu_usage_pct.clear();
+    snapshot.active_jobs = 0;
+}
+
+fn remote_snapshot_from_capabilities(
+    device_id: &DeviceId,
+    device_name: &str,
+    transport: &TransportType,
+    capabilities: &DeviceCapabilities,
+    telemetry: Option<&ResourceMetrics>,
+    rtt_ms: f64,
+) -> RemoteResourceSnapshot {
+    let t = telemetry
+        .map(sanitize_resource_metrics)
+        .unwrap_or_default();
+    let memory_total = t.memory_total_bytes.or_else(|| {
+        (capabilities.memory_total_bytes > 0).then_some(capabilities.memory_total_bytes)
+    });
+    let memory_available = t.memory_available_bytes.or_else(|| {
+        (capabilities.memory_available_bytes > 0)
+            .then_some(capabilities.memory_available_bytes)
+    });
+    let memory_usage_pct =
+        t.memory_usage_pct
+            .or_else(|| compute_memory_usage_pct(memory_total, memory_available));
+    let thermal_state = t
+        .thermal_state
+        .clone()
+        .unwrap_or_else(|| capabilities.thermal_state.clone());
+    let cpu_usage_pct = t.cpu_usage_pct;
+    let active_jobs = t.active_jobs as usize;
+    let worker_status = derive_worker_status(true, active_jobs, &thermal_state);
+    RemoteResourceSnapshot {
+        device_id: device_id.0.clone(),
+        device_id_short: short_id(&device_id.0),
+        device_name: device_name.to_string(),
+        transport: Some(transport_kind(transport.clone()).to_string()),
+        online: true,
+        worker_status,
+        timestamp: Utc::now().to_rfc3339(),
+        arch: Some(architecture_label(&capabilities.arch).to_string()),
+        cpu_usage_pct,
+        per_core_cpu_usage_pct: t.per_core_cpu_usage_pct,
+        cpu_available_pct: cpu_usage_pct.map(|c| (100.0 - c).clamp(0.0, 100.0)),
+        memory_total_bytes: memory_total,
+        memory_available_bytes: memory_available,
+        memory_usage_pct,
+        cpu_cores: Some(capabilities.cpu_cores as u32),
+        active_jobs,
+        completed_jobs: t.completed_jobs,
+        worker_execution_time_ms: t.execution_time_ms,
+        battery_pct: t.battery_pct.or(capabilities.battery_pct),
+        thermal_state,
+        temperature_c: t.temperature_c,
+        network_rx_bytes_s: t.network_rx_bytes_s,
+        network_tx_bytes_s: t.network_tx_bytes_s,
+        network_latency_ms: rtt_ms,
+        network_throughput_bytes_s: None,
+        worker_reliability: 1.0,
+    }
+}
+
+fn apply_telemetry_to_snapshot(
+    snapshot: &mut RemoteResourceSnapshot,
+    metrics: &ResourceMetrics,
+    rtt_ms: Option<f64>,
+) -> SanitizedTelemetry {
+    let t = sanitize_resource_metrics(metrics);
+    snapshot.online = true;
+    snapshot.timestamp = Utc::now().to_rfc3339();
+    snapshot.cpu_usage_pct = t.cpu_usage_pct;
+    snapshot.per_core_cpu_usage_pct = t.per_core_cpu_usage_pct.clone();
+    snapshot.cpu_available_pct = t.cpu_usage_pct.map(|c| (100.0 - c).clamp(0.0, 100.0));
+    snapshot.memory_total_bytes = t.memory_total_bytes;
+    snapshot.memory_available_bytes = t.memory_available_bytes;
+    snapshot.memory_usage_pct = t.memory_usage_pct;
+    snapshot.temperature_c = t.temperature_c;
+    snapshot.network_rx_bytes_s = t.network_rx_bytes_s;
+    snapshot.network_tx_bytes_s = t.network_tx_bytes_s;
+    if let Some(battery) = t.battery_pct {
+        snapshot.battery_pct = Some(battery);
+    }
+    if let Some(thermal) = t.thermal_state.clone() {
+        snapshot.thermal_state = thermal;
+    }
+    if let Some(rtt) = rtt_ms {
+        snapshot.network_latency_ms = rtt;
+    }
+    snapshot.active_jobs = t.active_jobs as usize;
+    snapshot.completed_jobs = snapshot.completed_jobs.max(t.completed_jobs);
+    snapshot.worker_execution_time_ms = snapshot
+        .worker_execution_time_ms
+        .max(t.execution_time_ms);
+    snapshot.worker_status =
+        derive_worker_status(true, snapshot.active_jobs, &snapshot.thermal_state);
+    t
+}
+
+fn record_remote_job_finished(
+    inner: &mut DesktopInner,
+    worker_id: &DeviceId,
+    success: bool,
+    execution_time_ms: u64,
+    throughput_bytes_s: Option<f64>,
+) {
+    if let Some(snapshot) = inner
+        .remote_resources
+        .iter_mut()
+        .find(|r| r.device_id == worker_id.0)
+    {
+        snapshot.active_jobs = snapshot.active_jobs.saturating_sub(1);
+        if success {
+            snapshot.completed_jobs = snapshot.completed_jobs.saturating_add(1);
+            snapshot.worker_execution_time_ms = snapshot
+                .worker_execution_time_ms
+                .saturating_add(execution_time_ms);
+        }
+        snapshot.timestamp = Utc::now().to_rfc3339();
+        if throughput_bytes_s.is_some() {
+            snapshot.network_throughput_bytes_s = throughput_bytes_s;
+        }
+        let outcome = if success { 1.0 } else { 0.0 };
+        snapshot.worker_reliability = 0.3 * outcome + 0.7 * snapshot.worker_reliability;
+        snapshot.worker_status = derive_worker_status(
+            snapshot.online,
+            snapshot.active_jobs,
+            &snapshot.thermal_state,
+        );
+    }
+    if let Some(view) = inner.remote_views.get_mut(worker_id) {
+        if throughput_bytes_s.is_some() {
+            view.throughput_bytes_s = throughput_bytes_s;
+        }
+    }
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    } else {
+        Some(sorted[mid])
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn is_connection_failure(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "connection closed",
+        "connection failed",
+        "send failed",
+        "receive failed",
+        "broken pipe",
+        "reset by peer",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn build_resources(inner: &mut DesktopInner) -> ResourceMonitorState {
     // Real process/system measurements from procfs on Linux (Section 29.2).
     let sample = inner.telemetry.sample();
     if sample.memory_rss_bytes > inner.peak_memory_bytes {
         inner.peak_memory_bytes = sample.memory_rss_bytes;
     }
-    let active_jobs = inner
+    let local_logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1) as u32;
+
+    // Keep online flags consistent with the live channel map.
+    for snapshot in inner.remote_resources.iter_mut() {
+        let connected = inner
+            .remote_workers
+            .contains_key(&DeviceId(snapshot.device_id.clone()));
+        if snapshot.online != connected {
+            if connected {
+                snapshot.online = true;
+                snapshot.worker_status = derive_worker_status(
+                    true,
+                    snapshot.active_jobs,
+                    &snapshot.thermal_state,
+                );
+            } else {
+                mark_snapshot_offline(snapshot);
+            }
+        }
+    }
+    let mut remotes = inner.remote_resources.clone();
+    remotes.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let online: Vec<&RemoteResourceSnapshot> = remotes.iter().filter(|r| r.online).collect();
+    let connected_remote_devices = online.len() as u32;
+    let remote_logical_cpus = if online.iter().all(|r| r.cpu_cores.is_some()) {
+        Some(online.iter().filter_map(|r| r.cpu_cores).sum::<u32>())
+    } else {
+        None
+    };
+    let total_reported_cluster_cpus = remote_logical_cpus.map(|r| local_logical_cpus + r);
+    let available_worker_capacity = online
+        .iter()
+        .filter(|r| r.worker_status != "throttled" && r.worker_status != "offline")
+        .count() as u32;
+    let active_distributed_jobs = online.iter().map(|r| r.active_jobs as u32).sum::<u32>();
+    let local_memory_available_bytes =
+        (sample.memory_available_bytes > 0).then_some(sample.memory_available_bytes);
+    let remote_memory_available_bytes = if online.iter().all(|r| r.memory_available_bytes.is_some())
+    {
+        Some(
+            online
+                .iter()
+                .filter_map(|r| r.memory_available_bytes)
+                .sum::<u64>(),
+        )
+    } else {
+        None
+    };
+    let total_reported_cluster_memory_bytes =
+        match (local_memory_available_bytes, remote_memory_available_bytes) {
+            (Some(local), Some(remote)) => Some(local.saturating_add(remote)),
+            _ => None,
+        };
+
+    let active_jobs_total = inner
         .queue
         .iter()
         .filter(|r| {
@@ -1454,6 +2876,7 @@ fn build_resources(inner: &mut DesktopInner) -> ResourceMonitorState {
             )
         })
         .count();
+    let active_jobs = active_jobs_total.saturating_sub(active_distributed_jobs as usize);
     let queued_jobs = inner
         .queue
         .iter()
@@ -1465,18 +2888,19 @@ fn build_resources(inner: &mut DesktopInner) -> ResourceMonitorState {
         cpu_usage_system_pct: sample.cpu_usage_system_pct,
         memory_rss_bytes: sample.memory_rss_bytes,
         memory_available_bytes: sample.memory_available_bytes,
+        memory_total_bytes: (sample.memory_total_bytes > 0).then_some(sample.memory_total_bytes),
+        memory_usage_pct: sample.memory_usage_pct,
         active_jobs,
         queued_jobs,
         network_rx_bytes_s: sample.network_rx_bytes_s,
         network_tx_bytes_s: sample.network_tx_bytes_s,
         uptime_ms: inner.started_at.elapsed().as_millis() as u64,
+        logical_cpus: local_logical_cpus,
     };
 
     // Hex-enumeration (Section 29.5): a slot grid, never an aggregate percentage.
-    let core_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16);
+    // Local CPU slots reflect only local Linux logical CPUs, never remote cores.
+    let core_count = local_logical_cpus.clamp(1, 16) as usize;
     let job_slot_count = 4usize.max(core_count.min(8));
     let used = inner.queue.len().min(job_slot_count);
     let mut job_slots = vec![false; job_slot_count];
@@ -1485,9 +2909,22 @@ fn build_resources(inner: &mut DesktopInner) -> ResourceMonitorState {
     }
     let cpu_core_slots = vec![true; core_count];
 
+    let cluster = ClusterSummary {
+        local_logical_cpus,
+        remote_logical_cpus,
+        total_reported_cluster_cpus,
+        connected_remote_devices,
+        available_worker_capacity,
+        active_distributed_jobs,
+        local_memory_available_bytes,
+        remote_memory_available_bytes,
+        total_reported_cluster_memory_bytes,
+    };
+
     ResourceMonitorState {
         local,
-        remotes: inner.remote_resources.clone(),
+        remotes,
+        cluster,
         cpu_core_slots,
         job_slots,
     }
@@ -1525,7 +2962,7 @@ fn build_connections(inner: &DesktopInner) -> ConnectionControlState {
             role: DeviceRole::Worker,
             transport: Some(transport_kind(view.transport.clone()).to_string()),
             rtt_ms: view.rtt_ms,
-            online: true,
+            online: view.online,
         })
         .collect();
     peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -1565,7 +3002,11 @@ fn build_topology(
         transport: None,
         online: true,
     };
-    let mut views: Vec<&RemoteWorkerView> = inner.remote_views.values().collect();
+    let mut views: Vec<&RemoteWorkerView> = inner
+        .remote_views
+        .values()
+        .filter(|v| v.online)
+        .collect();
     views.sort_by(|a, b| a.device_id.0.cmp(&b.device_id.0));
     let workers: Vec<TopologyNode> = views
         .iter()
@@ -1611,7 +3052,11 @@ fn transport_kind(t: TransportType) -> &'static str {
 }
 
 fn build_transport(inner: &DesktopInner) -> AdaptiveTransportState {
-    let mut views: Vec<&RemoteWorkerView> = inner.remote_views.values().collect();
+    let mut views: Vec<&RemoteWorkerView> = inner
+        .remote_views
+        .values()
+        .filter(|v| v.online)
+        .collect();
     views.sort_by(|a, b| a.device_id.0.cmp(&b.device_id.0));
     let to_status = |view: &RemoteWorkerView| TransportStatusView {
         kind: transport_kind(view.transport.clone()).to_string(),
@@ -1643,6 +3088,170 @@ fn build_transport(inner: &DesktopInner) -> AdaptiveTransportState {
         failover_history: inner.transport_failover_history.clone(),
         preferences: inner.transport_preferences.clone(),
     }
+}
+
+fn build_simple_phone(inner: &DesktopInner) -> Option<SimplePhoneLink> {
+    let mut views: Vec<&RemoteWorkerView> = inner
+        .remote_views
+        .values()
+        .filter(|v| inner.remote_workers.contains_key(&v.device_id))
+        .collect();
+    views.sort_by(|a, b| {
+        let a_usb = matches!(a.transport, TransportType::UsbAdb);
+        let b_usb = matches!(b.transport, TransportType::UsbAdb);
+        b_usb
+            .cmp(&a_usb)
+            .then_with(|| a.device_id.0.cmp(&b.device_id.0))
+    });
+    if let Some(view) = views.first() {
+        let trusted = inner
+            .paired_devices
+            .get(&view.device_id)
+            .map(|p| p.trust_status == TrustStatus::Trusted)
+            .unwrap_or(false);
+        return Some(SimplePhoneLink {
+            device_id: view.device_id.0.clone(),
+            device_id_short: short_id(&view.device_id.0),
+            device_name: view.device_name.clone(),
+            transport: Some(transport_kind(view.transport.clone()).to_string()),
+            status: "Ready".to_string(),
+            trusted,
+            rtt_ms: view.rtt_ms,
+        });
+    }
+    // No live worker: still surface a trusted paired phone so Simple Mode can
+    // say "Waiting for USB" without hiding pairing history.
+    let mut paired: Vec<&PairedDeviceInfo> = inner
+        .paired_devices
+        .values()
+        .filter(|p| p.trust_status == TrustStatus::Trusted)
+        .collect();
+    paired.sort_by(|a, b| a.device_id.0.cmp(&b.device_id.0));
+    paired.first().map(|p| SimplePhoneLink {
+        device_id: p.device_id.0.clone(),
+        device_id_short: short_id(&p.device_id.0),
+        device_name: p.device_name.clone(),
+        transport: p.last_transport.clone(),
+        status: "Waiting for USB".to_string(),
+        trusted: true,
+        rtt_ms: None,
+    })
+}
+
+fn load_persisted_pairings(inner: &mut DesktopInner) {
+    let Some(path) = inner.state_path.clone() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(state) = serde_json::from_str::<PersistedDesktopState>(&text) else {
+        return;
+    };
+    for p in state.pairings {
+        let trust_status = if p.trust_status.eq_ignore_ascii_case("revoked") {
+            TrustStatus::Revoked
+        } else {
+            TrustStatus::Trusted
+        };
+        let first = DateTime::parse_from_rfc3339(&p.first_paired_at)
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let last = p
+            .last_connected_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc));
+        if trust_status == TrustStatus::Trusted {
+            if let Ok(der) = hex_decode(&p.certificate_hex) {
+                let cert = rustls::Certificate(der);
+                let computed = tetramesh_transport::certificate_fingerprint(&cert).to_colon_hex();
+                if computed.eq_ignore_ascii_case(&p.fingerprint) {
+                    inner.trust_store.pin(cert);
+                }
+            }
+        }
+        let device_id = DeviceId(p.device_id);
+        inner.paired_devices.insert(
+            device_id.clone(),
+            PairedDeviceInfo {
+                device_id,
+                device_name: p.device_name,
+                fingerprint: p.fingerprint,
+                certificate_hex: p.certificate_hex,
+                first_paired_at: first,
+                last_connected_at: last,
+                trust_status,
+                last_endpoint: p.last_endpoint,
+                last_transport: p.last_transport,
+            },
+        );
+    }
+}
+
+fn save_persisted_pairings(inner: &DesktopInner) {
+    let Some(path) = inner.state_path.as_ref() else {
+        return;
+    };
+    let pairings = inner
+        .paired_devices
+        .values()
+        .map(|p| PersistedPairing {
+            device_id: p.device_id.0.clone(),
+            device_name: p.device_name.clone(),
+            fingerprint: p.fingerprint.clone(),
+            certificate_hex: p.certificate_hex.clone(),
+            first_paired_at: p.first_paired_at.to_rfc3339(),
+            last_connected_at: p.last_connected_at.map(|t| t.to_rfc3339()),
+            trust_status: match p.trust_status {
+                TrustStatus::Trusted => "trusted".to_string(),
+                TrustStatus::Revoked => "revoked".to_string(),
+            },
+            last_endpoint: p.last_endpoint.clone(),
+            last_transport: p.last_transport.clone(),
+        })
+        .collect();
+    let state = PersistedDesktopState { pairings };
+    let Ok(json) = serde_json::to_string_pretty(&state) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(&tmp, path);
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(input: &str) -> Result<Vec<u8>, ()> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(2) {
+        return Err(());
+    }
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16).ok_or(())? as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16).ok_or(())? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 /// A process-wide monotonically increasing counter, exposed for future use in
@@ -1815,6 +3424,58 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(state.resources.local.memory_available_bytes > 0);
             assert!(state.resources.local.memory_rss_bytes > 0);
+            assert!(state.resources.local.memory_total_bytes.is_some());
+            let pct = state.resources.local.memory_usage_pct.unwrap();
+            assert!((0.0..=100.0).contains(&pct));
+            assert!(state.resources.local.logical_cpus >= 1);
         }
+    }
+
+    #[tokio::test]
+    async fn remote_job_finish_accumulates_execution_time_and_clears_active_job() {
+        let app = app().await;
+        let mut inner = app.inner.lock().await;
+        let worker_id = DeviceId("worker-stats".into());
+        inner.remote_resources.push(RemoteResourceSnapshot {
+            device_id: worker_id.0.clone(),
+            device_id_short: short_id(&worker_id.0),
+            device_name: "Stats Phone".into(),
+            transport: Some("usb".into()),
+            online: true,
+            worker_status: "busy".into(),
+            timestamp: Utc::now().to_rfc3339(),
+            arch: Some("arm64".into()),
+            cpu_usage_pct: Some(20.0),
+            per_core_cpu_usage_pct: vec![10.0, 30.0],
+            cpu_available_pct: Some(80.0),
+            memory_total_bytes: Some(8 << 30),
+            memory_available_bytes: Some(4 << 30),
+            memory_usage_pct: Some(50.0),
+            cpu_cores: Some(8),
+            active_jobs: 1,
+            completed_jobs: 0,
+            worker_execution_time_ms: 0,
+            battery_pct: Some(90),
+            thermal_state: tetramesh_transport::tmp::ThermalState::Normal,
+            temperature_c: None,
+            network_rx_bytes_s: None,
+            network_tx_bytes_s: None,
+            network_latency_ms: 5.0,
+            network_throughput_bytes_s: None,
+            worker_reliability: 1.0,
+        });
+        record_remote_job_finished(&mut inner, &worker_id, true, 37, Some(1_000_000.0));
+        record_remote_job_finished(&mut inner, &worker_id, true, 13, Some(2_000_000.0));
+        let snapshot = inner
+            .remote_resources
+            .iter()
+            .find(|r| r.device_id == worker_id.0)
+            .unwrap();
+        assert_eq!(snapshot.active_jobs, 0);
+        assert_eq!(snapshot.completed_jobs, 2);
+        assert_eq!(snapshot.worker_execution_time_ms, 50);
+        assert_eq!(snapshot.network_throughput_bytes_s, Some(2_000_000.0));
+        assert!(snapshot.worker_reliability > 0.0 && snapshot.worker_reliability <= 1.0);
+        assert_eq!(snapshot.worker_status, "ready");
     }
 }

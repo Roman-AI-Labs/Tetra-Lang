@@ -16,11 +16,12 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tetramesh_core::{
-    DeviceId as TmpDeviceId, OperationId, Phase, SessionId as TmpSessionId, TetraPhaseRuntime,
+    DeviceId as TmpDeviceId, JobId, OperationId, Phase, ResourceBudget, SessionId as TmpSessionId,
+    TetraPhaseRuntime,
 };
 use tetramesh_runtime::WorkloadExecutor;
 use tetramesh_transport::tmp::codec;
-use tetramesh_transport::tmp::{TmpBody, TmpFlags, TmpHeader, TmpMessage};
+use tetramesh_transport::tmp::{JobPayload, TmpBody, TmpFlags, TmpHeader, TmpMessage};
 
 struct BenchResult {
     name: &'static str,
@@ -112,14 +113,39 @@ fn sample_tmp_message() -> TmpMessage {
     }
 }
 
+fn sample_job_message(input: Vec<u8>) -> TmpMessage {
+    let header = sample_tmp_message().header;
+    TmpMessage {
+        header,
+        body: TmpBody::JobSubmit {
+            job: JobPayload {
+                job_id: JobId(uuid::Uuid::new_v4()),
+                operation: OperationId("matrix_mul".into()),
+                input_data: input,
+                resource_budget: ResourceBudget {
+                    cpu_time_ms: 5_000,
+                    memory_bytes: 4 * 1024 * 1024,
+                    output_size_bytes: 2 * 1024 * 1024,
+                },
+                priority: 128,
+                execution_deadline: std::time::Duration::from_secs(30),
+                retry_budget: 1,
+            },
+        },
+    }
+}
+
 fn main() {
     let cap = parse_iteration_cap();
     let executor = WorkloadExecutor::with_mvp_operations();
     let matrix_op = OperationId("matrix_mul".into());
     let matrix_data = matrix_input(1024, 1024, 1024);
+    let matrix_data_512 = matrix_input(512, 512, 512);
     let sha_data = vec![0x5au8; 1024 * 1024];
     let compress_data: Vec<u8> = (0..10 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let tmp_message = sample_tmp_message();
+    let job_512 = sample_job_message(matrix_data_512.clone());
+    let job_512_encoded = codec::encode(&job_512, false).expect("encode 512 job");
 
     let mut results = Vec::new();
 
@@ -132,6 +158,40 @@ fn main() {
                 .execute(&matrix_op, black_box(&matrix_data))
                 .expect("matrix_mul benchmark execution failed");
             black_box(out.checksum[0] as usize + out.output.len())
+        },
+    ));
+
+    results.push(measure(
+        "bm_matrix_mul_512",
+        30,
+        cap,
+        || {
+            let out = executor
+                .execute(&matrix_op, black_box(&matrix_data_512))
+                .expect("matrix_mul 512 benchmark execution failed");
+            black_box(out.checksum[0] as usize + out.output.len())
+        },
+    ));
+
+    results.push(measure(
+        "bm_tmp_job_512_encode",
+        20,
+        cap,
+        || {
+            let encoded = codec::encode(black_box(&job_512), false)
+                .expect("TMP JobSubmit 512 encode failed");
+            black_box(encoded.len())
+        },
+    ));
+
+    results.push(measure(
+        "bm_tmp_job_512_decode",
+        20,
+        cap,
+        || {
+            let decoded = codec::decode(black_box(&job_512_encoded))
+                .expect("TMP JobSubmit 512 decode failed");
+            black_box(std::mem::size_of_val(&decoded) + job_512_encoded.len())
         },
     ));
 

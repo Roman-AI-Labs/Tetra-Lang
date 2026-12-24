@@ -442,16 +442,71 @@ impl Operation for MatrixMulOp {
         let b = read_f64_vec(input, 12 + a_bytes, b_len)?;
         let mut c = vec![0.0f64; out_len];
 
-        for i in 0..rows as usize {
-            for k in 0..inner as usize {
-                let aik = a[i * inner as usize + k];
-                for j in 0..cols as usize {
-                    c[i * cols as usize + j] += aik * b[k * cols as usize + j];
+        // Blocked i-k-j multiply for large matrices (cache-friendly while
+        // preserving the exact k-summation order and deterministic output).
+        let max_dim = (rows as usize).max(inner as usize).max(cols as usize);
+        if max_dim >= 768 {
+            matrix_mul_blocked(
+                &a,
+                &b,
+                &mut c,
+                rows as usize,
+                inner as usize,
+                cols as usize,
+                256,
+            );
+        } else {
+            for i in 0..rows as usize {
+                for k in 0..inner as usize {
+                    let aik = a[i * inner as usize + k];
+                    for j in 0..cols as usize {
+                        c[i * cols as usize + j] += aik * b[k * cols as usize + j];
+                    }
                 }
             }
         }
 
         Ok(encode_f64_vec(&c))
+    }
+}
+
+/// Blocked i-k-j matrix multiplication. Each output element still accumulates
+/// k in ascending order, so results are bit-identical to the naive loop.
+fn matrix_mul_blocked(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    block: usize,
+) {
+    let block = block.max(1);
+    let mut i0 = 0;
+    while i0 < rows {
+        let imax = (i0 + block).min(rows);
+        let mut j0 = 0;
+        while j0 < cols {
+            let jmax = (j0 + block).min(cols);
+            let mut k0 = 0;
+            while k0 < inner {
+                let kmax = (k0 + block).min(inner);
+                for i in i0..imax {
+                    let arow = &a[i * inner..i * inner + inner];
+                    let crow = &mut c[i * cols..i * cols + cols];
+                    for k in k0..kmax {
+                        let aik = arow[k];
+                        let brow = &b[k * cols..k * cols + cols];
+                        for j in j0..jmax {
+                            crow[j] += aik * brow[j];
+                        }
+                    }
+                }
+                k0 += block;
+            }
+            j0 += block;
+        }
+        i0 += block;
     }
 }
 
@@ -1539,6 +1594,31 @@ mod tests {
             .execute(&OperationId("zlib_decompress".into()), &compressed.output)
             .unwrap();
         assert_eq!(decompressed.output, payload);
+    }
+
+    #[test]
+    fn test_blocked_matrix_mul_is_bit_identical_to_naive() {
+        let (rows, inner, cols) = (17usize, 19usize, 13usize);
+        let a: Vec<f64> = (0..rows * inner)
+            .map(|i| ((i % 17) as f64) * 0.25 - 1.0)
+            .collect();
+        let b: Vec<f64> = (0..inner * cols)
+            .map(|i| ((i % 13) as f64) * 0.5 - 2.0)
+            .collect();
+        let mut naive = vec![0.0; rows * cols];
+        for i in 0..rows {
+            for k in 0..inner {
+                let aik = a[i * inner + k];
+                for j in 0..cols {
+                    naive[i * cols + j] += aik * b[k * cols + j];
+                }
+            }
+        }
+        for block in [1usize, 2, 5, 32] {
+            let mut blocked = vec![0.0; rows * cols];
+            matrix_mul_blocked(&a, &b, &mut blocked, rows, inner, cols, block);
+            assert_eq!(blocked, naive, "block={block}");
+        }
     }
 
     #[test]

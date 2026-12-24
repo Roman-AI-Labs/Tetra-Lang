@@ -38,7 +38,7 @@ Build method for this session: section parts are authored as independent files
 (NO overwrite/truncation) and concatenated into the final document.
 # TETRAMESH: MASTER ARCHITECTURE
 
-**Roman AI Labs** | **Creator:** Daniel Harding | **Revision:** 2.20
+**Roman AI Labs** | **Creator:** Daniel Harding | **Revision:** 2.23
 **Document:** Tetra_Mesh__Architecture.md | **Status:** Architecture Design — Implementation-Ready
 
 > **SCOPE BOUNDARY:** This document is ARCHITECTURE ONLY. It does not implement application code, modify Tetra-Lang, modify TetraKernel, modify system settings, install packages, execute privileged commands, change Android permissions, or create a functional remote execution service. It is a blueprint for implementation.
@@ -1640,6 +1640,16 @@ enum TmpBody {
 }
 ```
 
+**Remote resource telemetry (Revision 2.22):** `ResourceMetrics` in
+`ResourceRequest`/`ResourceResponse`/`ResourceUpdate` carries optional,
+backward-compatible fields (all `#[serde(default)]`): aggregate
+`cpu_usage_pct`, `per_core_cpu_usage_pct`, `memory_total_bytes`,
+`memory_available_bytes`, `memory_usage_pct`, `network_rx_bytes_s`,
+`network_tx_bytes_s`, `battery_pct`, `thermal_state`, `temperature_c`,
+`active_jobs`, `completed_jobs`, `failed_jobs`, and `execution_time_ms`.
+Missing fields decode as `None`/empty and are displayed as unknown; the
+coordinator sanitises/clamps values before display (Section 29.6).
+
 ### 14.4 Message Flow Examples
 
 **Job Submission:**
@@ -2822,6 +2832,112 @@ the allowlist, explicit-consent and loopback-token security boundaries:
   USB during the session, so on-device verification of the final APK after the
   last UI reorder awaits reconnection.
 
+### 25.10 Multi-Endpoint Ollama Request Routing (Revision 2.21)
+
+The desktop coordinator includes an isolated, additive Ollama-compatible HTTP
+router (`crates/tetramesh-desktop/src/ollama_router.rs`) for distributing
+**complete** inference requests across multiple endpoints (for example local
+Ollama plus Ollama/llama.cpp endpoints on other PCs). It does not shard a
+model, split one inference computation, accelerate inference kernels, modify
+the system Ollama service/model files, modify TetraKernel, or enable Android
+inference; those remain outside the current protocol and approval boundary.
+
+- **Endpoint registry:** `TETRAMESH_OLLAMA_ENDPOINTS` accepts comma-separated
+  `name=url` or `url` entries (falling back to `TETRAMESH_OLLAMA_ENDPOINT` or
+  `http://127.0.0.1:11434` as `local`); duplicate URLs are ignored.
+- **Health/RTT:** `GET /api/tags` probes measure health and round-trip time,
+  cached for `TETRAMESH_OLLAMA_PROBE_TTL_MS` (default 10 s). Routing strategies
+  are `latency` (default), `round_robin`, and `ordered`.
+- **Bounded queueing and failover:** each endpoint enforces
+  `TETRAMESH_OLLAMA_MAX_CONCURRENCY` (default 1) with a bounded condvar queue
+  (`TETRAMESH_OLLAMA_QUEUE_TIMEOUT_SECS`, default 30 s). Idle healthy endpoints
+  are preferred; each endpoint is attempted at most once per request with a
+  bounded connect/attempt timeout; failed endpoints are marked unhealthy and
+  the next candidate is tried.
+- **Honest accounting:** per-endpoint attempts/successes/failures, cumulative
+  `eval_tokens` and `eval_duration_ms` come only from real attempts and Ollama
+  response metadata; `measured_tokens_per_sec` stays `null` until positive
+  measured samples exist.
+- **Launcher API/UI:** token-gated `GET /api/ollama/endpoints`,
+  `POST /api/ollama/probe`, and `POST /api/ollama/generate` (response augmented
+  with `tetramesh_route` metadata); the embedded Advanced panel shows endpoint
+  health/RTT/measured tok/s with a **Probe endpoints** action.
+- **Verification:** 10 router unit tests plus 4 existing adapter tests pass;
+  live loopback smoke test with two mock endpoints returned
+  `ROUTER_SMOKE_OK`; full workspace tests pass (see Section 45.10).
+
+### 25.11 Desktop Remote Resource Monitoring and Optional Tray (Revision 2.22)
+
+The desktop coordinator automatically monitors trusted Android workers without
+any privileged system changes (details in Section 29.6):
+
+- **Automatic discovery/telemetry:** after the existing pairing/TLS/TMP
+  handshake and capability exchange, connect sends `ResourceRequest` and stores
+  the measured `ResourceResponse`; the launcher's 2-second background loop and
+  the Tauri `telemetry_poll_loop` continue bounded updates (skipped for busy
+  channels and paused sharing). No new pairing trust path is added.
+- **Honest dashboard model:** `RemoteResourceSnapshot` now carries device name,
+  transport, online/worker status, architecture, reported logical CPUs,
+  aggregate/per-core CPU utilisation, total/available memory and utilisation,
+  current/completed jobs, worker execution time, RTT, measured throughput,
+  temperature (or `Unavailable`), battery/thermal state, and reliability.
+  `ClusterSummary` separates local logical CPUs, remote logical CPUs, total
+  reported cluster resources, connected devices, available worker capacity,
+  and active distributed jobs. Offline workers stay visible as offline cards
+  with active CPU graphs removed and historical counters preserved.
+- **UI:** the embedded launcher Simple Mode and React dashboard add the
+  **TETRAMESH REMOTE RESOURCES** panel with LOCAL RESOURCES / REMOTE RESOURCES /
+  CLUSTER SUMMARY; Advanced Resource Monitor shows the same fields. Existing
+  Simple Mode controls and panels remain.
+- **Optional tray:** `TrayStatus`/`TrayMenu::from_status` models sharing
+  enabled/paused, connected worker count, active remote jobs, connection status,
+  and Open/Pause Sharing/Resume Sharing actions. It is a pure-Rust model with no
+  new dependencies and does not create or interfere with other tray apps;
+  front-ends without OS tray support (browser launcher) ignore it.
+- **Verification:** see Section 45.11; physical SM-S901W on-device telemetry
+  remains pending until the device is reconnected.
+
+### 25.12 Distributed Execution Verification, Combined Benchmark and Dashboard Visibility (Revision 2.23)
+
+Physical validation on the connected Samsung SM-S901W (`R3CT30DW0YE`,
+Android 16, arm64-v8a) confirmed the complete coordinator → scheduler →
+mutual-TLS/TMP transport → Android worker → result verification path:
+
+- **Real execution, not simulation:** `matrix_mul` jobs dispatched over USB
+  ADB-forwarded mutual TLS completed on the Android worker; the coordinator
+  verified worker checksums and deterministic local equivalence. The worker's
+  reported completed/execution counters and the coordinator history agreed.
+- **Combined local+remote execution:** `crates/tetramesh-desktop/src/combined.rs`
+  splits `matrix_mul` by output rows (top half local, bottom half remote,
+  concurrently) and assembles the full output. The coordinator uses the
+  existing scheduler to select/account the remote worker and the existing
+  mutual-TLS `dispatch_remote_job` interface; both half checksums and the
+  assembled result are verified bit-for-bit against a full local reference.
+- **Benchmark API/UI:** `DesktopApp::run_benchmark(matrix_size, runs)` measures
+  local, remote, and combined modes with fresh deterministic per-run seeds
+  (avoiding content-addressed memo-cache hits), computes medians and speedups,
+  separates worker execution from dispatch/transfer/verification overhead, and
+  stores a `BenchmarkReport` in dashboard state. Launcher endpoints
+  `POST /api/benchmark`, `GET /api/benchmark`, and `POST /api/submit_combined`
+  expose it; Simple Mode and the React mirror show active/completed/failed
+  jobs, local/remote/distributed execution medians, speedups, overheads,
+  worker connection/resource state, checksum/match status, and timestamp.
+  Unmeasured values render as `Not measured` / `Unknown`; no synthetic values.
+- **Measured physical result (3-run median, 512×512, USB, final APK):** local
+  44.97 ms, remote wall 342.00 ms (worker exec 44.00 ms, dispatch/transfer
+  overhead 298.00 ms), combined 241.51 ms (local half 28.88 ms, remote half
+  240.13 ms, worker exec 37.00 ms, verification 2.48 ms), speedup remote
+  0.131×, combined 0.186×, remote checksum verified and combined output matched
+  local bit-for-bit. These are honest measurements: USB/TMP transfer + remote
+  execution overhead dominated, so no acceleration is claimed (Section 38.8).
+  Host load varied between validation sessions; an earlier run measured
+  178.32/781.00/461.17 ms, so absolute values are session-specific.
+- **Failure/recovery verification:** host real-TLS/mock E2E tests plus physical
+  force-stop/reconnect verified worker offline state, scheduler deregistration,
+  active graph removal, cluster total update, historical counter preservation,
+  explicit job failure, bounded telemetry timeout, thermal-capacity removal,
+  and automatic reconnection. See Sections 29.7 and 45.12.
+
 ---
 
 ## 26. Premium PhaseLink Dashboard
@@ -3069,6 +3185,147 @@ Job Slots: [J1][J2][  ][  ]  2/4 slots used
 ```
 
 This prevents the user from being misled about resource fragmentation.
+
+### 29.6 Remote Resource Monitoring (Revision 2.22)
+
+TetraMesh exposes honest, user-space remote resource monitoring when a trusted
+Android worker connects. Remote Android logical CPUs are **not** local Linux
+CPUs: the implementation does not modify the Linux kernel, `/proc/cpuinfo`, CPU
+hotplug configuration, or attempt to make remote processors appear as local
+scheduler-managed cores. Local CPU slots remain local-only; remote CPUs are
+reported separately by the worker and clearly labelled as remote.
+
+**Telemetry protocol (TMP Sections 14.3/14.4):** the existing
+`ResourceRequest {}` / `ResourceResponse { metrics: ResourceMetrics }` exchange
+is used over the mutually-authenticated TLS TMP channel. `ResourceMetrics`
+carries optional fields, all with `#[serde(default)]` so older peers still
+decode: `cpu_usage_pct`, `per_core_cpu_usage_pct`, `memory_total_bytes`,
+`memory_available_bytes`, `memory_usage_pct`, `network_rx_bytes_s`,
+`network_tx_bytes_s`, `battery_pct`, `thermal_state`, `temperature_c`,
+`active_jobs`, `completed_jobs`, `failed_jobs`, and `execution_time_ms`.
+Missing fields decode as `None`/empty and remain unknown; no telemetry value is
+fabricated. The coordinator sanitises every response before display: non-finite
+values are discarded, percentages are clamped to 0–100, per-core lists are
+bounded to 256 entries, memory availability is reconciled against the reported
+total (derived utilisation wins when both total and available are present),
+rates must be finite and non-negative, battery is bounded to 0–100, and
+temperatures must be finite within −40..150 °C.
+
+**CPU utilisation calculation:** the Android worker samples `/proc/stat`
+(no root, no Shizuku, no extra permission). Each CPU line sums the first eight
+numeric fields (`user..steal`); idle is `idle + iowait`. Utilisation between two
+samples is `(Δtotal − Δidle) / Δtotal × 100`, clamped to 0–100. The first sample
+establishes a baseline and reports `None`; per-core utilisation is reported
+only when per-core lines exist and the core count is unchanged between samples.
+If `/proc/stat` is restricted, aggregate/per-core values stay `None`/empty and
+the UI displays aggregate honestly (or `Unknown` when unavailable) rather than
+inventing per-core readings. Memory comes from `/proc/meminfo` (`MemTotal`,
+`MemAvailable`; utilisation = `(total − available) / total × 100`), network
+rates from `/proc/net/dev` deltas, and temperature from a readable
+`/sys/class/thermal/thermal_zone*/temp` sensor or the public Android
+`ACTION_BATTERY_CHANGED` battery-temperature broadcast. Unavailable
+temperature renders as `Unavailable`.
+
+**Sampling interval and lifecycle:** after the capability exchange, connect
+automatically requests an initial `ResourceResponse`. The desktop launcher and
+Tauri shell then poll each connected worker on a bounded 2-second cadence
+(`REMOTE_TELEMETRY_INTERVAL_MS = 2000`) with a 1.5-second per-request timeout.
+Polling skips a worker whose TMP channel is busy with a job (avoiding racing the
+job result) and skips all polling while sharing is paused to avoid unnecessary
+radio/battery wakeups. On transport failure or explicit disconnect the worker
+is marked `offline`, deregistered from the scheduler, active CPU graphs are
+removed (`cpu_usage_pct`/`per_core_cpu_usage_pct` cleared), historical counters
+and last memory/sample metadata are preserved, and cluster totals are
+recomputed from online workers only. A trusted reconnect restores `online`
+status and preserves historical completed-job/execution counters.
+
+**UI integration:** the existing Simple Mode desktop interface (embedded
+launcher UI and React mirror) adds a section named **TETRAMESH REMOTE
+RESOURCES** with three clearly separated columns: **LOCAL RESOURCES** (local
+logical CPUs, process/system CPU, local memory), **REMOTE RESOURCES** (per
+device: connected name/id, transport, worker status, architecture, reported
+logical CPU count, aggregate and per-core CPU utilisation, available/total
+memory, memory utilisation, current remote jobs, completed jobs, worker
+execution time, transport RTT, measured throughput, temperature when available,
+battery/thermal state), and **CLUSTER SUMMARY** (local logical CPUs, connected
+remote logical CPUs, total reported cluster resources, connected remote devices,
+available worker capacity, active distributed jobs). Offline devices retain
+their historical card without active utilisation graphs. Existing controls and
+Simple Mode are preserved. The optional tray model (`tray.rs`) exposes sharing
+enabled/paused, connected worker count, active remote jobs, connection status,
+and Open/Pause/Resume quick actions without touching other tray applications.
+
+**Security considerations:** telemetry is only requested over the existing
+mutually-authenticated TLS 1.3 TMP session to a pinned trusted worker; no
+pairing/trust check is bypassed and unknown/unpaired devices remain rejected.
+Sampling uses unprivileged read-only sources, requests no new Android
+permissions, and does not require root or Shizuku. Telemetry remains on the
+local coordinator and is not forwarded to any cloud service; the launcher's
+loopback-only bind and per-launch token are unchanged.
+
+**Android limitations:** Android/SELinux may restrict `/proc/stat`,
+`/proc/net/dev` or sysfs thermal zones on some devices/versions. The worker
+reports missing values honestly (per-core unavailable, temperature
+`Unavailable`, aggregate `Unknown` if unreadable) rather than fabricating data.
+There is no per-app CPU breakdown or native Linux-style CPU hotplug visibility.
+
+**Tests:** coordinator sanitisation/parsing/bounds tests in
+`crates/tetramesh-desktop/src/remote_telemetry.rs`; Android procfs/memory/network/
+temperature parser and sampler tests in
+`crates/tetramesh-android/src/telemetry.rs`; real mutual-TLS end-to-end tests
+cover trusted connection telemetry, unknown worker rejection, disconnection,
+reconnection, missing/invalid bounds, multiple workers, sharing paused/resumed,
+and worker disappearance during an active job. Host verification at Revision
+2.22: `cargo test --workspace` — **271 passed, 0 failed**; Clippy clean for
+TetraMesh crates; release workspace build passed; embedded UI DOM smoke passed.
+Physical SM-S901W on-device telemetry verification remains pending because no
+Android device was attached to ADB during this revision.
+
+### 29.7 Android Restricted-Procfs Fallbacks and Physical Telemetry Validation (Revision 2.23)
+
+Physical testing on Android 16 (SM-S901W, SDK 36) showed SELinux denies
+`/proc/stat` and `/proc/net/dev` to untrusted apps (`cat: Permission denied`
+under the app UID), while `/proc/meminfo`, `/sys/devices/system/cpu/online`,
+`/sys/devices/system/cpu/cpu*/cpuidle/state*/time`, thermal sysfs, and the
+public Android APIs remain readable. Honest permission-free fallbacks were
+added without root/Shizuku/new permissions:
+
+- **CPU aggregate/per-core:** when `/proc/stat` is unreadable, the worker reads
+  cumulative per-CPU cpuidle idle microseconds from sysfs and computes
+  `busy_pct = clamp(100 × (1 − Δidle_us / elapsed_us), 0, 100)` per core and
+  the mean for aggregate. First sample is a baseline (`None`/empty); counter
+  anomalies clamp to 0–100. This is an approximation of OS idle residency and
+  can differ from `/proc/stat` sample timing; `/proc/stat` remains preferred
+  whenever readable.
+- **Network RX/TX:** when `/proc/net/dev` is unreadable, Kotlin supplies
+  cumulative `TrafficStats.getTotalRxBytes()`/`getTotalTxBytes()` counters
+  through `ResourceReading.network_rx_bytes_total`/`network_tx_bytes_total`
+  (permission-free public API); native deltas produce measured rates. Values
+  remain `None` until two samples exist.
+- **Logical CPU count:** capabilities prefer the parsed
+  `/sys/devices/system/cpu/online` count (8 on SM-S901W), falling back to
+  `available_parallelism`. Cluster telemetry therefore reported 8 local + 8
+  remote = 16 total reported CPUs.
+- **Physical telemetry validation (measured, final APK):** worker reported 8 logical
+  CPUs, aggregate CPU 20.17% with 8 per-core values (all within 0–100%),
+  MemTotal 7,571,677,184 bytes (exactly matched Android `/proc/meminfo`),
+  MemAvailable 2,260,930,560 bytes (Android 2,260,901,888), memory utilisation
+  70.14%, battery 95% (matched `dumpsys battery` level 95), temperature
+  31.128 °C (matched `/sys/class/thermal/thermal_zone0/temp` 31.128 °C),
+  thermal state `Normal`, network RX/TX measured (~3.7/3.9 kB/s via
+  TrafficStats; shell `/proc/net/dev` 0/0 B/s at a different sample instant),
+  RTT ~50 ms. Aggregate cpuidle CPU differed from a shell `/proc/stat` 1 s
+  sample (20.17% vs 5.75%) due to source/interval differences; both were bounded
+  and reported side-by-side by `scripts/validate_physical_device.py`.
+- **Physical disconnect/recovery:** force-stopping the Android app caused the
+  coordinator to mark the worker offline within ~0.3 s (CPU/per-core cleared,
+  cluster remote devices/capacity 0, historical completed_jobs preserved at
+  6); the launcher's USB auto-connect restored online status/capacity within
+  ~2.8 s.
+- **Limitations:** cpuidle utilisation is a fallback approximation rather than
+  a kernel scheduler counter; TrafficStats totals may differ from per-interface
+  `/proc/net/dev`; physical results reflect USB/TMP overhead on the tested
+  host/device and are not a controlled cross-device comparison.
 
 ---
 
@@ -3944,6 +4201,62 @@ assert_eq!(
 );
 ```
 
+### 38.8 Distributed Benchmark Methodology and Physical Results (Revision 2.23)
+
+`DesktopApp::run_benchmark(matrix_size, runs)` provides a reproducible
+local/remote/combined benchmark using the existing `matrix_mul` workload and
+scheduler/transport interfaces:
+
+- **Identical work and verification:** each run generates a deterministic
+  seeded `matrix_mul` input (fresh seed per run to avoid content-addressed
+  memo-cache hits). Local mode executes the full matrix locally; remote mode
+  dispatches the full matrix to a scheduler-selected Android worker through
+  mutual TLS/TMP; combined mode splits output rows evenly (local top half,
+  remote bottom half, concurrently), verifies both half checksums and
+  phase-bound handles, and compares the assembled output bit-for-bit with the
+  local full result. Every sample records whether remote checksum and combined
+  match succeeded.
+- **Measurement separation:** local and combined local-half timings use the
+  deterministic software `WorkloadExecutor` without memoisation. Remote mode
+  reports remote wall-clock time (dispatch + worker execution + result
+  transfer) separately from worker execution time (session delta) and local
+  baseline time; remote dispatch/transfer overhead is `remote_wall −
+  worker_exec`. Combined mode reports total wall, local-half execution,
+  remote-half wall/worker execution, verification time, and orchestration
+  overhead `max(0, total_wall − max(local_half, remote_half_wall))`. Medians
+  are computed over repeated runs. No values are estimated or fabricated.
+- **Physical measured results (SM-S901W over USB, 512×512, 3 runs, median,
+  final APK):**
+
+  | Metric | Measured |
+  |--------|---------:|
+  | Local execution | 44.97 ms |
+  | Remote wall | 342.00 ms |
+  | Remote worker execution | 44.00 ms |
+  | Remote dispatch/transfer overhead | 298.00 ms |
+  | Combined total wall | 241.51 ms |
+  | Combined local half execution | 28.88 ms |
+  | Combined remote half wall | 240.13 ms |
+  | Combined remote worker execution | 37.00 ms |
+  | Combined verification | 2.48 ms |
+  | Combined orchestration overhead | 1.38 ms |
+  | Remote speedup (local/remote) | 0.131× |
+  | Combined speedup (local/combined) | 0.186× |
+  | Remote checksum verified | true (all runs) |
+  | Combined matches local | true (all runs) |
+
+- **Interpretation:** for this workload/transport/device, USB/TMP serialization,
+  transfer and remote execution overhead dominated; the platform demonstrated
+  correct distributed computation and verification but **no acceleration** for
+  512×512 `matrix_mul`. Combined execution was faster than remote-only because
+  half the rows ran locally concurrently, but still slower than local-only.
+  Host load/thermal variation affects absolute timings (an earlier validation
+  run measured local/remote/combined 178.32/781.00/461.17 ms); do not compare
+  these numbers as a controlled speedup claim.
+- **Reproduction:** `scripts/validate_physical_device.py` verifies target
+  identity/package/native APK, compares telemetry with Android diagnostics,
+  runs the benchmark through the launcher, and writes a JSON report.
+
 ---
 
 ## 39. Testing Strategy
@@ -4549,6 +4862,9 @@ The following records capture the decisions implemented in this repository. Impl
 | **ADR-TETRA-03** | TetraMesh lifecycle transitions execute generated Tetra-Lang `transition` declarations after Rust validation | Single validated state machine with genuine compiler-generated transition functions; debug source-phase assertion; fallback direct phase set only for future undeclared edges |
 | **ADR-TETRAKERNEL-01** | TetraKernel discovery includes `TK_LIB_PATH` and `~/.local/lib/libtetrakernel.so`; dashboard reports kernel status/library path | Integrates with installed TetraKernel deployment and env.conf without modifying TetraKernel |
 | **ADR-DESKTOP-01** | Local pure-Rust launcher fallback with loopback bind + per-launch token + embedded PhaseLink UI; Tauri remains primary when available | Provides a working desktop entry point without WebKit/npm; same backend commands; localhost token prevents unrelated local access |
+| **ADR-OLLAMA-01** | Multi-endpoint complete-request Ollama routing with measured health/RTT, bounded per-endpoint queue, bounded timeout/failover, and measured tok/s accounting | Distributes complete inference requests without sharding or kernel changes; unmeasured values stay null; no TetraKernel/Ollama-service/Android modifications |
+| **ADR-MONITOR-01** | Honest user-space remote telemetry over existing mutually-authenticated TMP `ResourceRequest`/`ResourceResponse`; optional fields, coordinator sanitisation/bounds, 2 s bounded polling, offline history preservation, local/remote/cluster separation | Remote Android cores are never presented as local Linux CPUs; no kernel/procfs/hotplug changes, no new Android permissions/root/Shizuku, no fabricated values; missing telemetry renders Unknown/Unavailable |
+| **ADR-DIST-01** | Row-split combined `matrix_mul` execution uses existing scheduler/transport/executor; deterministic seeded benchmark with fresh input per run, measured medians/overheads, checksum + bit-identical verification; Android cpuidle sysfs and TrafficStats permission-free fallbacks when procfs is SELinux-restricted | Real physical execution verified with honest no-acceleration result; no synthetic performance values, no kernel/TetraKernel/Tetra-Lang changes; benchmark/combined APIs and dashboard visibility additive |
 
 ---
 
@@ -4672,6 +4988,32 @@ desktop-file-validate ~/.local/share/applications/tetramesh.desktop
 - **Tetra integration verification:** `./scripts/verify_tetra_integration.sh` compiled `resources/tetramesh_tetra_phase.tetra` through `tetra_c` (read-only sibling source, temporary `CARGO_TARGET_DIR`), compiled generated Rust with `rustc`, executed the assertion harness, and printed `TETRA_VERIFY_OK`.
 - **Workspace verification:** `cargo test --workspace` **221 passed, 0 failed** (transport 47, runtime 40, scheduler 46, android 40, desktop 33 + launcher 3 + E2E 4, core 5, fuzz 3); `cargo clippy --workspace --all-targets` TetraMesh crates clean (sibling `tetra` emits pre-existing warnings); `python3 scripts/validate_architecture.py` passed.
 - **Environment gates unchanged:** physical-device two-device E2E, clean Android Gradle rebuild, desktop npm/Tauri bundle, `cargo-audit`, and target-hardware transport benchmarks remain recorded blockers.
+
+### 45.10 Validation Record (Revision 2.21)
+
+- **Pre-edit backup:** `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_125855.md` and `docs/architecture_backups/parts_20261223_125855/` (byte-identical copies before edit; SHA-256 `46344887e1b4891a0c5da7ce090c9be2854345dc09ab017f7c69cc56d8f6a4ad`).
+- **Additive changes:** Section 25.10, ADR-OLLAMA-01 row, Revision 2.21 entry, Section 45.10 record, and revision metadata updates only; all prior sections, ADRs, revision entries, tables, and Mermaid diagrams preserved.
+- **Verification:** `cargo test --workspace` passed (271 tests: transport 51, runtime 41, scheduler 47, android 51, desktop 59 + launcher 3 + E2E 11, core 5, fuzz 3); TetraMesh crates clippy clean; `cargo run -p tetramesh-fuzz -- 10000` completed; `TK_DISABLE=1 cargo run --release -p tetramesh-desktop --example remote_bench` verified mutual-TLS loopback `matrix_mul_512` and `sha256_1mb` checksums; live launcher router smoke passed (`ROUTER_SMOKE_OK`); `python3 scripts/validate_architecture.py` passed.
+- **Hardware gate:** physical SM-S901W (`R3CT30DW0YE`) was attached at session start with active ADB tunnels and installed TetraMesh 0.2.0, then physically disconnected before a fresh on-device benchmark/APK smoke; remaining environment gates unchanged.
+
+### 45.11 Validation Record (Revision 2.22)
+
+- **Pre-edit backup:** `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_132844.md` and `docs/architecture_backups/parts_20261223_132844/` (byte-identical copies before edit; SHA-256 `13264b09aa01a0e5c1324890b2e0eafcc9dad0ee2102c39f746b1e6d27a2c5be`).
+- **Additive changes:** Section 29.6 (remote telemetry protocol, CPU utilisation calculation, sampling interval, Android limitations, UI integration, security, tests), Section 25.11 (desktop monitoring/tray), Section 14.3 telemetry note, ADR-MONITOR-01 row, Revision 2.22 entry, Section 45.11 record, and revision metadata updates only; all prior sections, ADRs, revision entries, tables, and Mermaid diagrams preserved.
+- **Workspace verification:** `cargo test --workspace` — **271 passed, 0 failed** (transport 51, runtime 41, scheduler 47, android 51, desktop 59 + launcher 3 + E2E 11, core 5, fuzz 3); `cargo clippy --workspace --all-targets -- -D warnings` TetraMesh crates clean (sibling `tetra` emits pre-existing warnings); `cargo build --workspace --release` passed.
+- **Remote telemetry tests added:** trusted worker connection telemetry and measured CPU/memory bounds; unknown/unpaired worker rejection; worker disconnection marking offline + cluster total update + graph removal; reconnection history preservation; multiple workers; sharing paused/resumed; worker disappearance during active jobs; Android `/proc/stat` delta/per-core parsing, memory/network/temperature parsing and bounds; coordinator missing/invalid telemetry sanitisation.
+- **UI/Android verification:** embedded launcher DOM smoke (headless Chrome) rendered TETRAMESH REMOTE RESOURCES with LOCAL RESOURCES / REMOTE RESOURCES / CLUSTER SUMMARY; launcher `/api/state` exposed cluster summary; Kotlin compiled via Gradle; arm64 `libtetramesh.so` cross-built with NDK 26.1 and `app-debug.apk` rebuilt (new build copied to `TetraMesh-debug.apk`).
+- **Hardware gate:** no physical Android device was attached to ADB during this revision (`adb devices` empty), so live SM-S901W telemetry/per-core/temperature verification and APK sideload remain pending reconnection. No Linux kernel, `/proc/cpuinfo`, CPU hotplug, TetraKernel internals, or Tetra-Lang compiler internals were modified.
+
+### 45.12 Validation Record (Revision 2.23)
+
+- **Pre-edit backup:** `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_165521.md` and `docs/architecture_backups/parts_20261223_165521/` (byte-identical copies before edit; SHA-256 `f72c7236b167394a9a6e9dbd3d1f54c526718533cb0f101ad904868d2dfd37d6`).
+- **Additive changes:** Sections 25.12, 29.7, 38.8, ADR-DIST-01 row, Revision 2.23 entry, Section 45.12 record, and revision metadata updates only; all prior sections, ADRs, revision entries, tables, and Mermaid diagrams preserved.
+- **Workspace verification:** `cargo test --workspace -j 4 --no-fail-fast` — **285 passed, 0 failed** (transport 51, runtime 41, scheduler 47, android 56, desktop 62 + launcher 3 + E2E 17, core 5, fuzz 3); `cargo clippy --workspace --all-targets -j 4 -- -D warnings` — TetraMesh crates clean (sibling `tetra` emits pre-existing warnings); `cargo build --workspace --release -j 4` — passed; `node --check` embedded UI script passed.
+- **New automated coverage:** combined matrix_mul bit-identical verification, local/remote/combined benchmark correctness, thermal-constrained capacity removal + explicit failure + recovery, disconnect-before-dispatch failure, mock worker drop after JobAccept, telemetry timeout/stops-responding offline handling, cpuidle/TrafficStats/online-CPU fallback parsers, network snapshot fields, and dashboard benchmark state. Mock-server tests are explicitly simulation-based; real-TLS E2E tests use the Android worker backend.
+- **Physical SM-S901W validation (executed on connected `R3CT30DW0YE`, Android 16, arm64-v8a, final APK):** target model/serial confirmed before install; rebuilt APK (SHA-256 `cb7cfba242f3e1811bbcc18b05aff12b5b4e8c9d6750c168022e8485535e58fe`) installed and matched installed package hash; worker service/pid/listener 15555 verified; telemetry matched Android memory total (7,571,677,184 B), battery level 95%, thermal zone temperature 31.128 °C, online CPU count 8, and reported bounded CPU/per-core (20.17% aggregate, 8 cores) + network RX/TX rates; distributed 512×512 benchmark (3-run median) measured local 44.97 ms, remote 342.00 ms (worker exec 44.00 ms, dispatch/transfer 298.00 ms), combined 241.51 ms (local half 28.88 ms, remote half 240.13 ms, worker exec 37.00 ms, verification 2.48 ms, orchestration 1.38 ms), speedups 0.131×/0.186×, all checksums verified and combined output bit-identical; physical force-stop/reconnect observed offline within ~0.26 s (graphs cleared, cluster totals updated, completed_jobs preserved at 6) and automatic recovery within ~2.80 s. Results: `/tmp/opencode/physical_validation_512.json`, `/tmp/opencode/physical_disconnect_recovery.json`, script `scripts/validate_physical_device.py`.
+- **Android build validation:** `cargo build -p tetramesh-android --target aarch64-linux-android --release --features jni-bridge` passed; `./gradlew assembleDebug --no-daemon` passed. React/Tauri bundle not built because `desktop/node_modules` is absent (limitation reported, not claimed verified).
+- **Limitations recorded:** Android 16 denies `/proc/stat` and `/proc/net/dev` to apps, so cpuidle-residency CPU (approximate; differs from shell `/proc/stat` sample timing) and TrafficStats network totals are used honestly; no acceleration claimed for tested workload/transport; no Linux kernel, `/proc/cpuinfo`, CPU hotplug, TetraKernel internals, or Tetra-Lang compiler internals modified.
 
 ---
 
@@ -5077,6 +5419,33 @@ Rust remains the reliable foundation:
 
 ## Revision History
 
+### Revision 2.23 — Physical Android Validation, Combined Benchmark Execution and Recovery Verification
+
+- [x] Validated physical Samsung SM-S901W (`R3CT30DW0YE`, Android 16, arm64-v8a): confirmed target identity before install, installed rebuilt APK (hash matched), verified worker service/native library operation and mutual-TLS USB connection, and confirmed real remote `matrix_mul` computation with verified results.
+- [x] Added deterministic local/remote/combined `matrix_mul` execution (`combined.rs`, `submit_combined_job`) using existing scheduler/transport/executor; combined splits rows concurrently local/remote, verifies half checksums/phase handles, assembles output and compares bit-for-bit with local reference.
+- [x] Added reproducible `run_benchmark` (fresh deterministic seed per run, medians, separated worker exec/dispatch-transfer/verification/orchestration overhead, honest speedups) plus `BenchmarkReport` dashboard state, launcher `/api/benchmark` + `/api/submit_combined`, Simple Mode/React benchmark panel, and `scripts/validate_physical_device.py`.
+- [x] Added permission-free Android 16 fallbacks: cpuidle sysfs idle-delta per-core/aggregate CPU sampling when `/proc/stat` is SELinux-denied, TrafficStats cumulative network RX/TX fallback when `/proc/net/dev` is denied, and online CPU count from `/sys/devices/system/cpu/online`; live telemetry verified against Android memory/battery/thermal/online-CPU diagnostics.
+- [x] Propagated live thermal/battery/memory telemetry into scheduler capability snapshots; added E2E/mock tests for thermal capacity removal/recovery, disconnect before dispatch, worker drop after JobAccept, telemetry timeout/stops-responding, and benchmark/combined verification. Physical force-stop/reconnect verified offline graph removal, cluster updates, history preservation, and automatic recovery.
+- [x] Measured physical 512×512 benchmark (3-run median, final APK): local 44.97 ms, remote 342.00 ms (worker 44.00 ms), combined 241.51 ms (verification 2.48 ms); speedups 0.131×/0.186× with all checksums verified — no acceleration claimed. Verified 285 workspace tests pass, Clippy clean, release build, Android arm64/Gradle build; React/Tauri bundle unbuilt due missing node_modules.
+- [x] Updated architecture Sections 25.12, 29.7, 38.8, ADR-DIST-01, Section 45.12, revision metadata; backup `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_165521.md`; validation passes.
+
+### Revision 2.22 — Remote CPU/Resource Monitoring and Optional Tray Model
+
+- [x] Extended TMP `ResourceMetrics` with optional backward-compatible telemetry (aggregate/per-core CPU, total/available/utilisation memory, network rates, battery/thermal, temperature, active/completed/failed jobs, execution time); coordinator sanitises and bounds all values and never fabricates missing data.
+- [x] Added permission-free Android telemetry sampler (`crates/tetramesh-android/src/telemetry.rs`): `/proc/stat` aggregate/per-core delta utilisation, `/proc/meminfo`, `/proc/net/dev`, sysfs thermal zone + public battery-temperature broadcast fallback; no root/Shizuku/new permissions; honest `None`/empty on restricted devices.
+- [x] Automatic connect telemetry request + bounded 2 s polling (1.5 s timeout, busy-channel and paused-sharing skip) in launcher and Tauri loop; disconnect/transport failure marks offline, removes active CPU graphs, preserves historical metrics/counters, updates cluster totals; reconnect restores online and preserves history; scheduler deregisters disappeared workers.
+- [x] Desktop dashboard model/UI: **TETRAMESH REMOTE RESOURCES** panel with LOCAL RESOURCES / REMOTE RESOURCES / CLUSTER SUMMARY in embedded launcher Simple Mode and React mirror; per-device fields/graphs/offline state; Advanced Resource Monitor updated; optional pure-Rust tray model with sharing/workers/jobs/connection status and Open/Pause/Resume actions.
+- [x] Expanded the real-TLS E2E suite to 11 tests (6 new: trusted telemetry, unknown worker rejection, disconnect, reconnect, sharing paused/resumed, disappearance during active job; multiple-worker test extended with per-device telemetry assertions), plus coordinator sanitisation/bounds tests, Android telemetry parser tests, and tray tests. Verified 271 workspace tests pass, Clippy clean, release build, headless UI smoke, Kotlin Gradle compile, arm64 native build/APK rebuild.
+- [x] Updated architecture Sections 29.6, 25.11, 14.3 note, ADR-MONITOR-01, Section 45.11, and revision metadata; backup `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_132844.md`; physical SM-S901W telemetry remains pending reconnection.
+
+### Revision 2.21 — Recovery Verification and Multi-Endpoint Ollama Request Routing
+
+- [x] Recovered project state and verified host-side functionality: workspace tests (271 passed, 0 failed), TetraMesh crate clippy clean, 10,000-iteration fuzz corpus, and real mutual-TLS loopback remote benchmark (`matrix_mul_512`, `sha256_1mb`, checksums verified).
+- [x] Verified physical-device status: SM-S901W (`R3CT30DW0YE`) was attached at session start with ADB forwards/reverse active and installed TetraMesh 0.2.0; the device physically disconnected mid-session, so fresh on-device baseline/APK reinstall remain pending reconnection.
+- [x] Implemented `crates/tetramesh-desktop/src/ollama_router.rs`: env-configured endpoint registry, measured `/api/tags` health/RTT probing with TTL cache, latency/round-robin/ordered strategies, bounded per-endpoint concurrency queue, bounded timeout/failover, and measured per-endpoint tok/s accounting; wired launcher endpoints (`/api/ollama/endpoints`, `/api/ollama/probe`, routed `/api/ollama/generate`) and embedded dashboard panel.
+- [x] Added 10 router tests with mock HTTP servers (including failover, timeout, queue serialization, no fabricated eval metadata) and verified via isolated module run (14 passed) and live launcher smoke (`ROUTER_SMOKE_OK`); no TetraKernel, Tetra-Lang, system Ollama, or Android runtime changes.
+- [x] Updated architecture Section 25.10, ADR-OLLAMA-01, validation record 45.10, and revision metadata; backup `docs/architecture_backups/Tetra_Mesh__Architecture.backup_20261223_125855.md`; validation passes.
+
 ### Revision 2.20 — USB Auto-Connect, Rename, QR Reliability, Laptop Boost, Select-All and Benchmarks
 
 - [x] Fixed QR scanning reliability: error-correction L, 4-module quiet zone, larger QR displays (desktop 420 px, PyQt 360 px, Android 300 dp), ZXing core decode verification; Android QR-only scan options.
@@ -5376,7 +5745,7 @@ Work completed and verified in this revision:
 ## END OF DOCUMENT
 
 **Document:** Tetra_Mesh__Architecture.md  
-**Revision:** 2.20
+**Revision:** 2.23
 **Author:** Daniel Harding, Roman AI Labs  
 **Status:** Architecture Design — Implementation-Ready  
 **Sections:** 01–46 (Complete)  

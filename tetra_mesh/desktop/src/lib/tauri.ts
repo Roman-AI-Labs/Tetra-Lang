@@ -62,3 +62,18 @@ export async function connectWorker(
 export async function revokeDevice(deviceId: string): Promise<boolean> {
   return invoke<boolean>("revoke_device", { deviceId });
 }
+
+/** Simple Mode master toggle / Pause Sharing kill-switch. */
+export async function setSharingEnabled(enabled: boolean): Promise<string> {
+  return invoke<string>("set_sharing_enabled", { enabled });
+}
+
+/** Run desktop warmup + connected phone warmup. */
+export async function boostBoth(): Promise<string> {
+  return invoke<string>("boost_both");
+}
+
+/** Reconnect trusted peers with known endpoints (no manual QR/key). */
+export async function reconnectTrusted(): Promise<string> {
+  return invoke<string>("reconnect_trusted");
+}

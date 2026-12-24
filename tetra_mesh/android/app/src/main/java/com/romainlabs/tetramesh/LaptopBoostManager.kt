@@ -1,5 +1,7 @@
 package com.romainlabs.tetramesh
 
+import android.content.Context
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
@@ -17,6 +19,38 @@ object LaptopBoostManager {
     private const val PORT = 15557
     private const val PUBLIC_PATH = "/api/pairing_public"
     private const val BOOST_PATH = "/api/peer_boost"
+    private const val PREFS = "tetramesh_pc_boost"
+    private const val KEY_AUTO = "auto_enabled"
+    private const val AUTO_COOLDOWN_MS = 60_000L
+
+    @Volatile private var lastAutoAttemptMs = 0L
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Auto-Boost PC preference (on by default, one-tap toggle in Simple Mode). */
+    fun isAutoEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTO, true)
+
+    fun setAutoEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_AUTO, enabled).apply()
+    }
+
+    /**
+     * Auto-Boost PC tick: only runs when a USB desktop tunnel/control token is
+     * present, and is rate-limited so foregrounding does not spam the desktop.
+     * Returns null when disabled, not connected, or still in cooldown.
+     */
+    fun autoTick(ctx: Context): Result? {
+        if (!isAutoEnabled(ctx)) return null
+        if (!WorkerRuntime.usbConnected && WorkerRuntime.laptopControlToken.isNullOrBlank()) {
+            return Result(false, "Plug in USB to auto-boost PC")
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastAutoAttemptMs != 0L && now - lastAutoAttemptMs < AUTO_COOLDOWN_MS) {
+            return null
+        }
+        lastAutoAttemptMs = now
+        return boostLaptop()
+    }
 
     data class Result(
         val ok: Boolean,
@@ -71,6 +105,7 @@ object LaptopBoostManager {
     }
 
     fun boostLaptop(): Result {
+        lastAutoAttemptMs = SystemClock.elapsedRealtime()
         return try {
             var token = fetchControlToken()
                 ?: return Result(false, "Laptop not reachable over USB — connect USB and accept pairing first")

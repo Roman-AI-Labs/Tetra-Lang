@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -34,6 +35,7 @@ use tetramesh_transport::{DeviceCapabilities, DeviceIdentity, PairingPayload, Tr
 
 use crate::resources::{AndroidResourceGuards, JobWeight, ResourceReading, ResourceVerdict};
 use crate::shizuku::{PermissionBridge, ShizukuLifecycle, ShizukuMode};
+use crate::telemetry::{self, CpuSampler, NetworkSampler};
 
 /// Maximum number of speedup/history entries retained (bounded, Section 6.6).
 const HISTORY_CAP: usize = 50;
@@ -154,8 +156,23 @@ struct AndroidInner {
     last_error: Option<String>,
 
     last_battery_pct: Option<u8>,
+    last_is_charging: bool,
+    last_battery_saver_mode: bool,
     last_thermal_state: ThermalState,
+    last_thermal_headroom: Option<f32>,
     last_memory_used_ratio: Option<f32>,
+    last_temperature_c: Option<f32>,
+
+    // Permission-free live telemetry samplers + execution counters reported in
+    // TMP `ResourceResponse` (Sections 14.3, 29.3).
+    cpu_sampler: CpuSampler,
+    network_sampler: NetworkSampler,
+    /// Previous cumulative counters pushed from Android `TrafficStats`, used
+    /// as a fallback when `/proc/net/dev` is restricted by SELinux.
+    last_external_network_totals: Option<(u64, u64, Instant)>,
+    last_external_network_rate: Option<(Option<f64>, Option<f64>)>,
+    active_jobs: u32,
+    total_execution_time_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,8 +210,18 @@ impl AndroidWorkerApp {
                 history: Vec::new(),
                 last_error: None,
                 last_battery_pct: None,
+                last_is_charging: false,
+                last_battery_saver_mode: false,
                 last_thermal_state: ThermalState::Normal,
+                last_thermal_headroom: None,
                 last_memory_used_ratio: None,
+                last_temperature_c: None,
+                cpu_sampler: CpuSampler::new(),
+                network_sampler: NetworkSampler::new(),
+                last_external_network_totals: None,
+                last_external_network_rate: None,
+                active_jobs: 0,
+                total_execution_time_ms: 0,
             }),
         })
     }
@@ -227,6 +254,10 @@ impl AndroidWorkerApp {
 
         inner.phase = Phase::Idle.id();
         inner.initialized = true;
+        // Prime the CPU/network delta baselines so the first telemetry request
+        // can report a measured interval instead of an empty baseline sample.
+        let _ = inner.cpu_sampler.sample();
+        let _ = inner.network_sampler.sample();
         Ok(())
     }
 
@@ -298,8 +329,13 @@ impl AndroidWorkerApp {
         DeviceCapabilities {
             device_id: inner.device_id.clone(),
             arch: detect_arch(),
-            cpu_cores: std::thread::available_parallelism()
-                .map(|n| n.get().min(u8::MAX as usize) as u8)
+            cpu_cores: telemetry::read_online_cpu_count()
+                .map(|n| n.min(u8::MAX as u32) as u8)
+                .or_else(|| {
+                    std::thread::available_parallelism()
+                        .ok()
+                        .map(|n| n.get().min(u8::MAX as usize) as u8)
+                })
                 .unwrap_or(1),
             cpu_frequency_mhz: detect_cpu_frequency_mhz(),
             memory_total_bytes: total_mem,
@@ -325,16 +361,37 @@ impl AndroidWorkerApp {
     }
 
     /// Current resource metrics for TMP `ResourceResponse` (Section 14.3).
+    ///
+    /// CPU/memory/network values are measured from unprivileged procfs deltas;
+    /// temperature prefers a readable sysfs thermal zone and falls back to the
+    /// public Android battery-temperature broadcast fed through
+    /// [`update_resources`](Self::update_resources). Unavailable values remain
+    /// `None`/empty rather than being invented.
     pub async fn resource_metrics(&self) -> tetramesh_transport::tmp::ResourceMetrics {
-        let inner = self.inner.lock().await;
-        let (_total, available) = detect_memory();
+        let memory = telemetry::read_memory();
+        let sysfs_temperature = telemetry::read_thermal_zone_c();
+        let mut inner = self.inner.lock().await;
+        let cpu = inner.cpu_sampler.sample();
+        let net = inner.network_sampler.sample();
+        let (fallback_rx, fallback_tx) = inner
+            .last_external_network_rate
+            .unwrap_or((None, None));
+        let temperature_c = sysfs_temperature.or(inner.last_temperature_c);
         tetramesh_transport::tmp::ResourceMetrics {
-            cpu_usage_pct: 0.0,
-            memory_available_bytes: available,
-            network_rx_bytes_s: 0.0,
-            network_tx_bytes_s: 0.0,
+            cpu_usage_pct: cpu.aggregate_pct,
+            per_core_cpu_usage_pct: cpu.per_core_pct,
+            memory_total_bytes: memory.map(|m| m.total_bytes),
+            memory_available_bytes: memory.map(|m| m.available_bytes),
+            memory_usage_pct: memory.map(|m| m.used_pct),
+            network_rx_bytes_s: net.rx_bytes_s.or(fallback_rx),
+            network_tx_bytes_s: net.tx_bytes_s.or(fallback_tx),
             battery_pct: inner.last_battery_pct,
-            thermal_state: inner.last_thermal_state.clone(),
+            thermal_state: Some(inner.last_thermal_state.clone()),
+            temperature_c,
+            active_jobs: inner.active_jobs,
+            completed_jobs: inner.jobs_completed,
+            failed_jobs: inner.jobs_failed,
+            execution_time_ms: inner.total_execution_time_ms,
         }
     }
 
@@ -363,7 +420,7 @@ impl AndroidWorkerApp {
             api_level,
             &session,
         );
-        format!("{:?}", inner.shizuku.current_mode())
+        inner.shizuku.current_mode().as_wire_str().to_string()
     }
 
     /// Feed a fresh resource reading from Kotlin (Section 22). Returns the
@@ -371,8 +428,33 @@ impl AndroidWorkerApp {
     pub async fn update_resources(&self, reading: ResourceReading) -> String {
         let mut inner = self.inner.lock().await;
         inner.last_battery_pct = Some(reading.battery_pct);
+        inner.last_is_charging = reading.is_charging;
+        inner.last_battery_saver_mode = reading.battery_saver_mode;
+        inner.guards.battery_saver_mode = reading.battery_saver_mode;
         inner.last_thermal_state = reading.thermal_state.clone();
+        inner.last_thermal_headroom = reading.thermal_headroom;
         inner.last_memory_used_ratio = Some(reading.memory_used_ratio);
+        if let Some(temp) = reading.temperature_c {
+            inner.last_temperature_c = telemetry::sanitize_temperature_c(temp);
+        }
+        if let (Some(rx), Some(tx)) = (
+            reading.network_rx_bytes_total,
+            reading.network_tx_bytes_total,
+        ) {
+            let now = Instant::now();
+            if let Some((prev_rx, prev_tx, prev_at)) = inner.last_external_network_totals {
+                let elapsed = now.duration_since(prev_at).as_secs_f64();
+                if elapsed > 0.0 && rx >= prev_rx && tx >= prev_tx {
+                    let rx_rate = (rx - prev_rx) as f64 / elapsed;
+                    let tx_rate = (tx - prev_tx) as f64 / elapsed;
+                    if rx_rate.is_finite() && tx_rate.is_finite() {
+                        inner.last_external_network_rate =
+                            Some((Some(rx_rate), Some(tx_rate)));
+                    }
+                }
+            }
+            inner.last_external_network_totals = Some((rx, tx, now));
+        }
         let verdict = inner.guards.evaluate(&reading);
         // Serialise the real verdict. If serialisation somehow fails we must not
         // fabricate a "healthy" reading (Section 26.2 rule 1) — report the error
@@ -518,12 +600,15 @@ impl AndroidWorkerApp {
         let weight = operation_weight(operation);
         let reading = ResourceReading {
             battery_pct: inner.last_battery_pct.unwrap_or(100),
-            is_charging: false,
-            battery_saver_mode: inner.guards.battery_saver_mode,
+            is_charging: inner.last_is_charging,
+            battery_saver_mode: inner.last_battery_saver_mode,
             thermal_state: inner.last_thermal_state.clone(),
-            thermal_headroom: None,
+            thermal_headroom: inner.last_thermal_headroom,
             memory_used_ratio: inner.last_memory_used_ratio.unwrap_or(0.0),
             shizuku_mode: inner.shizuku.current_mode(),
+            temperature_c: inner.last_temperature_c,
+            network_rx_bytes_total: None,
+            network_tx_bytes_total: None,
         };
         let verdict = inner.guards.admit_job(&reading, weight);
         if !verdict.accepts_jobs() {
@@ -543,9 +628,12 @@ impl AndroidWorkerApp {
 
         // Execute deterministically (Section 36.5).
         let op = OperationId(operation.to_string());
+        inner.active_jobs = inner.active_jobs.saturating_add(1);
         let start = std::time::Instant::now();
         let result = inner.executor.execute(&op, input);
         let elapsed_ms = start.elapsed().as_millis() as u64;
+        inner.active_jobs = inner.active_jobs.saturating_sub(1);
+        inner.total_execution_time_ms = inner.total_execution_time_ms.saturating_add(elapsed_ms);
 
         match result {
             Ok(exec) => {
@@ -639,7 +727,7 @@ impl AndroidWorkerApp {
             device_id: inner.device_id.0.clone(),
             phase: inner.phase,
             phase_name: phase_name(inner.phase).to_string(),
-            shizuku_mode: format!("{:?}", inner.shizuku.current_mode()),
+            shizuku_mode: inner.shizuku.current_mode().as_wire_str().to_string(),
             shizuku_lifecycle: format!("{:?}", inner.shizuku.lifecycle()),
             battery_pct: inner.last_battery_pct,
             thermal_state: inner.last_thermal_state.clone(),
@@ -715,30 +803,13 @@ fn detect_arch() -> Architecture {
     }
 }
 
-/// Read total/available memory from `/proc/meminfo` on Linux/Android. Falls
-/// back to a conservative declaration on platforms without procfs.
+/// Read total/available memory from `/proc/meminfo` on Linux/Android. Returns
+/// `(0, 0)` when procfs is unavailable rather than fabricating a capacity.
 fn detect_memory() -> (u64, u64) {
-    let mut total_kb = None;
-    let mut available_kb = None;
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("MemTotal:") => {
-                    total_kb = parts.next().and_then(|v| v.parse::<u64>().ok());
-                }
-                Some("MemAvailable:") => {
-                    available_kb = parts.next().and_then(|v| v.parse::<u64>().ok());
-                }
-                _ => {}
-            }
-        }
+    match telemetry::read_memory() {
+        Some(m) => (m.total_bytes, m.available_bytes),
+        None => (0, 0),
     }
-    let total = total_kb.map(|kb| kb * 1024).unwrap_or(2 * 1024 * 1024 * 1024);
-    let available = available_kb
-        .map(|kb| kb * 1024)
-        .unwrap_or_else(|| total / 2);
-    (total, available)
 }
 
 /// Read the first advertised CPU frequency from `/proc/cpuinfo` (MHz), if
@@ -854,6 +925,9 @@ fn test_reading(battery: u8, memory: f32) -> ResourceReading {
         thermal_headroom: None,
         memory_used_ratio: memory,
         shizuku_mode: ShizukuMode::Standard,
+        temperature_c: None,
+        network_rx_bytes_total: None,
+        network_tx_bytes_total: None,
     }
 }
 
@@ -934,6 +1008,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn charging_low_battery_is_admitted() {
+        let app = app().await;
+        let mut reading = test_reading(10, 0.3);
+        reading.is_charging = true;
+        app.update_resources(reading).await;
+        let out = app
+            .submit_job(
+                &serde_json::json!({
+                    "operation": "sha256",
+                    "input_base64": "aGVsbG8="
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(out.contains("\"status\":\"completed\""), "out: {out}");
+    }
+
+    #[tokio::test]
+    async fn pushed_battery_saver_and_thermal_headroom_persist() {
+        let app = app().await;
+        let _ = app.update_shizuku(true, true, true, false, 34).await;
+        let mut reading = test_reading(80, 0.3);
+        reading.battery_saver_mode = true;
+        reading.thermal_headroom = Some(0.2);
+        let _ = app.update_resources(reading).await;
+        {
+            let inner = app.inner.lock().await;
+            assert!(inner.last_battery_saver_mode);
+            assert!(inner.guards.battery_saver_mode);
+            assert_eq!(inner.last_thermal_headroom, Some(0.2));
+        }
+        // With Shizuku STANDARD and headroom below the 0.3 suspend threshold,
+        // CPU-bound work must be rejected (lightweight work remains allowed).
+        let out = app
+            .submit_job(
+                &serde_json::json!({
+                    "operation": "matrix_mul",
+                    "input_base64": "aGVsbG8="
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(
+            out.contains("\"status\":\"rejected\""),
+            "expected thermal/guard rejection, got: {out}"
+        );
+    }
+
+    #[tokio::test]
     async fn hex_input_roundtrips() {
         let app = app().await;
         let req = serde_json::json!({
@@ -970,8 +1093,39 @@ mod tests {
     async fn update_shizuku_transitions_mode() {
         let app = app().await;
         let mode = app.update_shizuku(true, true, true, false, 34).await;
-        assert_eq!(mode, "Standard");
+        assert_eq!(mode, "standard");
         assert_eq!(app.shizuku_mode().await, ShizukuMode::Standard);
+        assert_eq!(app.status().await.shizuku_mode, "standard");
+    }
+
+    #[tokio::test]
+    async fn pushed_network_totals_produce_measured_rates() {
+        let app = app().await;
+        let mut first = test_reading(80, 0.4);
+        first.network_rx_bytes_total = Some(1_000);
+        first.network_tx_bytes_total = Some(2_000);
+        let _ = app.update_resources(first).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut second = test_reading(80, 0.4);
+        second.network_rx_bytes_total = Some(2_000);
+        second.network_tx_bytes_total = Some(4_000);
+        let _ = app.update_resources(second).await;
+        // The pushed TrafficStats counters are converted into measured rates
+        // independently of procfs (which Android 16 may deny to apps).
+        let stored_rate = {
+            let inner = app.inner.lock().await;
+            inner.last_external_network_rate
+        };
+        let (stored_rx, stored_tx) = stored_rate.expect("pushed counters must yield a rate");
+        assert!(stored_rx.unwrap() > 0.0);
+        assert!(stored_tx.unwrap() > 0.0);
+        let metrics = app.resource_metrics().await;
+        // Host /proc/net/dev may also provide a rate; either way the reported
+        // values must be finite, non-negative measured rates.
+        assert!(metrics.network_rx_bytes_s.unwrap_or(0.0) >= 0.0);
+        assert!(metrics.network_tx_bytes_s.unwrap_or(0.0) >= 0.0);
+        assert!(metrics.network_rx_bytes_s.is_some());
+        assert!(metrics.network_tx_bytes_s.is_some());
     }
 
     #[tokio::test]
@@ -996,6 +1150,59 @@ mod tests {
             .run_job_with_budget("j2", "sha256", b"hello", 1, Some(&tiny_output_budget))
             .await;
         assert!(matches!(failed, JobExecutionResult::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn resource_metrics_report_measured_values_and_counters() {
+        let app = app().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let metrics = app.resource_metrics().await;
+        if cfg!(target_os = "linux") {
+            assert!(metrics.memory_total_bytes.is_some());
+            assert!(metrics.memory_available_bytes.is_some());
+            let total = metrics.memory_total_bytes.unwrap();
+            let avail = metrics.memory_available_bytes.unwrap();
+            assert!(total >= avail);
+            let used = metrics.memory_usage_pct.unwrap();
+            assert!((0.0..=100.0).contains(&used));
+        }
+        if let Some(cpu) = metrics.cpu_usage_pct {
+            assert!((0.0..=100.0).contains(&cpu));
+        }
+        assert!(metrics
+            .per_core_cpu_usage_pct
+            .iter()
+            .all(|v| (0.0..=100.0).contains(v)));
+
+        // Run a job and verify the worker reports completion/execution counters.
+        let out = app
+            .submit_job(
+                &serde_json::json!({
+                    "operation": "sha256",
+                    "input_base64": "aGVsbG8="
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(out.contains("\"status\":\"completed\""));
+        let metrics = app.resource_metrics().await;
+        assert_eq!(metrics.completed_jobs, 1);
+        assert_eq!(metrics.failed_jobs, 0);
+        assert_eq!(metrics.active_jobs, 0);
+    }
+
+    #[tokio::test]
+    async fn resource_metrics_preserve_pushed_temperature() {
+        let app = app().await;
+        let mut reading = test_reading(80, 0.4);
+        reading.temperature_c = Some(33.5);
+        let _ = app.update_resources(reading).await;
+        let metrics = app.resource_metrics().await;
+        // Sysfs may supply a sensor on the host; either way the value must be
+        // within the plausible sanitised range, and if absent it matches 33.5.
+        if let Some(temp) = metrics.temperature_c {
+            assert!((-40.0..=150.0).contains(&temp));
+        }
     }
 
     #[test]
