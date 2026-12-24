@@ -282,3 +282,27 @@ Milestone achieved: `Tetra filename.tetra` compiles and executes real Tetra prog
    thresholds.
 5. Tooling: LSP/debugger, token-aware formatter, package dependencies/lockfile,
    CI matrix and release pipeline.
+
+---
+
+## Native benchmark addition
+
+- Added `benchmarks/tetra/native_benchmark.tetra` with 7 workloads:
+  `integer_kernel`, `branch_kernel`, `if_expression_kernel`,
+  `phase_transition_chain`, `fold_unfold_roundtrip`, `superpose_collapse`,
+  `phase_memory_kernel`.
+- Wired `native:native_benchmark` into `benchmarks/benchmark.sh` as a
+  Tetra-only category (C/Rust columns N/A), added its workloads to the visual
+  comparison table, and mapped the `native` timing family in
+  `benchmarks/fixup_tetra_gen.py`.
+- Verified `native_benchmark.tetra` with both backends:
+  - `Tetra check` passes;
+  - `Tetra run` (Rust backend) exits 0;
+  - `Tetra run --backend llvm` exits 0.
+- Full `bash benchmarks/benchmark.sh` run completed:
+  - C 4/4, Rust 4/4, Tetra 6/6;
+  - 29 workloads rendered, 64 aggregate JSON records;
+  - native category full-run throughput: integer_kernel 12649/s,
+    branch_kernel 160966/s, if_expression_kernel 110778/s,
+    phase_transition_chain 137362637/s, fold_unfold_roundtrip 139474/s,
+    superpose_collapse 631162/s, phase_memory_kernel 47004/s.

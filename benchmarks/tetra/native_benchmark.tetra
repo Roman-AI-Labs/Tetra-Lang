@@ -1,0 +1,143 @@
+// native_benchmark.tetra — Native-backend benchmark suite
+//
+// Exercises the constructs lowered by the native (LLVM) backend as well as the
+// default Rust backend: integer loops, branches, if-expressions, phase
+// transitions, scalar fold/unfold, labeled superpose and phase-local memory.
+// The benchmark harness wraps every `bench_*` function with warmup + timing.
+
+fn u64_to_f64(x: u64) -> f64 {
+    let mut m = x;
+    let mut out = 0.0;
+    let mut bit = 9007199254740992.0;
+    let mut ib: u64 = 9007199254740992;
+    while (ib >= 1) {
+        if (m >= ib) { out = out + bit; m = m - ib; }
+        bit = bit / 2.0;
+        ib = ib / 2;
+    }
+    return out;
+}
+
+fn bench_integer_kernel(seed: f64) -> f64 {
+    let mut acc: u64 = 1;
+    let mut i = 0;
+    while (i < 20000) {
+        acc = (acc * 1103515245 + 12345) % 2147483647;
+        i = i + 1;
+    }
+    return u64_to_f64(acc % 1000000) + seed * 0.0000001;
+}
+
+fn bench_branch_kernel(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while (i < 20000) {
+        if ((i % 2) == 0) {
+            acc = acc + i;
+        } else {
+            acc = acc + (i * 3);
+        }
+        i = i + 1;
+    }
+    return u64_to_f64(acc % 1000000) + seed * 0.0000001;
+}
+
+fn bench_if_expression_kernel(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while (i < 20000) {
+        let v = if ((i % 2) == 0) i else i + 7;
+        acc = acc + v;
+        i = i + 1;
+    }
+    return u64_to_f64(acc % 1000000) + seed * 0.0000001;
+}
+
+fn bench_phase_transition_chain(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut tgt: u64 = 1;
+    let mut i = 0;
+    while (i < 2000) {
+        let prev = phase_transition(tgt);
+        acc = acc + prev;
+        tgt = 1 - prev;
+        i = i + 1;
+    }
+    phase_transition(0);
+    return unfold_scalar(fold_scalar(0.0, acc), acc) + seed * 0.0000001;
+}
+
+fn bench_fold_unfold_roundtrip(seed: f64) -> f64 {
+    let mut acc = 0.0;
+    let key: u64 = 13;
+    let mut i = 0;
+    while (i < 5000) {
+        let v = (u64_to_f64(i % 97) * 0.5) + 1.0;
+        let f = fold_scalar(v, key);
+        let r = unfold_scalar(f, key);
+        acc = acc + r;
+        i = i + 1;
+    }
+    return acc + seed * 0.0000001;
+}
+
+fn bench_superpose_collapse(seed: f64) -> f64 {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while (i < 2000) {
+        let s = superpose {
+            Phase(0): 1.0,
+            Phase(1): 2.0,
+            Phase(2): 3.0
+        };
+        acc = acc + s;
+        i = i + 1;
+    }
+    return acc + seed * 0.0000001;
+}
+
+fn bench_phase_memory_kernel(seed: f64) -> f64 {
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    phase_transition(1);
+    while (i < 5000) {
+        phase_write(5, i);
+        acc = acc + phase_read(5);
+        i = i + 1;
+    }
+    phase_transition(0);
+    return unfold_scalar(fold_scalar(0.0, acc), acc) + seed * 0.0000001;
+}
+
+fn main_fn() {
+    let warmup = 10;
+    let timed = 50;
+    let mut i = 0;
+    while (i < warmup) { bench_integer_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_integer_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_branch_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_branch_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_if_expression_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_if_expression_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_phase_transition_chain(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_phase_transition_chain(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_fold_unfold_roundtrip(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_fold_unfold_roundtrip(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_superpose_collapse(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_superpose_collapse(0.0); i = i + 1; }
+    i = 0;
+    while (i < warmup) { bench_phase_memory_kernel(0.0); i = i + 1; }
+    i = 0;
+    while (i < timed) { bench_phase_memory_kernel(0.0); i = i + 1; }
+}

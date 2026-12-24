@@ -178,6 +178,7 @@ BENCHMARKS=(
     "serialization:bench_serialization"
     "relay:bench_relay"
     "phase:bench_phase"
+    "native:native_benchmark"
 )
 
 ALL_JSON="[]"
@@ -285,7 +286,7 @@ TOML
             
             # Wrap with JSON timing harness
             cp "$TETRA_GEN" "$TMP_CRATE/src/main.rs"
-            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "${binary#bench_}" >/dev/null 2>&1
+            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "$category" >/dev/null 2>&1
             
             # Native CPU + aggressive LLVM opts for the generated crate only
             if (cd "$TMP_CRATE" && RUSTFLAGS="-C target-cpu=native -C llvm-args=-enable-dfa-jump-thread" cargo build --release >/dev/null 2>&1); then
@@ -451,6 +452,14 @@ WORKLOADS=(
     "phase:scalar_fold_unfold"
     "phase:mv_fold_unfold"
     "phase:phase_mem_write_read"
+    # native (Tetra-only native-backend benchmark suite; C/Rust show N/A)
+    "native:integer_kernel"
+    "native:branch_kernel"
+    "native:if_expression_kernel"
+    "native:phase_transition_chain"
+    "native:fold_unfold_roundtrip"
+    "native:superpose_collapse"
+    "native:phase_memory_kernel"
 )
 
 # ── Build associative maps: key = "benchmark:variant", value = throughput ──
@@ -655,7 +664,7 @@ done
 
 echo -e "  • C benchmarks:     ${GREEN}$c_count/4 completed${RESET}"
 echo -e "  • Rust benchmarks:  ${GREEN}$rust_count/4 completed${RESET}"
-echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/5 completed${RESET}"
+echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/6 completed${RESET}"
 echo ""
 echo -e "  Aggregate JSON saved to: ${CYAN}$OUT_DIR/summary.json${RESET}"
 echo -e "  ${DIM}Install jq + bc for richer output:${RESET}"

@@ -47,6 +47,8 @@ def main() -> None:
         "serialization": {"warmup": 10, "iters": 50},
         "relay": {"warmup": 10, "iters": 50},
         "phase": {"warmup": 10, "iters": 50},
+        "native": {"warmup": 10, "iters": 50},
+        "native_benchmark": {"warmup": 10, "iters": 50},
     }.get(bench_name, {"warmup": 5, "iters": 20})
     warmup = family["warmup"]
     iters = family["iters"]
