@@ -36,11 +36,15 @@ Tetra check <file.tetra>              Lex, parse, validate, type-check
 Tetra lint [--deny-warnings] [file]   Run static lint rules
 Tetra new <name>                      Create a new Tetra project
 Tetra init [name]                     Initialize a project in the current directory
+Tetra add <pkg> --path DIR            Add a local path dependency
+Tetra remove <pkg>                    Remove a dependency
+Tetra update                          Resolve dependencies and write Tetra.lock
 Tetra test [path...]                  Run Tetra test programs
 Tetra fmt <file.tetra...> [--check]   Basic whitespace formatter
 Tetra bench [args...]                 Run benchmarks/benchmark.sh
 Tetra ir <file.tetra>                 Print lowered Tetra IR
 Tetra llvm <file.tetra>               Print experimental LLVM IR
+Tetra lsp                             Run the LSP server on stdio
 Tetra --version
 Tetra --help
 ```
@@ -121,6 +125,29 @@ file would change.
 
 `Tetra bench` locates `benchmarks/benchmark.sh` via `TETRA_BENCH_SCRIPT`, the
 current directory/ancestors, or the checkout path, and forwards all arguments.
+
+## Package management (local path dependencies)
+
+```bash
+Tetra new app
+cd app
+Tetra add lib --path ../lib
+Tetra remove lib
+Tetra update
+```
+
+`Tetra add` writes a `[dependencies]` entry and updates `Tetra.lock` with a
+resolved local path source and SHA-256 checksum. `Tetra update` resolves the
+manifest and rewrites `Tetra.lock`; `Tetra build` refreshes the lockfile when
+building inside a project. Remote registries are not implemented; non-path
+dependencies are recorded as unresolved and should not be used for reproducible
+builds.
+
+## Language Server / VS Code
+
+`Tetra lsp` implements JSON-RPC LSP over stdio with diagnostics, hover,
+go-to-definition, document symbols, completion, and formatting. See
+`editors/vscode/` for the VS Code extension and syntax highlighting.
 
 ## Project manifest workflow
 

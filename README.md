@@ -42,6 +42,7 @@ Tetra build hello.tetra        # build a native executable
 Tetra check hello.tetra        # parse/validate/type-check
 Tetra new demo                 # create a project with Tetra.toml
 Tetra test                     # run tests/tetra/*.tetra
+Tetra lsp                      # language server (diagnostics/hover/definition)
 Tetra --help
 ```
 

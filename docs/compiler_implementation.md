@@ -93,6 +93,19 @@ LLVM backend and is available for future migration of Rust codegen.
 It is used for differential testing (Rust/LLVM/interpreter parity), including
 `examples/phasebridge_4d.tetra`.
 
+### Package management, LSP, formatter
+
+- `Tetra add/remove/update` manage local path dependencies in `Tetra.toml` and
+  write `Tetra.lock` with resolved versions, sources, and SHA-256 checksums.
+  `Tetra build` refreshes the lockfile in a project.
+- `Tetra lsp` implements JSON-RPC over stdio: initialize/shutdown, document sync
+  with diagnostics, hover, go-to-definition, document symbols, completion, and
+  formatting. `editors/vscode/` contains a VS Code extension manifest and
+  syntax highlighting grammar.
+- `Tetra fmt` now re-indents by brace depth while ignoring strings/comments, and
+  is idempotent.
+- `uninstall.sh` removes installed `Tetra`/`tetra` commands.
+
 ### Lint and parser hardening
 
 - `src/compiler/lint.rs` + `Tetra lint`: unused variables, assignment to
@@ -124,8 +137,13 @@ Implemented and validated against the Rust backend:
 - `if` expressions (condition, then/else branches, merged value);
 - tuples, structs (named field layout/access), fixed-size arrays, indexing,
   array assignment and `for` loops over arrays;
-- `match` expressions with literal/wildcard/identifier/guard patterns (complex
-  tuple/array/struct/enum patterns still return a clear unsupported error);
+- enums (unit and scalar-payload tuple variants) with `Enum::Variant`
+  construction and pattern matching;
+- generic functions via call-site monomorphization;
+- non-capturing closures with explicit parameter type annotations;
+- struct methods (`impl Type { fn m(self: Type, ...) }`);
+- `match` expressions with literal/wildcard/identifier/guard/enum patterns;
+- math/string/file I/O builtins;
 - labeled/unlabeled `superpose` sequential collapse;
 - `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`;
 - `args_count()`/`args_get(i)` via `main(argc, argv)` globals;
@@ -137,10 +155,10 @@ backend byte-for-byte in the validation script.
 
 Not yet lowered (returns a clear error, never silent miscompilation): structs,
 enums, impls, generics, arrays/slices, tuples, match, closures, method calls,
-`MultiVector`, HTTP builtins, enum/match complex patterns, closures/methods,
-generics/monomorphization, and string/formatting stdlib. Phase state in LLVM is
-process-global rather than thread-local, and phase-memory slots are bounded
-(256 per phase) in this experimental backend.
+`MultiVector`, HTTP builtins, complex nested match patterns, enum struct-variant
+patterns, capturing/untyped closures, and general string formatting stdlib. Phase
+state in LLVM is process-global rather than thread-local, and phase-memory slots
+are bounded (256 per phase) in this experimental backend.
 
 ## Known limitations
 

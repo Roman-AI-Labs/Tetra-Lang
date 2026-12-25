@@ -136,6 +136,24 @@ pub fn verify_program(program: &IrProgram) -> Result<(), Vec<VerifyIssue>> {
             &f.name,
         );
     }
+    for m in &program.methods {
+        for p in &m.function.params {
+            verify_type(&p.ty, &mut issues, &m.function.name);
+        }
+        verify_type(&m.function.return_type, &mut issues, &m.function.name);
+        let mut scope = globals.clone();
+        for p in &m.function.params {
+            scope.insert(p.name.clone());
+        }
+        verify_block(
+            &m.function.body,
+            &mut scope,
+            0,
+            &function_names,
+            &mut issues,
+            &m.function.name,
+        );
+    }
     for t in &program.transitions {
         let mut scope = globals.clone();
         for p in &t.params {
@@ -377,7 +395,7 @@ fn verify_expr(
     function: &str,
 ) {
     match expr {
-        IrExpr::Literal(_) | IrExpr::CurrentPhase => {}
+        IrExpr::Literal(_) | IrExpr::CurrentPhase | IrExpr::Path(_) => {}
         IrExpr::Variable(name) => {
             if !scope.contains(name) {
                 issues.push(VerifyIssue {
@@ -393,7 +411,7 @@ fn verify_expr(
         }
         IrExpr::Call { function: callee, args } => {
             if let IrExpr::Variable(name) = &**callee {
-                if !is_builtin(name) && !functions.contains(name) {
+                if !is_builtin(name) && !functions.contains(name) && !scope.contains(name) {
                     issues.push(VerifyIssue {
                         function: function.to_string(),
                         message: format!("call to unknown function `{}`", name),
@@ -434,10 +452,12 @@ fn verify_expr(
         IrExpr::Match { expr, arms } => {
             verify_expr(expr, scope, functions, issues, function);
             for arm in arms {
+                let mut arm_scope = scope.clone();
+                collect_pattern_bindings(&arm.pattern, &mut arm_scope);
                 if let Some(g) = &arm.guard {
-                    verify_expr(g, scope, functions, issues, function);
+                    verify_expr(g, &arm_scope, functions, issues, function);
                 }
-                verify_expr(&arm.body, scope, functions, issues, function);
+                verify_expr(&arm.body, &arm_scope, functions, issues, function);
             }
         }
         IrExpr::Tuple(items) | IrExpr::Array(items) => {
@@ -449,7 +469,13 @@ fn verify_expr(
             let mut block_scope = scope.clone();
             verify_block(stmts, &mut block_scope, 0, functions, issues, function);
         }
-        IrExpr::Closure { body, .. } => verify_expr(body, scope, functions, issues, function),
+        IrExpr::Closure { params, body, .. } => {
+            let mut closure_scope = scope.clone();
+            for p in params {
+                closure_scope.insert(p.clone());
+            }
+            verify_expr(body, &closure_scope, functions, issues, function);
+        }
         IrExpr::StructLiteral { fields, .. } => {
             for (_, e) in fields {
                 verify_expr(e, scope, functions, issues, function);
@@ -504,6 +530,35 @@ fn verify_expr(
     }
 }
 
+fn collect_pattern_bindings(pattern: &IrPattern, scope: &mut HashSet<String>) {
+    match pattern {
+        IrPattern::Ident(name) => {
+            scope.insert(name.clone());
+        }
+        IrPattern::Wildcard | IrPattern::Literal(_) => {}
+        IrPattern::Tuple(items) | IrPattern::Array(items) | IrPattern::Or(items) => {
+            for p in items {
+                collect_pattern_bindings(p, scope);
+            }
+        }
+        IrPattern::Struct(_, fields) => {
+            for (name, p) in fields {
+                match p {
+                    Some(p) => collect_pattern_bindings(p, scope),
+                    None => {
+                        scope.insert(name.clone());
+                    }
+                }
+            }
+        }
+        IrPattern::EnumVariant { fields, .. } => {
+            for p in fields {
+                collect_pattern_bindings(p, scope);
+            }
+        }
+    }
+}
+
 fn is_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -516,6 +571,18 @@ fn is_builtin(name: &str) -> bool {
             | "args_get"
             | "now_ns"
             | "u64_to_f64"
+            | "sqrt"
+            | "abs_f64"
+            | "sin"
+            | "cos"
+            | "min_u64"
+            | "max_u64"
+            | "str_len"
+            | "str_eq"
+            | "str_concat"
+            | "read_file"
+            | "write_file"
+            | "file_exists"
             | "phase_get"
             | "phase_transition"
             | "phase_write"
@@ -577,6 +644,16 @@ pub enum Value {
     Folded {
         value: Box<Value>,
         bound_phase: u64,
+    },
+    Enum {
+        enum_name: String,
+        variant: String,
+        fields: Vec<Value>,
+    },
+    Closure {
+        params: Vec<String>,
+        body: Box<IrExpr>,
+        captured: Vec<HashMap<String, Value>>,
     },
 }
 
@@ -688,7 +765,9 @@ pub fn run_program(
 
 struct Interpreter {
     functions: HashMap<String, IrFunction>,
+    methods: HashMap<(String, String), IrFunction>,
     structs: HashMap<String, IrStruct>,
+    enums: HashMap<String, IrEnum>,
     constants: HashMap<String, IrConst>,
     scopes: Vec<HashMap<String, Value>>,
     loops: usize,
@@ -707,11 +786,16 @@ impl Interpreter {
         for f in &program.functions {
             functions.insert(f.name.clone(), f.clone());
         }
+        let mut methods = HashMap::new();
+        for m in &program.methods {
+            methods.insert((m.type_name.clone(), m.function.name.clone()), m.function.clone());
+        }
         for t in &program.transitions {
             functions.insert(
                 t.name.clone(),
                 IrFunction {
                     name: t.name.clone(),
+                    generic_params: Vec::new(),
                     params: t.params.clone(),
                     return_type: t.return_type.clone(),
                     requires: Vec::new(),
@@ -724,13 +808,19 @@ impl Interpreter {
         for s in &program.structs {
             structs.insert(s.name.clone(), s.clone());
         }
+        let mut enums = HashMap::new();
+        for e in &program.enums {
+            enums.insert(e.name.clone(), e.clone());
+        }
         let mut constants = HashMap::new();
         for c in &program.constants {
             constants.insert(c.name.clone(), c.clone());
         }
         Self {
             functions,
+            methods,
             structs,
+            enums,
             constants,
             scopes: Vec::new(),
             loops: 0,
@@ -1058,6 +1148,44 @@ impl Interpreter {
             IrExpr::Variable(name) => self
                 .lookup(name)
                 .ok_or_else(|| EvalError::msg(format!("undefined variable `{}`", name))),
+            IrExpr::Path(path) => {
+                if path.len() == 2 {
+                    let enum_name = &path[0];
+                    let variant = &path[1];
+                    if let Some(def) = self.enums.get(enum_name) {
+                        if let Some(v) = def.variants.iter().find(|v| match v {
+                            IrEnumVariant::Unit(n) => n == variant,
+                            IrEnumVariant::Tuple(n, _) => n == variant,
+                            IrEnumVariant::Struct(n, _) => n == variant,
+                        }) {
+                            match v {
+                                IrEnumVariant::Unit(_) => {
+                                    return Ok(Value::Enum {
+                                        enum_name: enum_name.clone(),
+                                        variant: variant.clone(),
+                                        fields: Vec::new(),
+                                    })
+                                }
+                                _ => {
+                                    return Err(EvalError::msg(format!(
+                                        "enum variant `{}::{}` requires constructor arguments",
+                                        enum_name, variant
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                    Err(EvalError::msg(format!(
+                        "undefined enum variant `{}::{}`",
+                        enum_name, variant
+                    )))
+                } else {
+                    Err(EvalError::msg(format!(
+                        "unsupported path `{}`",
+                        path.join("::")
+                    )))
+                }
+            }
             IrExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 match op {
@@ -1086,6 +1214,28 @@ impl Interpreter {
             }
             IrExpr::Call { function, args } => {
                 if let IrExpr::Variable(name) = &**function {
+                    if let Some(Value::Closure { params, body, captured }) = self.lookup(name) {
+                        let mut values = Vec::new();
+                        for a in args {
+                            values.push(self.eval_expr(a)?);
+                        }
+                        if values.len() != params.len() {
+                            return Err(EvalError::msg(format!(
+                                "closure expects {} args, got {}",
+                                params.len(),
+                                values.len()
+                            )));
+                        }
+                        let saved_scopes = std::mem::replace(&mut self.scopes, captured);
+                        let mut frame = HashMap::new();
+                        for (p, v) in params.iter().zip(values.into_iter()) {
+                            frame.insert(p.clone(), v);
+                        }
+                        self.scopes.push(frame);
+                        let result = self.eval_expr(&body);
+                        self.scopes = saved_scopes;
+                        return result;
+                    }
                     let values = args
                         .iter()
                         .map(|a| self.eval_expr(a))
@@ -1095,7 +1245,63 @@ impl Interpreter {
                     }
                     return self.call_function(name, values);
                 }
-                Err(EvalError::msg("indirect calls are unsupported"))
+                if let IrExpr::Path(path) = &**function {
+                    if path.len() == 2 {
+                        let enum_name = path[0].clone();
+                        let variant = path[1].clone();
+                        let values = args
+                            .iter()
+                            .map(|a| self.eval_expr(a))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if let Some(def) = self.enums.get(&enum_name) {
+                            let valid = def.variants.iter().any(|v| match v {
+                                IrEnumVariant::Unit(n) => n == &variant,
+                                IrEnumVariant::Tuple(n, _) => n == &variant,
+                                IrEnumVariant::Struct(n, _) => n == &variant,
+                            });
+                            if !valid {
+                                return Err(EvalError::msg(format!(
+                                    "undefined enum variant `{}::{}`",
+                                    enum_name, variant
+                                )));
+                            }
+                            return Ok(Value::Enum {
+                                enum_name,
+                                variant,
+                                fields: values,
+                            });
+                        }
+                    }
+                    return Err(EvalError::msg(format!(
+                        "unsupported path call `{}`",
+                        path.join("::")
+                    )));
+                }
+                let callee = self.eval_expr(function)?;
+                if let Value::Closure { params, body, captured } = callee {
+                    let mut values = Vec::new();
+                    for a in args {
+                        values.push(self.eval_expr(a)?);
+                    }
+                    if values.len() != params.len() {
+                        return Err(EvalError::msg(format!(
+                            "closure expects {} args, got {}",
+                            params.len(),
+                            values.len()
+                        )));
+                    }
+                    let saved_scopes = std::mem::replace(&mut self.scopes, captured);
+                    let mut frame = HashMap::new();
+                    for (p, v) in params.iter().zip(values.into_iter()) {
+                        frame.insert(p.clone(), v);
+                    }
+                    self.scopes.push(frame);
+                    let result = self.eval_expr(&body);
+                    self.scopes = saved_scopes;
+                    result
+                } else {
+                    Err(EvalError::msg("indirect calls are unsupported"))
+                }
             }
             IrExpr::MethodCall {
                 receiver,
@@ -1103,7 +1309,32 @@ impl Interpreter {
                 args,
             } => {
                 let recv = self.eval_expr(receiver)?;
-                let _ = args;
+                if let Value::Struct { name, .. } = &recv {
+                    if let Some(f) = self.methods.get(&(name.clone(), method.clone())).cloned() {
+                        let mut values = vec![recv];
+                        for a in args {
+                            values.push(self.eval_expr(a)?);
+                        }
+                        let saved_scopes = std::mem::take(&mut self.scopes);
+                        let saved_loops = self.loops;
+                        self.loops = 0;
+                        self.depth += 1;
+                        let mut frame = HashMap::new();
+                        for (p, v) in f.params.iter().zip(values.into_iter()) {
+                            frame.insert(p.name.clone(), v.coerce_to_type(&p.ty));
+                        }
+                        self.scopes.push(frame);
+                        let result = self.exec_block(&f.body);
+                        self.depth -= 1;
+                        self.loops = saved_loops;
+                        self.scopes = saved_scopes;
+                        return match result {
+                            Ok(Flow::Return(v)) => Ok(v),
+                            Ok(_) => Ok(Value::Unit),
+                            Err(e) => Err(e),
+                        };
+                    }
+                }
                 match (method.as_str(), recv) {
                     ("len", Value::Array(items)) => Ok(Value::Int(items.len() as i64)),
                     ("len", Value::Tuple(items)) => Ok(Value::Int(items.len() as i64)),
@@ -1248,7 +1479,11 @@ impl Interpreter {
                     }
                 }
             }
-            IrExpr::Closure { .. } => Err(EvalError::msg("closures are unsupported in interpreter")),
+            IrExpr::Closure { params, body, .. } => Ok(Value::Closure {
+                params: params.clone(),
+                body: body.clone(),
+                captured: self.scopes.clone(),
+            }),
             IrExpr::StructLiteral { name, fields } => {
                 let mut out = Vec::new();
                 for (n, e) in fields {
@@ -1428,6 +1663,81 @@ impl Interpreter {
                 Ok(Value::String(self.args.get(i).cloned().unwrap_or_default()))
             }
             "now_ns" => Ok(Value::Uint(0)),
+            "sqrt" | "abs_f64" | "sin" | "cos" => {
+                let x = args
+                    .first()
+                    .ok_or_else(|| EvalError::msg("math builtin missing arg"))?
+                    .as_f64()?;
+                let v = match name {
+                    "sqrt" => x.sqrt(),
+                    "abs_f64" => x.abs(),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    _ => unreachable!(),
+                };
+                Ok(Value::Float(v))
+            }
+            "min_u64" | "max_u64" => {
+                let a = args.first().ok_or_else(|| EvalError::msg("missing arg"))?.as_u64()?;
+                let b = args.get(1).ok_or_else(|| EvalError::msg("missing arg"))?.as_u64()?;
+                Ok(Value::Uint(if name == "min_u64" { a.min(b) } else { a.max(b) }))
+            }
+            "str_len" => {
+                let s = match args.first() {
+                    Some(Value::String(s)) => s.len() as u64,
+                    _ => return Err(EvalError::msg("str_len expects a string")),
+                };
+                Ok(Value::Uint(s))
+            }
+            "str_eq" => {
+                let a = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("str_eq expects strings")),
+                };
+                let b = match args.get(1) {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("str_eq expects strings")),
+                };
+                Ok(Value::Bool(a == b))
+            }
+            "str_concat" => {
+                let a = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("str_concat expects strings")),
+                };
+                let b = match args.get(1) {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("str_concat expects strings")),
+                };
+                Ok(Value::String(a + &b))
+            }
+            "read_file" => {
+                let path = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("read_file expects a string path")),
+                };
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                Ok(Value::String(text))
+            }
+            "write_file" => {
+                let path = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("write_file expects a string path")),
+                };
+                let content = match args.get(1) {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("write_file expects string content")),
+                };
+                let ok = std::fs::write(&path, content).is_ok();
+                Ok(Value::Uint(if ok { 1 } else { 0 }))
+            }
+            "file_exists" => {
+                let path = match args.first() {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(EvalError::msg("file_exists expects a string path")),
+                };
+                Ok(Value::Bool(std::path::Path::new(&path).exists()))
+            }
             "u64_to_f64" => {
                 let v = args
                     .first()
@@ -1547,6 +1857,18 @@ fn value_to_string(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Char(c) => c.to_string(),
         Value::Unit => "()".to_string(),
+        Value::Enum { enum_name, variant, fields } => {
+            if fields.is_empty() {
+                format!("{}::{}", enum_name, variant)
+            } else {
+                format!(
+                    "{}::{}({})",
+                    enum_name,
+                    variant,
+                    fields.iter().map(value_to_string).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
         other => format!("{:?}", other),
     }
 }
@@ -1778,6 +2100,24 @@ fn match_pattern_into(
                 .iter()
                 .zip(items.iter())
                 .all(|(p, v)| match_pattern_into(p, v, bindings)),
+            _ => false,
+        },
+        IrPattern::EnumVariant { enum_name, variant, fields } => match value {
+            Value::Enum { enum_name: vname, variant: vvariant, fields: vfields }
+                if vvariant == variant
+                    && enum_name
+                        .as_ref()
+                        .map(|e| e == vname)
+                        .unwrap_or(true) =>
+            {
+                if fields.len() != vfields.len() {
+                    return false;
+                }
+                fields
+                    .iter()
+                    .zip(vfields.iter())
+                    .all(|(p, v)| match_pattern_into(p, v, bindings))
+            }
             _ => false,
         },
         IrPattern::Struct(name, fields) => match value {

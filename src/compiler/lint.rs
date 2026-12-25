@@ -210,7 +210,7 @@ impl Linter {
 
     fn expr(&mut self, expr: &Node<Expr>) {
         match &expr.node {
-            Expr::Literal(_) | Expr::CurrentPhase => {}
+            Expr::Literal(_) | Expr::CurrentPhase | Expr::Path(_) => {}
             Expr::Ident(id) => self.use_var(&id.name),
             Expr::FieldAccess(obj, _) | Expr::TupleFieldAccess(obj, _) => self.expr(obj),
             Expr::Index(obj, idx) => {

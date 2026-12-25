@@ -74,6 +74,10 @@ impl<'a> Parser<'a> {
             TokenKind::KwImport => self.parse_import()?,
             TokenKind::KwFn => self.parse_function(visibility)?,
             TokenKind::KwStruct | TokenKind::StructAtPhase(_) => self.parse_struct_with_visibility(visibility)?,
+            TokenKind::KwEnum => self.parse_enum(visibility)?,
+            TokenKind::KwImpl => self.parse_impl()?,
+            TokenKind::KwConst => self.parse_const(visibility)?,
+            TokenKind::KwUse => self.parse_use()?,
             TokenKind::KwTransition => self.parse_transition()?,
             _ => {
                 return Err(ParseError::UnexpectedToken {
@@ -82,6 +86,10 @@ impl<'a> Parser<'a> {
                         "import".to_string(),
                         "fn".to_string(),
                         "struct".to_string(),
+                        "enum".to_string(),
+                        "impl".to_string(),
+                        "const".to_string(),
+                        "use".to_string(),
                         "transition".to_string(),
                     ],
                     found: format!("{:?}", self.current_token.kind),
@@ -288,6 +296,187 @@ impl<'a> Parser<'a> {
             typ,
             visibility,
         }, start_span))
+    }
+
+    /// Parse an enum declaration.
+    fn parse_enum(&mut self, visibility: Visibility) -> Result<Item, ParseError> {
+        self.expect(TokenKind::KwEnum)?;
+        let name = self.parse_identifier()?;
+        let generic_params = if self.check(TokenKind::Lt) {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
+        self.expect(TokenKind::LBrace)?;
+        let mut variants = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+            let start_span = self.current_token.span.clone();
+            let vname = self.parse_identifier()?;
+            let variant = if self.check(TokenKind::LParen) {
+                self.advance();
+                let mut types = Vec::new();
+                if !self.check(TokenKind::RParen) {
+                    loop {
+                        types.push(self.parse_type()?);
+                        if !self.check(TokenKind::Comma) {
+                            break;
+                        }
+                        self.advance();
+                        if self.check(TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(TokenKind::RParen)?;
+                EnumVariant::Tuple(vname, types)
+            } else if self.check(TokenKind::LBrace) {
+                self.advance();
+                let mut fields = Vec::new();
+                while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+                    fields.push(self.parse_field()?);
+                    if self.check(TokenKind::Comma) {
+                        self.advance();
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+                EnumVariant::Struct(vname, fields)
+            } else {
+                EnumVariant::Simple(vname)
+            };
+            variants.push(Node::new(variant, start_span));
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        if self.check(TokenKind::Semi) {
+            self.advance();
+        }
+        Ok(Item::Enum(EnumDecl {
+            name,
+            generic_params,
+            variants,
+            visibility,
+        }))
+    }
+
+    /// Parse a constant declaration.
+    fn parse_const(&mut self, visibility: Visibility) -> Result<Item, ParseError> {
+        self.expect(TokenKind::KwConst)?;
+        let name = self.parse_identifier()?;
+        let typ = if self.check(TokenKind::Colon) {
+            self.advance();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Equal)?;
+        let value = self.parse_expression()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(Item::Const(ConstDecl {
+            name,
+            typ,
+            value,
+            visibility,
+        }))
+    }
+
+    /// Parse an impl block.
+    fn parse_impl(&mut self) -> Result<Item, ParseError> {
+        self.expect(TokenKind::KwImpl)?;
+        let first = self.parse_identifier()?;
+        let (trait_name, type_name) = if self.check(TokenKind::KwFor) {
+            self.advance();
+            let type_name = self.parse_identifier()?;
+            (Some(first), type_name)
+        } else {
+            (None, first)
+        };
+        self.expect(TokenKind::LBrace)?;
+        let mut items = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+            let start_span = self.current_token.span.clone();
+            let visibility = if self.check(TokenKind::KwPub) {
+                self.advance();
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            let item = match self.current_token.kind {
+                TokenKind::KwFn => match self.parse_function(visibility)? {
+                    Item::Fn(f) => ImplItem::Fn(f),
+                    _ => unreachable!(),
+                },
+                TokenKind::KwConst => match self.parse_const(visibility)? {
+                    Item::Const(c) => ImplItem::Const(c),
+                    _ => unreachable!(),
+                },
+                _ => {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: vec!["fn".to_string(), "const".to_string()],
+                        found: format!("{:?}", self.current_token.kind),
+                        span: self.current_token.span.clone(),
+                    });
+                }
+            };
+            items.push(Node::new(item, start_span));
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(Item::Impl(ImplDecl {
+            trait_name,
+            type_name,
+            items,
+        }))
+    }
+
+    /// Parse a use declaration.
+    fn parse_use(&mut self) -> Result<Item, ParseError> {
+        self.expect(TokenKind::KwUse)?;
+        let mut path = Vec::new();
+        let mut items = None;
+        loop {
+            path.push(self.parse_identifier()?);
+            if !self.check(TokenKind::ColonColon) {
+                break;
+            }
+            self.advance();
+            if self.check(TokenKind::LBrace) {
+                self.advance();
+                let mut list = Vec::new();
+                while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+                    if self.check(TokenKind::Star) {
+                        self.advance();
+                        list.push(UseItem::Star);
+                    } else if let TokenKind::Identifier(ref n) = self.current_token.kind {
+                        if n == "self" {
+                            self.advance();
+                            list.push(UseItem::Self_);
+                        } else {
+                            let id = self.parse_identifier()?;
+                            list.push(UseItem::Name(id));
+                        }
+                    } else {
+                        return Err(ParseError::UnexpectedToken {
+                            expected: vec!["identifier".to_string(), "*".to_string()],
+                            found: format!("{:?}", self.current_token.kind),
+                            span: self.current_token.span.clone(),
+                        });
+                    }
+                    if self.check(TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+                items = Some(list);
+                break;
+            }
+        }
+        self.expect(TokenKind::Semi)?;
+        Ok(Item::Use(UseDecl { path, items }))
     }
 
     /// Parse a transition declaration
@@ -1017,10 +1206,30 @@ impl<'a> Parser<'a> {
                     ), span);
                 } else {
                     let field = self.parse_identifier()?;
-                    expr = Node::new(Expr::FieldAccess(
-                        Box::new(expr),
-                        field,
-                    ), span);
+                    if self.check(TokenKind::LParen) {
+                        self.advance();
+                        let mut args = Vec::new();
+                        if !self.check(TokenKind::RParen) {
+                            loop {
+                                args.push(self.parse_expression()?);
+                                if !self.check(TokenKind::Comma) {
+                                    break;
+                                }
+                                self.advance();
+                            }
+                        }
+                        self.expect(TokenKind::RParen)?;
+                        expr = Node::new(Expr::MethodCall(
+                            Box::new(expr),
+                            field,
+                            args,
+                        ), span);
+                    } else {
+                        expr = Node::new(Expr::FieldAccess(
+                            Box::new(expr),
+                            field,
+                        ), span);
+                    }
                 }
             } else if self.check(TokenKind::LBracket) {
                 // Array indexing
@@ -1190,14 +1399,23 @@ impl<'a> Parser<'a> {
                 Expr::Literal(Literal::Boolean(false))
             },
             TokenKind::Identifier(_) => {
-                let ident = self.parse_identifier()?;
-                // Check for special 4D built-in: current_phase()
-                if ident.name == "current_phase" && self.check(TokenKind::LParen) {
+                let first = self.parse_identifier()?;
+                let mut path = vec![first];
+                while self.check(TokenKind::ColonColon) {
+                    self.advance();
+                    path.push(self.parse_identifier()?);
+                }
+                if path.len() == 1
+                    && path[0].name == "current_phase"
+                    && self.check(TokenKind::LParen)
+                {
                     self.advance(); // consume '('
                     self.expect(TokenKind::RParen)?;
                     Expr::CurrentPhase
+                } else if path.len() > 1 {
+                    Expr::Path(path)
                 } else {
-                    Expr::Ident(ident)
+                    Expr::Ident(path.remove(0))
                 }
             },
             TokenKind::LParen => {
@@ -1242,6 +1460,35 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RBracket)?;
                 Expr::Array(exprs)
             },
+            TokenKind::Pipe => {
+                self.advance(); // consume '|'
+                let mut params = Vec::new();
+                let mut param_types = Vec::new();
+                if !self.check(TokenKind::Pipe) {
+                    loop {
+                        let pname = self.parse_identifier()?;
+                        let pty = if self.check(TokenKind::Colon) {
+                            self.advance();
+                            Some(self.parse_type()?)
+                        } else {
+                            None
+                        };
+                        params.push(pname);
+                        param_types.push(pty);
+                        if !self.check(TokenKind::Comma) {
+                            break;
+                        }
+                        self.advance();
+                    }
+                }
+                self.expect(TokenKind::Pipe)?;
+                let body = self.parse_expression()?;
+                return Ok(Node::new(Expr::Closure(ClosureExpr {
+                    params,
+                    param_types,
+                    body: Box::new(body),
+                }), start_span));
+            }
             TokenKind::KwIf => {
                 return self.parse_if_expression();
             },
@@ -1348,6 +1595,55 @@ impl<'a> Parser<'a> {
                 let ident = self.parse_identifier()?;
                 if ident.name == "_" {
                     Pattern::Wildcard
+                } else if self.check(TokenKind::ColonColon) {
+                    self.advance();
+                    let variant = self.parse_identifier()?;
+                    let fields = if self.check(TokenKind::LParen) {
+                        self.advance();
+                        let mut pats = Vec::new();
+                        if !self.check(TokenKind::RParen) {
+                            loop {
+                                pats.push(self.parse_pattern()?);
+                                if !self.check(TokenKind::Comma) {
+                                    break;
+                                }
+                                self.advance();
+                                if self.check(TokenKind::RParen) {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect(TokenKind::RParen)?;
+                        pats
+                    } else {
+                        Vec::new()
+                    };
+                    Pattern::EnumVariant {
+                        enum_name: Some(ident),
+                        variant,
+                        fields,
+                    }
+                } else if self.check(TokenKind::LParen) {
+                    self.advance();
+                    let mut pats = Vec::new();
+                    if !self.check(TokenKind::RParen) {
+                        loop {
+                            pats.push(self.parse_pattern()?);
+                            if !self.check(TokenKind::Comma) {
+                                break;
+                            }
+                            self.advance();
+                            if self.check(TokenKind::RParen) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    Pattern::EnumVariant {
+                        enum_name: None,
+                        variant: ident,
+                        fields: pats,
+                    }
                 } else {
                     Pattern::Ident(ident)
                 }

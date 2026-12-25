@@ -35,6 +35,15 @@ enum LlTy {
         elem: Box<LlTy>,
         len: usize,
     },
+    Enum {
+        name: String,
+        variants: Vec<(String, Vec<LlTy>)>,
+        arity: usize,
+    },
+    Closure {
+        params: Vec<LlTy>,
+        ret: Box<LlTy>,
+    },
     Struct {
         name: Option<String>,
         fields: Vec<LlTy>,
@@ -51,6 +60,14 @@ impl LlTy {
             LlTy::Float => "float".to_string(),
             LlTy::Ptr => "ptr".to_string(),
             LlTy::Array { elem, len } => format!("[{} x {}]", len, elem.llvm()),
+            LlTy::Closure { .. } => "ptr".to_string(),
+            LlTy::Enum { arity, .. } => {
+                let mut parts = vec!["i32".to_string()];
+                for _ in 0..*arity {
+                    parts.push("i64".to_string());
+                }
+                format!("{{ {} }}", parts.join(", "))
+            }
             LlTy::Struct { fields, .. } => format!(
                 "{{ {} }}",
                 fields.iter().map(|f| f.llvm()).collect::<Vec<_>>().join(", ")
@@ -65,7 +82,10 @@ impl LlTy {
             LlTy::Int { .. } => "0".to_string(),
             LlTy::Double | LlTy::Float => "0.0".to_string(),
             LlTy::Ptr => "null".to_string(),
-            LlTy::Array { .. } | LlTy::Struct { .. } => "zeroinitializer".to_string(),
+            LlTy::Array { .. }
+            | LlTy::Struct { .. }
+            | LlTy::Enum { .. }
+            | LlTy::Closure { .. } => "zeroinitializer".to_string(),
         }
     }
 }
@@ -105,7 +125,14 @@ struct FnSig {
 struct ModuleEmitter {
     fn_sigs: HashMap<String, FnSig>,
     structs: HashMap<String, LlTy>,
+    enums: HashMap<String, LlTy>,
     struct_fields: HashMap<String, Vec<String>>,
+    method_sigs: HashMap<(String, String), FnSig>,
+    method_fns: Vec<(String, String, IrFunction)>,
+    generic_templates: HashMap<String, IrFunction>,
+    generic_specs: HashMap<String, FnSig>,
+    pending_generics: Vec<(IrFunction, FnSig, HashMap<String, LlTy>)>,
+    pending_closures: Vec<(String, Vec<(String, LlTy)>, LlTy, IrExpr)>, 
     functions: String,
     globals: String,
     next_id: u64,
@@ -116,6 +143,11 @@ struct ModuleEmitter {
     need_runtime: bool,
     need_args: bool,
     need_clock: bool,
+    need_strlen: bool,
+    need_strcmp: bool,
+    need_str_concat: bool,
+    need_math: bool,
+    need_file_io: bool,
 }
 
 impl ModuleEmitter {
@@ -123,7 +155,14 @@ impl ModuleEmitter {
         Self {
             fn_sigs: HashMap::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
             struct_fields: HashMap::new(),
+            method_sigs: HashMap::new(),
+            method_fns: Vec::new(),
+            generic_templates: HashMap::new(),
+            generic_specs: HashMap::new(),
+            pending_generics: Vec::new(),
+            pending_closures: Vec::new(),
             functions: String::new(),
             globals: String::new(),
             next_id: 0,
@@ -134,6 +173,11 @@ impl ModuleEmitter {
             need_runtime: false,
             need_args: false,
             need_clock: false,
+            need_strlen: false,
+            need_strcmp: false,
+            need_str_concat: false,
+            need_math: false,
+            need_file_io: false,
         }
     }
 
@@ -309,14 +353,76 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
         );
     }
     m.structs = resolved;
+    for e in &program.enums {
+        let mut variants = Vec::new();
+        let mut arity = 0usize;
+        for v in &e.variants {
+            let (vname, field_tys) = match v {
+                IrEnumVariant::Unit(n) => (n.clone(), Vec::new()),
+                IrEnumVariant::Tuple(n, tys) => {
+                    let mut out = Vec::new();
+                    for t in tys {
+                        out.push(map_ir_type(t, &m.structs, &m.enums, &HashMap::new())?);
+                    }
+                    (n.clone(), out)
+                }
+                IrEnumVariant::Struct(n, fields) => {
+                    let mut out = Vec::new();
+                    for (_, t) in fields {
+                        out.push(map_ir_type(t, &m.structs, &m.enums, &HashMap::new())?);
+                    }
+                    (n.clone(), out)
+                }
+            };
+            arity = arity.max(field_tys.len());
+            variants.push((vname, field_tys));
+        }
+        m.enums.insert(
+            e.name.clone(),
+            LlTy::Enum {
+                name: e.name.clone(),
+                variants,
+                arity,
+            },
+        );
+    }
 
+    for method in &program.methods {
+        let params = method
+            .function
+            .params
+            .iter()
+            .map(|p| map_ir_type(&p.ty, &m.structs, &m.enums, &HashMap::new()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret =
+            map_ir_type(&method.function.return_type, &m.structs, &m.enums, &HashMap::new())?;
+        let symbol = format!(
+            "tetra_method_{}_{}",
+            sanitize_name(&method.type_name),
+            sanitize_name(&method.function.name)
+        );
+        m.method_sigs.insert(
+            (method.type_name.clone(), method.function.name.clone()),
+            FnSig {
+                symbol,
+                params,
+                ret,
+            },
+        );
+        m.method_fns
+            .push((method.type_name.clone(), method.function.name.clone(), method.function.clone()));
+    }
     for f in &program.functions {
+        if !f.generic_params.is_empty() {
+            m.generic_templates.insert(f.name.clone(), f.clone());
+            continue;
+        }
         let params = f
             .params
             .iter()
-            .map(|p| map_ir_type(&p.ty, &m.structs))
+            .map(|p| map_ir_type(&p.ty, &m.structs, &m.enums, &HashMap::new()))
             .collect::<Result<Vec<_>, _>>()?;
-        let ret = map_ir_type(&f.return_type, &m.structs)?;
+        let ret = map_ir_type(&f.return_type, &m.structs, &m.enums, &HashMap::new())?;
         let symbol = format!("tetra_fn_{}", sanitize_name(&f.name));
         m.fn_sigs.insert(
             f.name.clone(),
@@ -329,12 +435,29 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     }
 
     for f in &program.functions {
+        if !f.generic_params.is_empty() {
+            continue;
+        }
         let sig = m
             .fn_sigs
             .get(&f.name)
             .cloned()
             .ok_or_else(|| format!("internal error: missing signature for {}", f.name))?;
-        let text = emit_function(f, &sig, &mut m)?;
+        let text = emit_function(f, &sig, &mut m, &HashMap::new())?;
+        m.functions.push_str(&text);
+    }
+    for (tname, mname, f) in m.method_fns.clone() {
+        if let Some(sig) = m.method_sigs.get(&(tname, mname)).cloned() {
+            let text = emit_function(&f, &sig, &mut m, &HashMap::new())?;
+            m.functions.push_str(&text);
+        }
+    }
+    while let Some((f, sig, subst)) = m.pending_generics.pop() {
+        let text = emit_function(&f, &sig, &mut m, &subst)?;
+        m.functions.push_str(&text);
+    }
+    while let Some((symbol, params, ret, body)) = m.pending_closures.pop() {
+        let text = emit_closure_function(&symbol, &params, &ret, &body, &mut m)?;
         m.functions.push_str(&text);
     }
 
@@ -372,6 +495,32 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     }
     if m.need_clock {
         out.push_str("declare i32 @clock_gettime(i32, ptr)\n");
+    }
+    if m.need_math {
+        out.push_str("declare double @llvm.sqrt.f64(double)\n");
+        out.push_str("declare double @llvm.fabs.f64(double)\n");
+        out.push_str("declare double @llvm.sin.f64(double)\n");
+        out.push_str("declare double @llvm.cos.f64(double)\n");
+    }
+    if m.need_strlen {
+        out.push_str("declare i64 @strlen(ptr)\n");
+    }
+    if m.need_strcmp {
+        out.push_str("declare i32 @strcmp(ptr, ptr)\n");
+    }
+    if m.need_str_concat {
+        out.push_str("declare ptr @malloc(i64)\n");
+        out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+    }
+    if m.need_file_io {
+        out.push_str("declare ptr @fopen(ptr, ptr)\n");
+        out.push_str("declare i32 @fseek(ptr, i64, i32)\n");
+        out.push_str("declare i64 @ftell(ptr)\n");
+        out.push_str("declare i64 @fread(ptr, i64, i64, ptr)\n");
+        out.push_str("declare i64 @fwrite(ptr, i64, i64, ptr)\n");
+        out.push_str("declare i32 @fclose(ptr)\n");
+        out.push_str("declare ptr @malloc(i64)\n");
+        out.push_str("declare i32 @access(ptr, i32)\n");
     }
     if m.need_runtime {
         out.push_str("declare void @abort() noreturn\n");
@@ -417,7 +566,7 @@ fn resolve_struct_layout(
             IrType::Named(n) if raw.contains_key(n) => {
                 resolve_struct_layout(n, raw, resolved, visiting)?
             }
-            other => map_ir_type(other, resolved)?,
+            other => map_ir_type(other, resolved, &HashMap::new(), &HashMap::new())?,
         };
         fields.push(ll);
     }
@@ -430,7 +579,7 @@ fn resolve_struct_layout(
     Ok(ty)
 }
 
-fn map_ir_type(ty: &IrType, structs: &HashMap<String, LlTy>) -> Result<LlTy, String> {
+fn map_ir_type(ty: &IrType, structs: &HashMap<String, LlTy>, enums: &HashMap<String, LlTy>, subst: &HashMap<String, LlTy>) -> Result<LlTy, String> {
     match ty {
         IrType::Unit => Ok(LlTy::Void),
         IrType::Bool => Ok(LlTy::I1),
@@ -442,26 +591,28 @@ fn map_ir_type(ty: &IrType, structs: &HashMap<String, LlTy>) -> Result<LlTy, Str
         IrType::Float { bits: 32 } => Ok(LlTy::Float),
         IrType::Float { bits } => Err(format!("LLVM backend: unsupported float width {}", bits)),
         IrType::String => Ok(LlTy::Ptr),
-        IrType::Named(name) => structs
+        IrType::Named(name) => subst
             .get(name)
             .cloned()
+            .or_else(|| structs.get(name).cloned())
+            .or_else(|| enums.get(name).cloned())
             .ok_or_else(|| format!("LLVM backend: unsupported type `{}`", name)),
         IrType::Tuple(items) => {
             let mut fields = Vec::new();
             for item in items {
-                fields.push(map_ir_type(item, structs)?);
+                fields.push(map_ir_type(item, structs, enums, subst)?);
             }
             Ok(LlTy::Struct { name: None, fields })
         }
         IrType::Array { inner, len } => Ok(LlTy::Array {
-            elem: Box::new(map_ir_type(inner, structs)?),
+            elem: Box::new(map_ir_type(inner, structs, enums, subst)?),
             len: *len,
         }),
-        IrType::Phase { inner, .. } => map_ir_type(inner, structs),
+        IrType::Phase { inner, .. } => map_ir_type(inner, structs, enums, subst),
         IrType::Folded(inner) => Ok(LlTy::Struct {
             name: None,
             fields: vec![
-                map_ir_type(inner, structs)?,
+                map_ir_type(inner, structs, enums, subst)?,
                 LlTy::Int { bits: 64, signed: false },
             ],
         }),
@@ -472,8 +623,8 @@ fn map_ir_type(ty: &IrType, structs: &HashMap<String, LlTy>) -> Result<LlTy, Str
     }
 }
 
-fn emit_function(f: &IrFunction, sig: &FnSig, m: &mut ModuleEmitter) -> Result<String, String> {
-    let mut fb = FunctionBuilder::new(m, sig.ret.clone());
+fn emit_function(f: &IrFunction, sig: &FnSig, m: &mut ModuleEmitter, subst: &HashMap<String, LlTy>) -> Result<String, String> {
+    let mut fb = FunctionBuilder::new(m, sig.ret.clone(), subst.clone());
     fb.scopes.push(HashMap::new());
     for (i, (param, ty)) in f.params.iter().zip(sig.params.iter()).enumerate() {
         let arg_name = format!("%arg{}", i);
@@ -523,6 +674,55 @@ fn emit_function(f: &IrFunction, sig: &FnSig, m: &mut ModuleEmitter) -> Result<S
     Ok(out)
 }
 
+fn emit_closure_function(
+    symbol: &str,
+    params: &[(String, LlTy)],
+    ret: &LlTy,
+    body: &IrExpr,
+    m: &mut ModuleEmitter,
+) -> Result<String, String> {
+    let mut fb = FunctionBuilder::new(m, ret.clone(), HashMap::new());
+    fb.scopes.push(HashMap::new());
+    for (i, (name, ty)) in params.iter().enumerate() {
+        let arg_name = format!("%arg{}", i);
+        let slot = fb.alloc_slot(name, ty.clone())?;
+        fb.entry_init.push_str(&format!(
+            "  store {} {}, ptr {}\n",
+            ty.llvm(),
+            arg_name,
+            slot.ptr
+        ));
+        if let Some(scope) = fb.scopes.last_mut() {
+            scope.insert(name.clone(), slot);
+        }
+    }
+    let val = fb.eval_expr(body)?;
+    let val = fb.coerce(val, ret)?;
+    if *ret == LlTy::Void {
+        fb.emit("ret void");
+    } else {
+        fb.emit(&format!("ret {} {}", ret.llvm(), val.repr));
+    }
+    let params_str = params
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| format!("{} %arg{}", ty.llvm(), i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "define {} @{}({}) {{\nentry:\n",
+        ret.llvm(),
+        symbol,
+        params_str
+    ));
+    out.push_str(&fb.allocas);
+    out.push_str(&fb.entry_init);
+    out.push_str(&fb.body);
+    out.push_str("}\n\n");
+    Ok(out)
+}
+
 #[derive(Clone)]
 struct VarSlot {
     ty: LlTy,
@@ -537,11 +737,12 @@ struct FunctionBuilder<'a> {
     scopes: Vec<HashMap<String, VarSlot>>,
     loops: Vec<(String, String)>,
     ret_ty: LlTy,
+    type_subst: HashMap<String, LlTy>,
     terminated: bool,
 }
 
 impl<'a> FunctionBuilder<'a> {
-    fn new(m: &'a mut ModuleEmitter, ret_ty: LlTy) -> Self {
+    fn new(m: &'a mut ModuleEmitter, ret_ty: LlTy, type_subst: HashMap<String, LlTy>) -> Self {
         Self {
             m,
             body: String::new(),
@@ -550,8 +751,13 @@ impl<'a> FunctionBuilder<'a> {
             scopes: Vec::new(),
             loops: Vec::new(),
             ret_ty,
+            type_subst,
             terminated: false,
         }
+    }
+
+    fn map_type(&self, ty: &IrType) -> Result<LlTy, String> {
+        map_ir_type(ty, &self.m.structs, &self.m.enums, &self.type_subst)
     }
 
     fn emit(&mut self, line: &str) {
@@ -612,7 +818,7 @@ impl<'a> FunctionBuilder<'a> {
             } => {
                 let val = self.eval_expr(value)?;
                 let target_ty = match ty {
-                    Some(t) => map_ir_type(t, &self.m.structs)?,
+                    Some(t) => self.map_type(t)?,
                     None => val.ty.clone(),
                 };
                 let val = self.coerce(val, &target_ty)?;
@@ -978,6 +1184,120 @@ impl<'a> FunctionBuilder<'a> {
         Ok(())
     }
 
+    fn build_enum_value(
+        &mut self,
+        enum_ty: &LlTy,
+        variant_idx: usize,
+        values: &[LlValue],
+    ) -> Result<LlValue, String> {
+        let (variants, arity) = match enum_ty {
+            LlTy::Enum { variants, arity, .. } => (variants.clone(), *arity),
+            _ => return Err("internal: build_enum_value on non-enum".to_string()),
+        };
+        let field_tys = variants
+            .get(variant_idx)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| "enum variant index out of range".to_string())?;
+        let mut agg = "zeroinitializer".to_string();
+        let r0 = self.new_reg();
+        self.emit(&format!(
+            "{} = insertvalue {} {}, i32 {}, 0",
+            r0,
+            enum_ty.llvm(),
+            agg,
+            variant_idx
+        ));
+        agg = r0;
+        for (i, val) in values.iter().enumerate() {
+            let packed = self.pack_to_i64(val, &field_tys[i])?;
+            let r = self.new_reg();
+            self.emit(&format!(
+                "{} = insertvalue {} {}, i64 {}, {}",
+                r,
+                enum_ty.llvm(),
+                agg,
+                packed,
+                i + 1
+            ));
+            agg = r;
+        }
+        let _ = arity;
+        Ok(LlValue::new(enum_ty.clone(), agg))
+    }
+
+    fn pack_to_i64(&mut self, val: &LlValue, ty: &LlTy) -> Result<String, String> {
+        let r = self.new_reg();
+        match ty {
+            LlTy::Int { bits: 64, .. } => Ok(val.repr.clone()),
+            LlTy::Int { bits, signed } => {
+                let op = if *signed { "sext" } else { "zext" };
+                self.emit(&format!(
+                    "{} = {} {} {} to i64",
+                    r,
+                    op,
+                    ty.llvm(),
+                    val.repr
+                ));
+                Ok(r)
+            }
+            LlTy::I1 => {
+                self.emit(&format!("{} = zext i1 {} to i64", r, val.repr));
+                Ok(r)
+            }
+            LlTy::Ptr => {
+                self.emit(&format!("{} = ptrtoint ptr {} to i64", r, val.repr));
+                Ok(r)
+            }
+            LlTy::Double => {
+                self.emit(&format!("{} = bitcast double {} to i64", r, val.repr));
+                Ok(r)
+            }
+            LlTy::Float => {
+                let tmp = self.new_reg();
+                self.emit(&format!("{} = bitcast float {} to i32", tmp, val.repr));
+                self.emit(&format!("{} = zext i32 {} to i64", r, tmp));
+                Ok(r)
+            }
+            other => Err(format!(
+                "LLVM backend: enum payload type {} is not supported",
+                other.llvm()
+            )),
+        }
+    }
+
+    fn unpack_from_i64(&mut self, repr: &str, ty: &LlTy) -> Result<LlValue, String> {
+        let r = self.new_reg();
+        match ty {
+            LlTy::Int { bits: 64, .. } => Ok(LlValue::new(ty.clone(), repr)),
+            LlTy::Int { bits, .. } => {
+                self.emit(&format!("{} = trunc i64 {} to i{}", r, repr, bits));
+                Ok(LlValue::new(ty.clone(), r))
+            }
+            LlTy::I1 => {
+                self.emit(&format!("{} = trunc i64 {} to i1", r, repr));
+                Ok(LlValue::new(LlTy::I1, r))
+            }
+            LlTy::Ptr => {
+                self.emit(&format!("{} = inttoptr i64 {} to ptr", r, repr));
+                Ok(LlValue::new(LlTy::Ptr, r))
+            }
+            LlTy::Double => {
+                self.emit(&format!("{} = bitcast i64 {} to double", r, repr));
+                Ok(LlValue::new(LlTy::Double, r))
+            }
+            LlTy::Float => {
+                let tmp = self.new_reg();
+                self.emit(&format!("{} = trunc i64 {} to i32", tmp, repr));
+                self.emit(&format!("{} = bitcast i32 {} to float", r, tmp));
+                Ok(LlValue::new(LlTy::Float, r))
+            }
+            other => Err(format!(
+                "LLVM backend: enum payload type {} is not supported",
+                other.llvm()
+            )),
+        }
+    }
+
     fn emit_array_copy(&mut self, ty: &LlTy, dst: &str, src: &str) -> Result<(), String> {
         let (elem, len) = match ty {
             LlTy::Array { elem, len } => ((**elem).clone(), *len),
@@ -1181,6 +1501,37 @@ impl<'a> FunctionBuilder<'a> {
                     slot.ptr
                 ));
                 Ok(LlValue::new(slot.ty, r))
+            }
+            IrExpr::Path(path) => {
+                if path.len() == 2 {
+                    let enum_name = &path[0];
+                    let variant = &path[1];
+                    if let Some(enum_ty) = self.m.enums.get(enum_name).cloned() {
+                        if let LlTy::Enum { variants, .. } = &enum_ty {
+                            if let Some((idx, (_, fields))) = variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (n, _))| n == variant)
+                            {
+                                if !fields.is_empty() {
+                                    return Err(format!(
+                                        "LLVM backend: enum variant `{}::{}` requires constructor arguments",
+                                        enum_name, variant
+                                    ));
+                                }
+                                return self.build_enum_value(&enum_ty, idx, &[]);
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "LLVM backend: undefined enum variant `{}::{}`",
+                        enum_name, variant
+                    ));
+                }
+                Err(format!(
+                    "LLVM backend: unsupported path `{}`",
+                    path.join("::")
+                ))
             }
             IrExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
@@ -1665,9 +2016,100 @@ impl<'a> FunctionBuilder<'a> {
                 Ok(LlValue::new(elem_ty, val))
             }
             IrExpr::Match { expr, arms } => self.eval_match(expr, arms),
-            IrExpr::Block(_)
-            | IrExpr::Closure { .. }
-            | IrExpr::MethodCall { .. } => Err(format!(
+            IrExpr::Closure { params, param_types, body } => {
+                if param_types.len() != params.len() || param_types.iter().any(|t| t.is_none()) {
+                    return Err(
+                        "LLVM backend: closure parameters require explicit type annotations"
+                            .to_string(),
+                    );
+                }
+                let mut ll_params = Vec::new();
+                for t in param_types {
+                    ll_params.push(self.map_type(t.as_ref().unwrap())?);
+                }
+                let mut temp_scope = HashMap::new();
+                for (name, ty) in params.iter().zip(ll_params.iter()) {
+                    temp_scope.insert(name.clone(), VarSlot { ty: ty.clone(), ptr: String::new() });
+                }
+                self.scopes.push(temp_scope);
+                let ret = self.infer_expr_type(body)?;
+                self.scopes.pop();
+                let symbol = format!("tetra_closure_{}", self.m.next_id);
+                self.m.next_id += 1;
+                let named_params: Vec<(String, LlTy)> = params
+                    .iter()
+                    .cloned()
+                    .zip(ll_params.iter().cloned())
+                    .collect();
+                self.m.pending_closures.push((
+                    symbol.clone(),
+                    named_params,
+                    ret.clone(),
+                    (**body).clone(),
+                ));
+                Ok(LlValue::new(
+                    LlTy::Closure {
+                        params: ll_params,
+                        ret: Box::new(ret),
+                    },
+                    format!("@{}", symbol),
+                ))
+            }
+            IrExpr::MethodCall { receiver, method, args } => {
+                let recv = self.eval_expr(receiver)?;
+                let type_name = match &recv.ty {
+                    LlTy::Struct { name: Some(n), .. } => n.clone(),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: method call on non-struct type {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                let sig = self
+                    .m
+                    .method_sigs
+                    .get(&(type_name.clone(), method.clone()))
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown method `{}::{}`", type_name, method))?;
+                let mut vals = vec![recv];
+                for a in args {
+                    vals.push(self.eval_expr(a)?);
+                }
+                if vals.len() != sig.params.len() {
+                    return Err(format!(
+                        "LLVM backend: method `{}::{}` expects {} args, got {}",
+                        type_name,
+                        method,
+                        sig.params.len(),
+                        vals.len()
+                    ));
+                }
+                let mut arg_strs = Vec::new();
+                for (v, ty) in vals.into_iter().zip(sig.params.iter()) {
+                    let v = self.coerce(v, ty)?;
+                    arg_strs.push(format!("{} {}", ty.llvm(), v.repr));
+                }
+                let r = self.new_reg();
+                if sig.ret == LlTy::Void {
+                    self.emit(&format!(
+                        "call void @{}({})",
+                        sig.symbol,
+                        arg_strs.join(", ")
+                    ));
+                    Ok(LlValue::new(LlTy::Void, ""))
+                } else {
+                    self.emit(&format!(
+                        "{} = call {} @{}({})",
+                        r,
+                        sig.ret.llvm(),
+                        sig.symbol,
+                        arg_strs.join(", ")
+                    ));
+                    Ok(LlValue::new(sig.ret, r))
+                }
+            }
+            IrExpr::Path(_) | IrExpr::Block(_) => Err(format!(
                 "LLVM backend: expression {:?} is not yet supported",
                 std::mem::discriminant(expr)
             )),
@@ -1884,7 +2326,7 @@ impl<'a> FunctionBuilder<'a> {
         Ok(LlValue::new(out_ty, rv))
     }
 
-    fn infer_expr_type(&self, expr: &IrExpr) -> Result<LlTy, String> {
+    fn infer_expr_type(&mut self, expr: &IrExpr) -> Result<LlTy, String> {
         match expr {
             IrExpr::Literal(lit) => match lit {
                 IrLiteral::Integer(_) => Ok(LlTy::Int { bits: 64, signed: true }),
@@ -1900,6 +2342,23 @@ impl<'a> FunctionBuilder<'a> {
                 .lookup(name)
                 .map(|s| s.ty)
                 .ok_or_else(|| format!("LLVM backend: undefined variable `{}`", name)),
+            IrExpr::Path(path) => {
+                if path.len() == 2 {
+                    if let Some(ty) = self.m.enums.get(&path[0]) {
+                        if let LlTy::Enum { variants, .. } = ty {
+                            if variants.iter().any(|(n, _)| n == &path[1]) {
+                                return Ok(ty.clone());
+                            }
+                        }
+                    }
+                    Err(format!(
+                        "LLVM backend: undefined enum variant `{}::{}`",
+                        path[0], path[1]
+                    ))
+                } else {
+                    Err(format!("LLVM backend: unsupported path `{}`", path.join("::")))
+                }
+            }
             IrExpr::Unary { op, expr } => {
                 let inner = self.infer_expr_type(expr)?;
                 match op {
@@ -1933,7 +2392,22 @@ impl<'a> FunctionBuilder<'a> {
                     _ => merged,
                 })
             }
-            IrExpr::Call { function, .. } => {
+            IrExpr::Call { function, args } => {
+                if let IrExpr::Path(path) = &**function {
+                    if path.len() == 2 {
+                        if let Some(ty) = self.m.enums.get(&path[0]) {
+                            if let LlTy::Enum { variants, .. } = ty {
+                                if variants.iter().any(|(n, _)| n == &path[1]) {
+                                    return Ok(ty.clone());
+                                }
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "LLVM backend: unsupported path call `{}`",
+                        path.join("::")
+                    ));
+                }
                 let name = match &**function {
                     IrExpr::Variable(n) => n.as_str(),
                     _ => return Err("LLVM backend: indirect calls are not yet supported".to_string()),
@@ -1947,12 +2421,37 @@ impl<'a> FunctionBuilder<'a> {
                     "fold_scalar" => Ok(LlTy::Int { bits: 64, signed: false }),
                     "unfold_scalar" | "folded_observe" | "u64_to_f64" => Ok(LlTy::Double),
                     "args_get" => Ok(LlTy::Ptr),
-                    _ => self
-                        .m
-                        .fn_sigs
-                        .get(name)
-                        .map(|s| s.ret.clone())
-                        .ok_or_else(|| format!("LLVM backend: unknown function `{}`", name)),
+                    _ => {
+                        if let Some(template) = self.m.generic_templates.get(name).cloned() {
+                            let mut subst = HashMap::new();
+                            let mut arg_tys = Vec::new();
+                            for arg in args {
+                                arg_tys.push(self.infer_expr_type(arg)?);
+                            }
+                            for (p, at) in template.params.iter().zip(arg_tys.iter()) {
+                                unify_generic_ir(
+                                    &p.ty,
+                                    at,
+                                    &template.generic_params,
+                                    &mut subst,
+                                    &self.m.structs,
+                                    &self.m.enums,
+                                )?;
+                            }
+                            map_ir_type(
+                                &template.return_type,
+                                &self.m.structs,
+                                &self.m.enums,
+                                &subst,
+                            )
+                        } else {
+                            self.m
+                                .fn_sigs
+                                .get(name)
+                                .map(|s| s.ret.clone())
+                                .ok_or_else(|| format!("LLVM backend: unknown function `{}`", name))
+                        }
+                    }
                 }
             }
             IrExpr::CurrentPhase | IrExpr::PhaseTransition { .. } => {
@@ -2016,6 +2515,29 @@ impl<'a> FunctionBuilder<'a> {
                 let b = self.infer_expr_type(else_expr)?;
                 merge_ll_types(&a, &b)
             }
+            IrExpr::Closure { params, param_types, body } => {
+                if param_types.len() != params.len() || param_types.iter().any(|t| t.is_none()) {
+                    return Err(
+                        "LLVM backend: closure parameters require explicit type annotations"
+                            .to_string(),
+                    );
+                }
+                let mut ll_params = Vec::new();
+                for t in param_types {
+                    ll_params.push(self.map_type(t.as_ref().unwrap())?);
+                }
+                let mut temp_scope = HashMap::new();
+                for (name, ty) in params.iter().zip(ll_params.iter()) {
+                    temp_scope.insert(name.clone(), VarSlot { ty: ty.clone(), ptr: String::new() });
+                }
+                self.scopes.push(temp_scope);
+                let ret = self.infer_expr_type(body)?;
+                self.scopes.pop();
+                Ok(LlTy::Closure {
+                    params: ll_params,
+                    ret: Box::new(ret),
+                })
+            }
             IrExpr::Tuple(items) => {
                 let mut fields = Vec::new();
                 for item in items {
@@ -2063,6 +2585,23 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(ty)
             }
+            IrExpr::MethodCall { receiver, method, .. } => {
+                let recv = self.infer_expr_type(receiver)?;
+                let type_name = match recv {
+                    LlTy::Struct { name: Some(n), .. } => n,
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: method call on non-struct type {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                self.m
+                    .method_sigs
+                    .get(&(type_name.clone(), method.clone()))
+                    .map(|s| s.ret.clone())
+                    .ok_or_else(|| format!("LLVM backend: unknown method `{}::{}`", type_name, method))
+            }
             IrExpr::StructLiteral { name, .. } => self
                 .m
                 .structs
@@ -2103,11 +2642,23 @@ impl<'a> FunctionBuilder<'a> {
             return Err("LLVM backend: match with no arms".to_string());
         }
         let subject = self.eval_expr(subject_expr)?;
-        let mut result_ty = self.infer_expr_type(&arms[0].body)?;
-        for arm in arms.iter().skip(1) {
+        let mut result_ty_opt: Option<LlTy> = None;
+        for arm in arms {
+            let mut bindings = HashMap::new();
+            self.pattern_binding_types(&arm.pattern, &subject.ty, &mut bindings)?;
+            let mut temp_scope = HashMap::new();
+            for (name, ty) in bindings {
+                temp_scope.insert(name, VarSlot { ty, ptr: String::new() });
+            }
+            self.scopes.push(temp_scope);
             let t = self.infer_expr_type(&arm.body)?;
-            result_ty = merge_ll_types(&result_ty, &t)?;
+            self.scopes.pop();
+            result_ty_opt = Some(match result_ty_opt {
+                Some(prev) => merge_ll_types(&prev, &t)?,
+                None => t,
+            });
         }
+        let result_ty = result_ty_opt.unwrap();
         if result_ty == LlTy::Void {
             return Err("LLVM backend: match returning unit is unsupported".to_string());
         }
@@ -2188,6 +2739,70 @@ impl<'a> FunctionBuilder<'a> {
         Ok(LlValue::new(result_ty, out))
     }
 
+    fn pattern_binding_types(
+        &self,
+        pattern: &IrPattern,
+        subject_ty: &LlTy,
+        out: &mut HashMap<String, LlTy>,
+    ) -> Result<(), String> {
+        match pattern {
+            IrPattern::Ident(name) => {
+                out.insert(name.clone(), subject_ty.clone());
+                Ok(())
+            }
+            IrPattern::Wildcard | IrPattern::Literal(_) => Ok(()),
+            IrPattern::Tuple(patterns) => {
+                if let LlTy::Struct { fields, .. } = subject_ty {
+                    for (i, p) in patterns.iter().enumerate() {
+                        let ty = fields.get(i).cloned().ok_or_else(|| {
+                            "tuple pattern index out of range".to_string()
+                        })?;
+                        self.pattern_binding_types(p, &ty, out)?;
+                    }
+                }
+                Ok(())
+            }
+            IrPattern::Array(patterns) => {
+                if let LlTy::Array { elem, .. } = subject_ty {
+                    for p in patterns {
+                        self.pattern_binding_types(p, elem, out)?;
+                    }
+                }
+                Ok(())
+            }
+            IrPattern::Struct(_, fields) => {
+                if let LlTy::Struct { fields: tys, .. } = subject_ty {
+                    for (i, (name, p)) in fields.iter().enumerate() {
+                        let ty = tys.get(i).cloned().unwrap_or(LlTy::Void);
+                        match p {
+                            Some(p) => self.pattern_binding_types(p, &ty, out)?,
+                            None => {
+                                out.insert(name.clone(), ty);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            IrPattern::EnumVariant { variant, fields, .. } => {
+                if let LlTy::Enum { variants, .. } = subject_ty {
+                    if let Some((_, tys)) = variants.iter().find(|(n, _)| n == variant) {
+                        for (p, ty) in fields.iter().zip(tys.iter()) {
+                            self.pattern_binding_types(p, ty, out)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            IrPattern::Or(patterns) => {
+                for p in patterns {
+                    self.pattern_binding_types(p, subject_ty, out)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn pattern_condition(
         &mut self,
         pattern: &IrPattern,
@@ -2245,6 +2860,70 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(Some(cmp))
             }
+            IrPattern::EnumVariant { enum_name, variant, fields } => {
+                let (ety, variants) = match &subject.ty {
+                    LlTy::Enum { name, variants, .. } => (name.clone(), variants.clone()),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: enum pattern on non-enum {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                if let Some(expected_enum) = enum_name {
+                    if expected_enum != &ety {
+                        // impossible match; constant false
+                        return Ok(Some("false".to_string()));
+                    }
+                }
+                let (vidx, field_tys) = variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == variant)
+                    .map(|(i, (_, tys))| (i, tys.clone()))
+                    .ok_or_else(|| format!("unknown enum variant `{}::{}`", ety, variant))?;
+                if fields.len() != field_tys.len() {
+                    return Err(format!(
+                        "enum pattern `{}::{}` expects {} fields, got {}",
+                        ety,
+                        variant,
+                        field_tys.len(),
+                        fields.len()
+                    ));
+                }
+                let tag = self.new_reg();
+                self.emit(&format!(
+                    "{} = extractvalue {} {}, 0",
+                    tag,
+                    subject.ty.llvm(),
+                    subject.repr
+                ));
+                let mut cond = self.new_reg();
+                self.emit(&format!(
+                    "{} = icmp eq i32 {}, {}",
+                    cond, tag, vidx
+                ));
+                for (i, (pat, fty)) in fields.iter().zip(field_tys.iter()).enumerate() {
+                    let raw = self.new_reg();
+                    self.emit(&format!(
+                        "{} = extractvalue {} {}, {}",
+                        raw,
+                        subject.ty.llvm(),
+                        subject.repr,
+                        i + 1
+                    ));
+                    let val = self.unpack_from_i64(&raw, fty)?;
+                    if let Some(sub_cond) = self.pattern_condition(pat, &val, bindings)? {
+                        let combined = self.new_reg();
+                        self.emit(&format!(
+                            "{} = and i1 {}, {}",
+                            combined, cond, sub_cond
+                        ));
+                        cond = combined;
+                    }
+                }
+                Ok(Some(cond))
+            }
             IrPattern::Or(patterns) => {
                 let mut combined: Option<String> = None;
                 for p in patterns {
@@ -2261,6 +2940,9 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(combined)
             }
+            IrPattern::EnumVariant { .. } => Err(
+                "LLVM backend: enum variant match patterns are not yet supported".to_string(),
+            ),
             other => Err(format!(
                 "LLVM backend: match pattern {:?} is not yet supported",
                 other
@@ -2342,6 +3024,57 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn eval_call(&mut self, function: &IrExpr, args: &[IrExpr]) -> Result<LlValue, String> {
+        // Local closure variable call: `f(args)` where `f` has closure type.
+        if let IrExpr::Variable(name) = function {
+            if let Some(slot) = self.lookup(name) {
+                if matches!(slot.ty, LlTy::Closure { .. }) {
+                    let fnval = self.eval_expr(function)?;
+                    return self.call_closure_value(&fnval, args);
+                }
+            }
+        }
+        if let IrExpr::Path(path) = function {
+            if path.len() == 2 {
+                let enum_name = path[0].clone();
+                let variant = path[1].clone();
+                let enum_ty = self
+                    .m
+                    .enums
+                    .get(&enum_name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown enum `{}`", enum_name))?;
+                let (idx, field_tys) = match &enum_ty {
+                    LlTy::Enum { variants, .. } => variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| n == &variant)
+                        .map(|(i, (_, tys))| (i, tys.clone()))
+                        .ok_or_else(|| {
+                            format!("LLVM backend: unknown enum variant `{}::{}`", enum_name, variant)
+                        })?,
+                    _ => unreachable!(),
+                };
+                let mut vals = Vec::new();
+                for arg in args {
+                    vals.push(self.eval_expr(arg)?);
+                }
+                if vals.len() != field_tys.len() {
+                    return Err(format!(
+                        "LLVM backend: `{}::{}` expects {} args, got {}",
+                        enum_name,
+                        variant,
+                        field_tys.len(),
+                        vals.len()
+                    ));
+                }
+                let mut coerced = Vec::new();
+                for (v, t) in vals.into_iter().zip(field_tys.iter()) {
+                    coerced.push(self.coerce(v, t)?);
+                }
+                return self.build_enum_value(&enum_ty, idx, &coerced);
+            }
+            return Err("LLVM backend: unsupported path call".to_string());
+        }
         let name = match function {
             IrExpr::Variable(name) => name.as_str(),
             _ => return Err("LLVM backend: indirect calls are not yet supported".to_string()),
@@ -2490,6 +3223,211 @@ impl<'a> FunctionBuilder<'a> {
                 self.emit(&format!("{} = uitofp i64 {} to double", r, v.repr));
                 return Ok(LlValue::new(LlTy::Double, r));
             }
+            "sqrt" | "abs_f64" | "sin" | "cos" => {
+                let v = self.eval_required_arg(name, args, 0)?;
+                let v = self.coerce(v, &LlTy::Double)?;
+                let r = self.new_reg();
+                self.m.need_math = true;
+                let intrinsic = match name {
+                    "sqrt" => "llvm.sqrt.f64",
+                    "abs_f64" => "llvm.fabs.f64",
+                    "sin" => "llvm.sin.f64",
+                    "cos" => "llvm.cos.f64",
+                    _ => unreachable!(),
+                };
+                self.emit(&format!("{} = call double @{}(double {})", r, intrinsic, v.repr));
+                return Ok(LlValue::new(LlTy::Double, r));
+            }
+            "min_u64" | "max_u64" => {
+                let a = self.eval_required_arg(name, args, 0)?;
+                let a = self.coerce(a, &LlTy::Int { bits: 64, signed: false })?;
+                let b = self.eval_required_arg(name, args, 1)?;
+                let b = self.coerce(b, &LlTy::Int { bits: 64, signed: false })?;
+                let cmp = self.new_reg();
+                let pred = if name == "min_u64" { "ult" } else { "ugt" };
+                self.emit(&format!("{} = icmp {} i64 {}, {}", cmp, pred, a.repr, b.repr));
+                let r = self.new_reg();
+                self.emit(&format!(
+                    "{} = select i1 {}, i64 {}, i64 {}",
+                    r, cmp, a.repr, b.repr
+                ));
+                return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, r));
+            }
+            "str_len" => {
+                let v = self.eval_required_arg(name, args, 0)?;
+                if v.ty != LlTy::Ptr {
+                    return Err("LLVM backend: str_len expects a String".to_string());
+                }
+                self.m.need_strlen = true;
+                let r = self.new_reg();
+                self.emit(&format!("{} = call i64 @strlen(ptr {})", r, v.repr));
+                return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, r));
+            }
+            "str_eq" => {
+                let a = self.eval_required_arg(name, args, 0)?;
+                let b = self.eval_required_arg(name, args, 1)?;
+                if a.ty != LlTy::Ptr || b.ty != LlTy::Ptr {
+                    return Err("LLVM backend: str_eq expects Strings".to_string());
+                }
+                self.m.need_strcmp = true;
+                let cmp = self.new_reg();
+                self.emit(&format!("{} = call i32 @strcmp(ptr {}, ptr {})", cmp, a.repr, b.repr));
+                let r = self.new_reg();
+                self.emit(&format!("{} = icmp eq i32 {}, 0", r, cmp));
+                return Ok(LlValue::new(LlTy::I1, r));
+            }
+            "str_concat" => {
+                let a = self.eval_required_arg(name, args, 0)?;
+                let b = self.eval_required_arg(name, args, 1)?;
+                if a.ty != LlTy::Ptr || b.ty != LlTy::Ptr {
+                    return Err("LLVM backend: str_concat expects Strings".to_string());
+                }
+                self.m.need_strlen = true;
+                self.m.need_str_concat = true;
+                let la = self.new_reg();
+                self.emit(&format!("{} = call i64 @strlen(ptr {})", la, a.repr));
+                let lb = self.new_reg();
+                self.emit(&format!("{} = call i64 @strlen(ptr {})", lb, b.repr));
+                let total = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, {}", total, la, lb));
+                let alloc = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, 1", alloc, total));
+                let out = self.new_reg();
+                self.emit(&format!("{} = call ptr @malloc(i64 {})", out, alloc));
+                self.emit(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
+                    out, a.repr, la
+                ));
+                let off = self.new_reg();
+                self.emit(&format!("{} = getelementptr i8, ptr {}, i64 {}", off, out, la));
+                self.emit(&format!(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
+                    off, b.repr, lb
+                ));
+                let endp = self.new_reg();
+                self.emit(&format!("{} = getelementptr i8, ptr {}, i64 {}", endp, out, total));
+                self.emit(&format!("store i8 0, ptr {}", endp));
+                return Ok(LlValue::new(LlTy::Ptr, out));
+            }
+            "read_file" => {
+                let path = self.eval_required_arg(name, args, 0)?;
+                if path.ty != LlTy::Ptr {
+                    return Err("LLVM backend: read_file expects a String path".to_string());
+                }
+                self.m.need_file_io = true;
+                let mode = self.m.add_string_global(b"rb");
+                let empty = self.m.add_string_global(b"");
+                let res_ptr = self.new_reg();
+                self.allocas
+                    .push_str(&format!("  {} = alloca ptr\n", res_ptr));
+                let f = self.new_reg();
+                self.emit(&format!(
+                    "{} = call ptr @fopen(ptr {}, ptr {})",
+                    f, path.repr, mode
+                ));
+                let ok = self.new_reg();
+                self.emit(&format!("{} = icmp ne ptr {}, null", ok, f));
+                let read_l = self.new_label("readfile_ok");
+                let empty_l = self.new_label("readfile_empty");
+                let merge_l = self.new_label("readfile_merge");
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    ok, read_l, empty_l
+                ));
+                self.terminated = true;
+                self.emit_label(&empty_l);
+                self.terminated = false;
+                self.emit(&format!("store ptr {}, ptr {}", empty, res_ptr));
+                self.emit(&format!("br label %{}", merge_l));
+                self.emit_label(&read_l);
+                self.terminated = false;
+                let _ = self.emit(&format!("call i32 @fseek(ptr {}, i64 0, i32 2)", f));
+                let size = self.new_reg();
+                self.emit(&format!("{} = call i64 @ftell(ptr {})", size, f));
+                let _ = self.emit(&format!("call i32 @fseek(ptr {}, i64 0, i32 0)", f));
+                let alloc = self.new_reg();
+                self.emit(&format!("{} = add i64 {}, 1", alloc, size));
+                let buf = self.new_reg();
+                self.emit(&format!("{} = call ptr @malloc(i64 {})", buf, alloc));
+                let _ = self.emit(&format!(
+                    "call i64 @fread(ptr {}, i64 1, i64 {}, ptr {})",
+                    buf, size, f
+                ));
+                let endp = self.new_reg();
+                self.emit(&format!("{} = getelementptr i8, ptr {}, i64 {}", endp, buf, size));
+                self.emit(&format!("store i8 0, ptr {}", endp));
+                let _ = self.emit(&format!("call i32 @fclose(ptr {})", f));
+                self.emit(&format!("store ptr {}, ptr {}", buf, res_ptr));
+                self.emit(&format!("br label %{}", merge_l));
+                self.emit_label(&merge_l);
+                self.terminated = false;
+                let out = self.new_reg();
+                self.emit(&format!("{} = load ptr, ptr {}", out, res_ptr));
+                return Ok(LlValue::new(LlTy::Ptr, out));
+            }
+            "write_file" => {
+                let path = self.eval_required_arg(name, args, 0)?;
+                let content = self.eval_required_arg(name, args, 1)?;
+                if path.ty != LlTy::Ptr || content.ty != LlTy::Ptr {
+                    return Err("LLVM backend: write_file expects String arguments".to_string());
+                }
+                self.m.need_file_io = true;
+                self.m.need_strlen = true;
+                let mode = self.m.add_string_global(b"wb");
+                let len = self.new_reg();
+                self.emit(&format!("{} = call i64 @strlen(ptr {})", len, content.repr));
+                let f = self.new_reg();
+                self.emit(&format!(
+                    "{} = call ptr @fopen(ptr {}, ptr {})",
+                    f, path.repr, mode
+                ));
+                let ok = self.new_reg();
+                self.emit(&format!("{} = icmp ne ptr {}, null", ok, f));
+                let write_l = self.new_label("writefile_ok");
+                let fail_l = self.new_label("writefile_fail");
+                let merge_l = self.new_label("writefile_merge");
+                let res_ptr = self.new_reg();
+                self.allocas
+                    .push_str(&format!("  {} = alloca i64\n", res_ptr));
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    ok, write_l, fail_l
+                ));
+                self.terminated = true;
+                self.emit_label(&fail_l);
+                self.terminated = false;
+                self.emit(&format!("store i64 0, ptr {}", res_ptr));
+                self.emit(&format!("br label %{}", merge_l));
+                self.emit_label(&write_l);
+                self.terminated = false;
+                let _ = self.emit(&format!(
+                    "call i64 @fwrite(ptr {}, i64 1, i64 {}, ptr {})",
+                    content.repr, len, f
+                ));
+                let _ = self.emit(&format!("call i32 @fclose(ptr {})", f));
+                self.emit(&format!("store i64 1, ptr {}", res_ptr));
+                self.emit(&format!("br label %{}", merge_l));
+                self.emit_label(&merge_l);
+                self.terminated = false;
+                let out = self.new_reg();
+                self.emit(&format!("{} = load i64, ptr {}", out, res_ptr));
+                return Ok(LlValue::new(LlTy::Int { bits: 64, signed: false }, out));
+            }
+            "file_exists" => {
+                let path = self.eval_required_arg(name, args, 0)?;
+                if path.ty != LlTy::Ptr {
+                    return Err("LLVM backend: file_exists expects a String path".to_string());
+                }
+                self.m.need_file_io = true;
+                let rc = self.new_reg();
+                self.emit(&format!(
+                    "{} = call i32 @access(ptr {}, i32 0)",
+                    rc, path.repr
+                ));
+                let out = self.new_reg();
+                self.emit(&format!("{} = icmp eq i32 {}, 0", out, rc));
+                return Ok(LlValue::new(LlTy::I1, out));
+            }
             "now_ns" => {
                 self.m.need_clock = true;
                 let ts = self.new_reg();
@@ -2557,6 +3495,82 @@ impl<'a> FunctionBuilder<'a> {
             _ => {}
         }
 
+        // Generic function: monomorphize based on argument types.
+        if let Some(template) = self.m.generic_templates.get(name).cloned() {
+            if args.len() != template.params.len() {
+                return Err(format!(
+                    "LLVM backend: function `{}` expects {} args, got {}",
+                    name,
+                    template.params.len(),
+                    args.len()
+                ));
+            }
+            let mut arg_vals = Vec::new();
+            for arg in args {
+                arg_vals.push(self.eval_expr(arg)?);
+            }
+            let mut subst = HashMap::new();
+            for (p, v) in template.params.iter().zip(arg_vals.iter()) {
+                unify_generic_ir(
+                    &p.ty,
+                    &v.ty,
+                    &template.generic_params,
+                    &mut subst,
+                    &self.m.structs,
+                    &self.m.enums,
+                )?;
+            }
+            let param_tys = template
+                .params
+                .iter()
+                .map(|p| map_ir_type(&p.ty, &self.m.structs, &self.m.enums, &subst))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ret = map_ir_type(
+                &template.return_type,
+                &self.m.structs,
+                &self.m.enums,
+                &subst,
+            )?;
+            let symbol = format!(
+                "tetra_fn_{}__{}",
+                sanitize_name(&template.name),
+                mangle_ll_tys(&param_tys)
+            );
+            let sig = FnSig {
+                symbol: symbol.clone(),
+                params: param_tys,
+                ret,
+            };
+            if !self.m.generic_specs.contains_key(&symbol) {
+                self.m.generic_specs.insert(symbol, sig.clone());
+                self.m
+                    .pending_generics
+                    .push((template.clone(), sig.clone(), subst));
+            }
+            let mut arg_strs = Vec::new();
+            for (v, param_ty) in arg_vals.into_iter().zip(sig.params.iter()) {
+                let v = self.coerce(v, param_ty)?;
+                arg_strs.push(format!("{} {}", param_ty.llvm(), v.repr));
+            }
+            let r = self.new_reg();
+            if sig.ret == LlTy::Void {
+                self.emit(&format!(
+                    "call void @{}({})",
+                    sig.symbol,
+                    arg_strs.join(", ")
+                ));
+                Ok(LlValue::new(LlTy::Void, ""))
+            } else {
+                self.emit(&format!(
+                    "{} = call {} @{}({})",
+                    r,
+                    sig.ret.llvm(),
+                    sig.symbol,
+                    arg_strs.join(", ")
+                ));
+                Ok(LlValue::new(sig.ret, r))
+            }
+        } else {
         // User-defined function
         let sig = self
             .m
@@ -2596,6 +3610,49 @@ impl<'a> FunctionBuilder<'a> {
             ));
             Ok(LlValue::new(sig.ret, r))
         }
+        }
+    }
+
+    fn call_closure_value(
+        &mut self,
+        callee: &LlValue,
+        args: &[IrExpr],
+    ) -> Result<LlValue, String> {
+        let (params, ret) = match &callee.ty {
+            LlTy::Closure { params, ret } => (params.clone(), (**ret).clone()),
+            _ => return Err("LLVM backend: call target is not a closure".to_string()),
+        };
+        if args.len() != params.len() {
+            return Err(format!(
+                "LLVM backend: closure expects {} args, got {}",
+                params.len(),
+                args.len()
+            ));
+        }
+        let mut arg_strs = Vec::new();
+        for (arg, ty) in args.iter().zip(params.iter()) {
+            let v = self.eval_expr(arg)?;
+            let v = self.coerce(v, ty)?;
+            arg_strs.push(format!("{} {}", ty.llvm(), v.repr));
+        }
+        let r = self.new_reg();
+        if ret == LlTy::Void {
+            self.emit(&format!(
+                "call void {}({})",
+                callee.repr,
+                arg_strs.join(", ")
+            ));
+            Ok(LlValue::new(LlTy::Void, ""))
+        } else {
+            self.emit(&format!(
+                "{} = call {} {}({})",
+                r,
+                ret.llvm(),
+                callee.repr,
+                arg_strs.join(", ")
+            ));
+            Ok(LlValue::new(ret, r))
+        }
     }
 
     fn eval_required_arg(
@@ -2613,6 +3670,104 @@ impl<'a> FunctionBuilder<'a> {
             )),
         }
     }
+}
+
+fn unify_generic_ir(
+    ir_ty: &IrType,
+    ll_ty: &LlTy,
+    generic_params: &[String],
+    subst: &mut HashMap<String, LlTy>,
+    structs: &HashMap<String, LlTy>,
+    enums: &HashMap<String, LlTy>,
+) -> Result<(), String> {
+    match ir_ty {
+        IrType::Named(name) if generic_params.contains(name) => {
+            if let Some(existing) = subst.get(name) {
+                if existing == ll_ty {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "LLVM backend: conflicting type for generic parameter `{}`: {} vs {}",
+                        name,
+                        existing.llvm(),
+                        ll_ty.llvm()
+                    ))
+                }
+            } else {
+                subst.insert(name.clone(), ll_ty.clone());
+                Ok(())
+            }
+        }
+        IrType::Tuple(items) => match ll_ty {
+            LlTy::Struct { fields, .. } if fields.len() == items.len() => {
+                for (i, item) in items.iter().enumerate() {
+                    unify_generic_ir(item, &fields[i], generic_params, subst, structs, enums)?;
+                }
+                Ok(())
+            }
+            _ => Err(format!(
+                "LLVM backend: cannot unify generic tuple with {}",
+                ll_ty.llvm()
+            )),
+        },
+        IrType::Array { inner, len } => match ll_ty {
+            LlTy::Array { elem, len: llen } if len == llen => {
+                unify_generic_ir(inner, elem, generic_params, subst, structs, enums)
+            }
+            _ => Err(format!(
+                "LLVM backend: cannot unify generic array with {}",
+                ll_ty.llvm()
+            )),
+        },
+        IrType::Phase { inner, .. } => {
+            unify_generic_ir(inner, ll_ty, generic_params, subst, structs, enums)
+        }
+        IrType::Folded(inner) => match ll_ty {
+            LlTy::Struct { fields, .. } if fields.len() == 2 => {
+                unify_generic_ir(inner, &fields[0], generic_params, subst, structs, enums)
+            }
+            _ => Err(format!(
+                "LLVM backend: cannot unify folded type with {}",
+                ll_ty.llvm()
+            )),
+        },
+        other => {
+            let mapped = map_ir_type(other, structs, enums, subst)?;
+            if mapped == *ll_ty {
+                Ok(())
+            } else {
+                Err(format!(
+                    "LLVM backend: generic argument type mismatch: expected {}, got {}",
+                    mapped.llvm(),
+                    ll_ty.llvm()
+                ))
+            }
+        }
+    }
+}
+
+fn mangle_ll_tys(tys: &[LlTy]) -> String {
+    if tys.is_empty() {
+        return "void".to_string();
+    }
+    tys.iter()
+        .map(|t| match t {
+            LlTy::Void => "v".to_string(),
+            LlTy::I1 => "b".to_string(),
+            LlTy::Int { bits, signed } => {
+                format!("{}{}", if *signed { "i" } else { "u" }, bits)
+            }
+            LlTy::Double => "f64".to_string(),
+            LlTy::Float => "f32".to_string(),
+            LlTy::Ptr => "ptr".to_string(),
+            LlTy::Array { elem, len } => format!("a{}_{}", len, mangle_ll_tys(&[(*elem.clone())])),
+            LlTy::Struct { name: Some(n), .. } => format!("s_{}", sanitize_name(n)),
+            LlTy::Struct { fields, .. } => format!("t{}", fields.len()),
+            LlTy::Enum { name, .. } => format!("e_{}", sanitize_name(name)),
+            LlTy::Closure { .. } => "fn".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("_")
 }
 
 fn merge_ll_types(a: &LlTy, b: &LlTy) -> Result<LlTy, String> {
@@ -2727,10 +3882,14 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_return_clear_error() {
-        let mut parser = Parser::new("fn main_fn() { let x = foo.bar(); }");
+        let mut parser = Parser::new("fn main_fn() { let x = |a| a; }");
         let program = parser.parse_program().expect("parse failed");
         let ir = lower_program(&program);
         let err = emit_llvm(&ir).unwrap_err();
-        assert!(err.contains("not yet supported"), "unexpected error: {}", err);
+        assert!(
+            err.contains("explicit type annotations"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

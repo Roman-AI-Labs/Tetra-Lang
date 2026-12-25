@@ -1216,7 +1216,7 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                 }
                 E::Tuple(elems) | E::Array(elems) => elems.iter().all(|n| expr_is_leaf(&n.node, is_leaf_stmt)),
                 E::Block(b) => b.node.stmts.iter().all(|s| is_leaf_stmt(&s.node)),
-                E::Literal(_) | E::Ident(_) => true,
+                E::Literal(_) | E::Ident(_) | E::Path(_) => true,
                 E::Closure(_) | E::StructLiteral(_) | E::Match(_) => false,
             }
         }
@@ -1360,6 +1360,13 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
     /// Generate a function parameter.
     fn generate_param(&mut self, param: &Node<Param>) -> String {
         let mutability = if param.node.mutable { "mut " } else { "" };
+        if param.node.name.name == "self" {
+            return if param.node.mutable {
+                "&mut self".to_string()
+            } else {
+                "&self".to_string()
+            };
+        }
         let type_str = self.generate_type_expr(&param.node.typ.node);
         format!("{}{}: {}", mutability, param.node.name.name, type_str)
     }
@@ -1381,7 +1388,24 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                         .node
                         .constraints
                         .iter()
-                        .map(|c| c.node.trait_name.name.clone())
+                        .map(|c| match c.node.trait_name.name.as_str() {
+                            "Add" => format!("std::ops::Add<Output = {}>", name),
+                            "Sub" => format!("std::ops::Sub<Output = {}>", name),
+                            "Mul" => format!("std::ops::Mul<Output = {}>", name),
+                            "Div" => format!("std::ops::Div<Output = {}>", name),
+                            "Rem" => format!("std::ops::Rem<Output = {}>", name),
+                            "PartialEq" => "PartialEq".to_string(),
+                            "Eq" => "Eq".to_string(),
+                            "PartialOrd" => "PartialOrd".to_string(),
+                            "Ord" => "Ord".to_string(),
+                            "Display" => "std::fmt::Display".to_string(),
+                            "Debug" => "std::fmt::Debug".to_string(),
+                            "Clone" => "Clone".to_string(),
+                            "Copy" => "Copy".to_string(),
+                            "Send" => "Send".to_string(),
+                            "Sync" => "Sync".to_string(),
+                            other => other.to_string(),
+                        })
                         .collect();
                     format!("{}: {}", name, constraints.join(" + "))
                 }
@@ -2301,6 +2325,13 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
             Expr::Ident(ident) => {
                 self.write(&self.escape_rust_ident(&ident.name));
             }
+            Expr::Path(path) => {
+                let parts: Vec<String> = path
+                    .iter()
+                    .map(|p| self.escape_rust_ident(&p.name))
+                    .collect();
+                self.write(&parts.join("::"));
+            }
             Expr::FieldAccess(obj, field) => {
                 self.generate_expr(&obj.node);
                 self.write(&format!(".{}", field.name));
@@ -2624,6 +2655,22 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     }
                 }
                 self.write(" }");
+            }
+            Pattern::EnumVariant { enum_name, variant, fields } => {
+                if let Some(e) = enum_name {
+                    self.write(&format!("{}::", e.name));
+                }
+                self.write(&variant.name);
+                if !fields.is_empty() {
+                    self.write("(");
+                    for (i, p) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.generate_pattern(&p.node);
+                    }
+                    self.write(")");
+                }
             }
             Pattern::Or(patterns) => {
                 for (i, p) in patterns.iter().enumerate() {
@@ -2975,6 +3022,111 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                 }
                 "now_ns" => {
                     self.write("(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0))");
+                    return;
+                }
+                "sqrt" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(") as f64).sqrt()");
+                    return;
+                }
+                "abs_f64" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(") as f64).abs()");
+                    return;
+                }
+                "sin" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(") as f64).sin()");
+                    return;
+                }
+                "cos" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(") as f64).cos()");
+                    return;
+                }
+                "min_u64" | "max_u64" => {
+                    let func = if ident.name == "min_u64" { "min" } else { "max" };
+                    self.write(&format!("std::cmp::{}(", func));
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(" as u64, ");
+                    if let Some(b) = call.args.get(1) {
+                        self.generate_expr(&b.node);
+                    }
+                    self.write(" as u64)");
+                    return;
+                }
+                "str_len" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(").len() as u64)");
+                    return;
+                }
+                "str_eq" => {
+                    self.write("((");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(") == (");
+                    if let Some(b) = call.args.get(1) {
+                        self.generate_expr(&b.node);
+                    }
+                    self.write("))");
+                    return;
+                }
+                "str_concat" => {
+                    self.write("format!(\"{}{}\", ");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(", ");
+                    if let Some(b) = call.args.get(1) {
+                        self.generate_expr(&b.node);
+                    }
+                    self.write(")");
+                    return;
+                }
+                "read_file" => {
+                    self.write("std::fs::read_to_string(&(");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(")).unwrap_or_default()");
+                    return;
+                }
+                "write_file" => {
+                    self.write("(std::fs::write(&(");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write("), &(");
+                    if let Some(b) = call.args.get(1) {
+                        self.generate_expr(&b.node);
+                    }
+                    self.write(")).is_ok() as u64)");
+                    return;
+                }
+                "file_exists" => {
+                    self.write("(std::path::Path::new(&(");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(")).exists())");
                     return;
                 }
                 "args_get" => {
@@ -3364,7 +3516,9 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
             "where", "while", "yield",
         ];
 
-        if RUST_KEYWORDS.contains(&name) {
+        if matches!(name, "self" | "Self" | "super" | "crate") {
+            name.to_string()
+        } else if RUST_KEYWORDS.contains(&name) {
             format!("r#{}", name)
         } else {
             name.to_string()
@@ -3504,7 +3658,7 @@ mod tests {
         }
         "#;
         let output = generate_from_source(source);
-        assert!(output.contains("T: Display + Debug"));
+        assert!(output.contains("T: std::fmt::Display + std::fmt::Debug"));
     }
 
     // ─── Structs ───
@@ -4040,6 +4194,7 @@ mod tests {
 
         let closure = ClosureExpr {
             params: vec![id("x"), id("y")],
+            param_types: vec![None, None],
             body: Box::new(Node::new(
                 Expr::Binary(
                     BinOp::Add,

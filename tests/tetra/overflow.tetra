@@ -1,0 +1,11 @@
+// @expect-stdout: 0
+// @expect-stdout: 1
+// @expect-exit: 0
+fn main_fn() {
+    let max: u64 = 18446744073709551615;
+    let wrapped = max + 1;
+    emit_u64(wrapped);
+    let one: u64 = 1;
+    let under = one - 2;
+    if (under == 18446744073709551615) { emit_u64(1); }
+}

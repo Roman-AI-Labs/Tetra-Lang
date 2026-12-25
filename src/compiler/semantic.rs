@@ -241,7 +241,7 @@ impl Analyzer {
 
     fn expr(&mut self, expr: &Node<Expr>) {
         match &expr.node {
-            Expr::Literal(_) | Expr::Ident(_) | Expr::CurrentPhase => {}
+            Expr::Literal(_) | Expr::Ident(_) | Expr::Path(_) | Expr::CurrentPhase => {}
             Expr::FieldAccess(inner, _) | Expr::TupleFieldAccess(inner, _) => self.expr(inner),
             Expr::Index(inner, index) => {
                 self.expr(inner);

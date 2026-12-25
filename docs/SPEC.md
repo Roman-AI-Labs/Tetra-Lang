@@ -1,7 +1,7 @@
 # Tetra Language Specification (Draft)
 
-Status: implementation-aligned draft for the current compiler (commit `8eb5519`
-plus subsequent work). This document records the semantics enforced today and
+Status: implementation-aligned draft for the current compiler (updated after the
+endgame implementation increments). This document records the semantics enforced today and
 explicitly resolves ambiguities that were previously undocumented. Future
 features are marked **Not yet implemented** rather than specified as if they
 exist.
@@ -27,8 +27,8 @@ Top-level items:
 
 - `fn name(params) -> Type { ... }` (entry point is `fn main_fn()`).
 - `struct Name { field: Type, ... };` and `struct@Phase(n) Name { ... };`.
-- `enum Name { ... }`.
-- `impl Type { ... }`.
+- `enum Name { Variant, Variant(Type, ...), Variant { field: Type } }`.
+- `impl Type { fn ...; const ...; }` (and `impl Trait for Type`).
 - `const NAME: Type = expr;`.
 - `transition name@Phase(a)->@Phase(b)(params) -> Type { ... }`.
 - `module name;` / `import path::to::item;` / `use path::{...};`.
@@ -80,6 +80,47 @@ Evaluation order is left-to-right for operands/arguments. Integer arithmetic is
 the underlying backend's fixed-width arithmetic; overflow behavior is defined by
 the backend (Rust release wrapping behavior for benchmark builds; LLVM two's
 complement wrapping). This remains a target for explicit spec lock-down.
+
+## 4.1 Enums, Generics, Closures, and Methods
+
+### Enums
+
+- Declared with `enum Name { ... }`; variants may be unit (`Red`), tuple
+  (`Some(u64)`), or struct-like (`Rect { w: u64, h: u64 }`).
+- Constructed with paths: `Color::Red`, `Maybe::Some(42)`.
+- Matched with `Enum::Variant` patterns, including tuple payload bindings:
+  `match (m) { Maybe::Some(x) => x, Maybe::None => 0 }`.
+- Rust backend supports all variant forms; LLVM backend supports unit and tuple
+  variants whose payloads are scalar/bool/pointer types (struct-variant
+  construction/matching is not yet lowered in LLVM). Reference interpreter
+  supports enum construction and matching.
+
+### Generics
+
+- Functions may declare generic parameters (`fn identity<T>(x: T) -> T`) and
+  constraints (`fn add<T: Add>(a: T, b: T) -> T`).
+- Rust backend emits Rust generics, mapping common constraints (`Add`, `Sub`,
+  `Mul`, `Div`, `Rem`, `PartialEq`, `Eq`, `Ord`, `Display`, `Debug`, `Clone`,
+  `Copy`, `Send`, `Sync`) to their Rust trait paths.
+- LLVM backend performs call-site monomorphization from argument types for
+  supported generic functions.
+- Interpreter is type-erased and executes generic functions directly.
+- Generic arithmetic in Rust requires an appropriate constraint (e.g. `T: Add`).
+
+### Closures
+
+- Syntax: `|params| expr`, with optional parameter type annotations
+  (`|x: u64| x + 1`). Capturing closures are supported by the Rust backend and
+  reference interpreter.
+- LLVM backend supports non-capturing closures with explicit parameter type
+  annotations; untyped/capturing closures return an explicit LLVM diagnostic.
+
+### Methods
+
+- Methods are declared in `impl Type { fn name(self: Type, args...) -> R { ... } }`
+  and called as `value.name(args...)`.
+- `self` parameters are lowered to `&self`/`&mut self` receivers in Rust codegen.
+- Rust backend, LLVM backend, and reference interpreter support struct methods.
 
 ## 5. Phase System
 
@@ -178,6 +219,10 @@ Generic fold/unfold expressions:
 | `args_count()` | Number of user program arguments |
 | `args_get(i)` | `i`-th user argument as `String` |
 | `u64_to_f64(x)` | Convert unsigned integer to `f64` |
+| `sqrt(x)`, `abs_f64(x)`, `sin(x)`, `cos(x)` | Floating-point math |
+| `min_u64(a,b)`, `max_u64(a,b)` | Unsigned integer min/max |
+| `str_len(s)`, `str_eq(a,b)`, `str_concat(a,b)` | Basic string operations |
+| `read_file(path)`, `write_file(path, content)`, `file_exists(path)` | Basic file I/O |
 | `phase_get()` / `current_phase()` | Current phase id |
 | `phase_transition(to)` | Transition; returns previous phase |
 | `phase_write(slot, value)` | Phase-local store; returns current phase |
@@ -201,18 +246,23 @@ Generic fold/unfold expressions:
 
 ## 8. Known Limitations / Not Yet Implemented
 
-- Full module body parsing, `fn@Phase`, full `use` trees, references/slices/
-  generics are only partially implemented in the parser/front-end.
+- Module body parsing/loading and package-to-module import resolution are still
+  incomplete; `module name;`, `import`, and `use` parse, but cross-file module
+  loading/visibility is not implemented yet.
 - The complete memory/ownership model and undefined-behavior rules are not yet
-  finalized; values currently follow backend semantics (Rust-owned values in
-  Rust backend; stack/global values in the LLVM subset).
-- LLVM backend does not yet cover structs/enums/impls, arrays/slices, tuples,
-  match, closures, method calls, `for` loops, `MultiVector`, HTTP, string
-  formatting stdlib, or parallel superpose.
-- Parallel superpose/SIMD execution, custom native backend, package registry,
-  LSP, debugger integration, and self-hosting are planned but not implemented.
-- Conformance tests currently cover core functions/control flow/phase ops/
-  fold/unfold/superpose and CLI diagnostics; the suite will grow with the spec.
+  finalized; values follow backend semantics (Rust-owned values in Rust backend;
+  stack/global values in LLVM subset).
+- LLVM backend does not yet cover untyped/capturing closures, complex nested
+  match patterns, enum struct-variant patterns, `MultiVector`, HTTP builtins,
+  full string formatting stdlib, or parallel superpose.
+- Parallel superpose/SIMD execution, custom native backend, remote package
+  registry, debugger integration, and self-hosting are planned but not
+  implemented.
+- Structured error handling (`Result`/`Option`/`?`), heap collections, and
+  directory/process APIs are not yet language features.
+- Conformance tests cover core functions/control flow/phase ops/fold/unfold/
+  superpose/enums/generics/closures/methods/arrays/tuples/structs/match/file I/O
+  plus CLI validation and backend parity.
 
 ## 9. Conformance Tests
 

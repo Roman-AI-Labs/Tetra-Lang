@@ -1,0 +1,13 @@
+// @expect-stdout: 1
+// @expect-stdout: 2
+// @expect-stdout: hello file
+// @expect-stdout: 10
+// @expect-exit: 0
+fn main_fn() {
+    let path = "/tmp/tetra_stdlib_io_test.txt";
+    if (write_file(path, "hello file") == 1) { emit_u64(1); }
+    if (file_exists(path)) { emit_u64(2); }
+    let s = read_file(path);
+    emit_line(s);
+    if (str_len(s) == 10) { emit_u64(10); }
+}

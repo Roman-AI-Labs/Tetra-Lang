@@ -1,0 +1,13 @@
+// @expect-stdout: 42
+// @expect-stdout: 1
+// @expect-exit: 0
+enum Color { Red, Green, Blue }
+enum Maybe { None, Some(u64) }
+fn main_fn() {
+    let c = Color::Red;
+    let m = Maybe::Some(42);
+    let v = match (m) { Maybe::Some(x) => x, Maybe::None => 0 };
+    emit_u64(v);
+    let w = match (c) { Color::Red => 1, Color::Green => 2, Color::Blue => 3 };
+    emit_u64(w);
+}

@@ -46,11 +46,15 @@ USAGE:
                                        Run static lint rules
     Tetra new <name>                   Create a new Tetra project
     Tetra init [name]                  Initialize a project in the current directory
+    Tetra add <pkg> --path DIR         Add a local path dependency
+    Tetra remove <pkg>                 Remove a dependency
+    Tetra update                       Resolve dependencies and write Tetra.lock
     Tetra test [path...]               Run Tetra test programs
     Tetra fmt <file.tetra...> [--check] Format Tetra source files
     Tetra bench [args...]              Run the benchmark suite
     Tetra ir <file.tetra>              Print the lowered Tetra IR
     Tetra llvm <file.tetra>            Print experimental LLVM IR
+    Tetra lsp                          Run the Language Server Protocol server
     Tetra --version                    Print version
     Tetra --help                       Show this help
 
@@ -98,11 +102,15 @@ pub fn run(args: Vec<OsString>) -> i32 {
         "lint" => cmd_lint(&args[1..]),
         "new" => cmd_new(&args[1..]),
         "init" => cmd_init(&args[1..]),
+        "add" => cmd_add(&args[1..]),
+        "remove" | "rm" => cmd_remove(&args[1..]),
+        "update" => cmd_update(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "fmt" | "format" => cmd_fmt(&args[1..]),
         "bench" | "benchmark" => cmd_bench(&args[1..]),
         "ir" => cmd_ir(&args[1..]),
         "llvm" => cmd_llvm(&args[1..]),
+        "lsp" => crate::lsp::run_lsp(),
         other if other == "--backend" || other.starts_with("--backend=") => cmd_run(&args),
         other if other.starts_with('-') => {
             eprintln!("error: unknown option '{}'", other);
@@ -120,11 +128,54 @@ pub fn run(args: Vec<OsString>) -> i32 {
 // Command implementations
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq)]
+struct Dependency {
+    name: String,
+    version: Option<String>,
+    path: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ProjectManifest {
     name: String,
     version: String,
     entry: PathBuf,
+    dependencies: Vec<Dependency>,
+}
+
+fn unquote_toml(value: &str) -> String {
+    value.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+fn parse_inline_dependency(name: &str, value: &str) -> Dependency {
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut path = None;
+        let mut version = None;
+        for part in inner.split(',') {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim();
+                let v = unquote_toml(v);
+                match k {
+                    "path" => path = Some(v),
+                    "version" => version = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        Dependency {
+            name: name.to_string(),
+            version,
+            path,
+        }
+    } else {
+        Dependency {
+            name: name.to_string(),
+            version: Some(unquote_toml(trimmed)),
+            path: None,
+        }
+    }
 }
 
 fn parse_manifest_str(text: &str) -> Result<ProjectManifest, String> {
@@ -132,6 +183,18 @@ fn parse_manifest_str(text: &str) -> Result<ProjectManifest, String> {
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
     let mut entry: Option<String> = None;
+    let mut dependencies: Vec<Dependency> = Vec::new();
+    let mut table_dep: Option<Dependency> = None;
+
+    let flush_table_dep = |deps: &mut Vec<Dependency>, dep: &mut Option<Dependency>| {
+        if let Some(d) = dep.take() {
+            if let Some(existing) = deps.iter_mut().find(|e| e.name == d.name) {
+                *existing = d;
+            } else {
+                deps.push(d);
+            }
+        }
+    };
 
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -139,26 +202,45 @@ fn parse_manifest_str(text: &str) -> Result<ProjectManifest, String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
+            flush_table_dep(&mut dependencies, &mut table_dep);
             section = line[1..line.len() - 1].trim().to_string();
+            if let Some(dep_name) = section.strip_prefix("dependencies.") {
+                table_dep = Some(Dependency {
+                    name: dep_name.trim().to_string(),
+                    version: None,
+                    path: None,
+                });
+            }
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
             if section == "package" || section.is_empty() {
-                let key = key.trim();
-                let value = value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_string();
+                let value = unquote_toml(value);
                 match key {
                     "name" => name = Some(value),
                     "version" => version = Some(value),
                     "entry" => entry = Some(value),
                     _ => {}
                 }
+            } else if section == "dependencies" {
+                let dep = parse_inline_dependency(key, value);
+                if let Some(existing) = dependencies.iter_mut().find(|e| e.name == dep.name) {
+                    *existing = dep;
+                } else {
+                    dependencies.push(dep);
+                }
+            } else if let Some(dep) = table_dep.as_mut() {
+                match key {
+                    "path" => dep.path = Some(unquote_toml(value)),
+                    "version" => dep.version = Some(unquote_toml(value)),
+                    _ => {}
+                }
             }
         }
     }
+    flush_table_dep(&mut dependencies, &mut table_dep);
 
     let name = name
         .filter(|n| !n.trim().is_empty())
@@ -177,6 +259,7 @@ fn parse_manifest_str(text: &str) -> Result<ProjectManifest, String> {
         name,
         version,
         entry: entry_path,
+        dependencies,
     })
 }
 
@@ -227,6 +310,308 @@ fn write_project_files(dir: &Path, name: &str) -> Result<(), String> {
         let _ = fs::write(&gitignore_path, "/target/\n");
     }
     Ok(())
+}
+
+fn manifest_dependency_line(dep: &Dependency) -> String {
+    if let Some(path) = &dep.path {
+        format!("{} = {{ path = \"{}\" }}", dep.name, path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!(
+            "{} = \"{}\"",
+            dep.name,
+            dep.version.clone().unwrap_or_else(|| "*".to_string())
+        )
+    }
+}
+
+fn update_manifest_dependencies(
+    manifest_path: &Path,
+    add: Option<Dependency>,
+    remove_name: Option<&str>,
+) -> Result<(), String> {
+    let text = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("could not read '{}': {}", manifest_path.display(), e))?;
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    // Locate [dependencies] section.
+    let mut dep_start = None;
+    let mut dep_end = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "[dependencies]" {
+            dep_start = Some(i);
+        } else if dep_start.is_some() && t.starts_with('[') && t.ends_with(']') {
+            dep_end = i;
+            break;
+        }
+    }
+    if let Some(name) = remove_name {
+        if let Some(start) = dep_start {
+            let before = lines.len();
+            lines = lines
+                .into_iter()
+                .enumerate()
+                .filter(|(i, l)| {
+                    if *i > start && *i < dep_end {
+                        let key = l.split('=').next().unwrap_or("").trim();
+                        key != name
+                    } else {
+                        true
+                    }
+                })
+                .map(|(_, l)| l)
+                .collect();
+            if lines.len() == before {
+                return Err(format!("dependency `{}` not found in {}", name, manifest_path.display()));
+            }
+        } else {
+            return Err(format!("dependency `{}` not found", name));
+        }
+    }
+    if let Some(dep) = add {
+        let line = manifest_dependency_line(&dep);
+        if let Some(start) = dep_start {
+            // Replace existing entry if present, else insert at end of section.
+            let mut replaced = false;
+            for l in lines.iter_mut().take(dep_end).skip(start + 1) {
+                let key = l.split('=').next().unwrap_or("").trim();
+                if key == dep.name {
+                    *l = line.clone();
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                lines.insert(dep_end, line);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+                lines.push(String::new());
+            }
+            lines.push("[dependencies]".to_string());
+            lines.push(line);
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    fs::write(manifest_path, out)
+        .map_err(|e| format!("could not write '{}': {}", manifest_path.display(), e))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn dependency_checksum(dep_dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let manifest = dep_dir.join("Tetra.toml");
+    let manifest_text = fs::read_to_string(&manifest)
+        .map_err(|e| format!("could not read '{}': {}", manifest.display(), e))?;
+    hasher.update(manifest_text.as_bytes());
+    let mut files = Vec::new();
+    collect_tetra_files(dep_dir, &mut files);
+    files.sort();
+    for f in files {
+        let rel = f.strip_prefix(dep_dir).unwrap_or(&f);
+        hasher.update(rel.to_string_lossy().as_bytes());
+        if let Ok(content) = fs::read(&f) {
+            hasher.update(&content);
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn write_lockfile(project_dir: &Path) -> Result<PathBuf, String> {
+    let manifest_path = project_dir.join("Tetra.toml");
+    let manifest = parse_manifest_file(&manifest_path)?;
+    let mut out = String::new();
+    out.push_str("# Auto-generated by Tetra; do not edit.\n");
+    out.push_str("lock_version = 1\n\n");
+    out.push_str("[[package]]\n");
+    out.push_str(&format!("name = \"{}\"\n", manifest.name));
+    out.push_str(&format!("version = \"{}\"\n", manifest.version));
+    out.push_str(&format!("entry = \"{}\"\n", manifest.entry.display()));
+    for dep in &manifest.dependencies {
+        let (source, version, checksum) = if let Some(path) = &dep.path {
+            let dep_dir = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                project_dir.join(path)
+            };
+            let dep_dir = fs::canonicalize(&dep_dir).map_err(|e| {
+                format!("could not resolve dependency `{}` path '{}': {}", dep.name, path, e)
+            })?;
+            let dep_manifest = parse_manifest_file(&dep_dir.join("Tetra.toml"))?;
+            (
+                format!("path+{}", path),
+                dep_manifest.version,
+                dependency_checksum(&dep_dir)?,
+            )
+        } else {
+            (
+                "registry+unresolved".to_string(),
+                dep.version.clone().unwrap_or_else(|| "*".to_string()),
+                "unresolved".to_string(),
+            )
+        };
+        out.push_str("\n[[dependency]]\n");
+        out.push_str(&format!("name = \"{}\"\n", dep.name));
+        out.push_str(&format!("version = \"{}\"\n", version));
+        out.push_str(&format!("source = \"{}\"\n", source));
+        out.push_str(&format!("checksum = \"{}\"\n", checksum));
+    }
+    let lock_path = project_dir.join("Tetra.lock");
+    fs::write(&lock_path, out)
+        .map_err(|e| format!("could not write '{}': {}", lock_path.display(), e))?;
+    Ok(lock_path)
+}
+
+fn cmd_add(args: &[OsString]) -> i32 {
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy().to_string();
+        if arg == "--path" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("error: --path requires a directory");
+                return 2;
+            }
+            path = Some(args[i].to_string_lossy().to_string());
+        } else if let Some(rest) = arg.strip_prefix("--path=") {
+            path = Some(rest.to_string());
+        } else if arg == "--version" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("error: --version requires a version");
+                return 2;
+            }
+            version = Some(args[i].to_string_lossy().to_string());
+        } else if let Some(rest) = arg.strip_prefix("--version=") {
+            version = Some(rest.to_string());
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option '{}'", arg);
+            return 2;
+        } else if name.is_none() {
+            name = Some(arg);
+        } else {
+            eprintln!("error: unexpected argument '{}'", arg);
+            return 2;
+        }
+        i += 1;
+    }
+    let name = match name {
+        Some(n) => n,
+        None => {
+            eprintln!("error: usage: Tetra add <package> --path DIR [--version VER]");
+            return 2;
+        }
+    };
+    let project = match find_project_manifest() {
+        Ok(Some((manifest_path, dir, _))) => (manifest_path, dir),
+        Ok(None) => {
+            eprintln!("error: no Tetra.toml found in current directory or ancestors");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    if path.is_none() {
+        eprintln!("error: only local path dependencies are supported in this release; pass --path DIR");
+        return 2;
+    }
+    if let Some(p) = &path {
+        let dep_dir = if Path::new(p).is_absolute() {
+            PathBuf::from(p)
+        } else {
+            project.1.join(p)
+        };
+        if !dep_dir.join("Tetra.toml").is_file() {
+            eprintln!("error: dependency path '{}' does not contain Tetra.toml", dep_dir.display());
+            return 2;
+        }
+    }
+    let dep = Dependency {
+        name: name.clone(),
+        version,
+        path,
+    };
+    if let Err(e) = update_manifest_dependencies(&project.0, Some(dep), None) {
+        eprintln!("error: {}", e);
+        return 2;
+    }
+    if let Err(e) = write_lockfile(&project.1) {
+        eprintln!("error: {}", e);
+        return 2;
+    }
+    println!("Added dependency '{}'", name);
+    0
+}
+
+fn cmd_remove(args: &[OsString]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("error: usage: Tetra remove <package>");
+        return 2;
+    }
+    let name = args[0].to_string_lossy().to_string();
+    let project = match find_project_manifest() {
+        Ok(Some((manifest_path, dir, _))) => (manifest_path, dir),
+        Ok(None) => {
+            eprintln!("error: no Tetra.toml found in current directory or ancestors");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    if let Err(e) = update_manifest_dependencies(&project.0, None, Some(&name)) {
+        eprintln!("error: {}", e);
+        return 2;
+    }
+    if let Err(e) = write_lockfile(&project.1) {
+        eprintln!("error: {}", e);
+        return 2;
+    }
+    println!("Removed dependency '{}'", name);
+    0
+}
+
+fn cmd_update(args: &[OsString]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("error: usage: Tetra update");
+        return 2;
+    }
+    let project = match find_project_manifest() {
+        Ok(Some((_, dir, _))) => dir,
+        Ok(None) => {
+            eprintln!("error: no Tetra.toml found in current directory or ancestors");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    match write_lockfile(&project) {
+        Ok(path) => {
+            println!("Wrote {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
 }
 
 fn cmd_new(args: &[OsString]) -> i32 {
@@ -562,6 +947,14 @@ fn cmd_build(args: &[OsString]) -> i32 {
             return 1;
         }
     };
+
+    // Reproducible local builds: refresh Tetra.lock when building in a project.
+    if let Ok(Some((_, project_dir, _))) = find_project_manifest() {
+        if let Err(e) = write_lockfile(&project_dir) {
+            eprintln!("error: could not resolve project dependencies: {}", e);
+            return 1;
+        }
+    }
 
     let output_path = match output_arg {
         Some(out) => out,
@@ -1024,6 +1417,8 @@ fn compile_rust(rs_path: &Path, bin_path: &Path) -> Result<(), String> {
         .arg("-O")
         .arg("-A")
         .arg("warnings")
+        .arg("-A")
+        .arg("arithmetic_overflow")
         .arg("--crate-name")
         .arg("tetra_program")
         .arg(rs_path)
@@ -1350,30 +1745,109 @@ fn parse_expected_stdout(source: &str) -> Vec<String> {
     expected
 }
 
-fn format_source(source: &str) -> String {
+pub(crate) fn format_source(source: &str) -> String {
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = normalized
         .split('\n')
         .map(|line| line.trim_end_matches([' ', '\t']).to_string())
         .collect();
-    // Remove trailing empty entries from final newline handling, then re-add one.
     while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
-    // Collapse runs of 3+ blank lines to a single blank line.
-    let mut out_lines = Vec::new();
+
+    // Collapse runs of blank lines to a single blank line and re-indent lines
+    // using brace depth while ignoring braces in strings/comments.
+    let mut out_lines: Vec<String> = Vec::new();
     let mut blank_run = 0usize;
+    let mut depth: usize = 0;
+    let mut in_block_comment = false;
+
     for line in lines {
         if line.is_empty() {
             blank_run += 1;
             if blank_run <= 1 {
-                out_lines.push(line);
+                out_lines.push(String::new());
             }
+            continue;
+        }
+        blank_run = 0;
+        let trimmed = line.trim_start();
+        let mut scan = trimmed.chars().peekable();
+        let mut opens = 0usize;
+        let mut closes = 0usize;
+        let mut in_string = false;
+        let mut in_char = false;
+        let mut escape = false;
+        let mut prev = '\0';
+        while let Some(c) = scan.next() {
+            if in_block_comment {
+                if prev == '*' && c == '/' {
+                    in_block_comment = false;
+                }
+                prev = c;
+                continue;
+            }
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                prev = c;
+                continue;
+            }
+            if in_char {
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == '\'' {
+                    in_char = false;
+                }
+                prev = c;
+                continue;
+            }
+            if prev == '/' && c == '/' {
+                break; // line comment
+            }
+            if prev == '/' && c == '*' {
+                in_block_comment = true;
+                prev = c;
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '\'' => in_char = true,
+                '{' => opens += 1,
+                '}' => closes += 1,
+                _ => {}
+            }
+            prev = c;
+        }
+        let starts_with_close = trimmed.starts_with('}');
+        let indent_level = if starts_with_close {
+            depth.saturating_sub(1)
         } else {
-            blank_run = 0;
-            out_lines.push(line);
+            depth
+        };
+        let is_comment_only = trimmed.starts_with("//") || trimmed.starts_with("/*") || in_block_comment;
+        let content = if is_comment_only {
+            trimmed.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let formatted = format!("{}{}", "    ".repeat(indent_level), content);
+        out_lines.push(formatted);
+
+        if opens >= closes {
+            depth += opens - closes;
+        } else {
+            depth = depth.saturating_sub(closes - opens);
         }
     }
+
     let mut out = out_lines.join("\n");
     out.push('\n');
     out
@@ -1406,6 +1880,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_indents_blocks_and_preserves_strings() {
+        let src = "fn main_fn() {\nlet x = \"a { b }\";\nif (x == x) {\nemit_line(x);\n}\n}\n";
+        let out = format_source(src);
+        assert_eq!(
+            out,
+            "fn main_fn() {\n    let x = \"a { b }\";\n    if (x == x) {\n        emit_line(x);\n    }\n}\n"
+        );
+        assert_eq!(format_source(&out), out);
+    }
+
+    #[test]
     fn format_normalizes_trailing_whitespace_and_newline() {
         let src = "fn main_fn() {   \r\n    return;  \r\n}\r\n\r\n\r\n\r\n";
         let out = format_source(src);
@@ -1421,6 +1906,18 @@ mod tests {
         assert_eq!(m.name, "demo");
         assert_eq!(m.version, "1.2.3");
         assert_eq!(m.entry, PathBuf::from("src/main.tetra"));
+    }
+
+    #[test]
+    fn parses_manifest_dependencies() {
+        let m = parse_manifest_str(
+            "[package]\nname = \"app\"\n[dependencies]\nlib = { path = \"../lib\" }\nserde = \"1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.dependencies.len(), 2);
+        assert_eq!(m.dependencies[0].name, "lib");
+        assert_eq!(m.dependencies[0].path.as_deref(), Some("../lib"));
+        assert_eq!(m.dependencies[1].version.as_deref(), Some("1.0"));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+// @expect-stdout: 7
+// @expect-stdout: 70
+// @expect-exit: 0
+struct Point { x: u64, y: u64 };
+impl Point {
+    fn sum(self: Point) -> u64 { return self.x + self.y; }
+    fn scale_add(self: Point, k: u64) -> u64 { return (self.x + self.y) * k; }
+}
+fn main_fn() {
+    let p = Point { x: 3, y: 4 };
+    emit_u64(p.sum());
+    emit_u64(p.scale_add(10));
+}

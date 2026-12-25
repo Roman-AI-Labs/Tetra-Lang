@@ -29,6 +29,17 @@ pub struct TypeChecker {
     pub continue_on_error: bool,
     /// Struct name -> field types, for field-access type checking.
     pub struct_fields: HashMap<String, Vec<(String, Type)>>,
+    /// Enum name -> variant definitions.
+    pub enum_variants: HashMap<String, Vec<(String, EnumVariantShape)>>,
+    /// Type name -> method name -> (params, return type)
+    pub impl_methods: HashMap<String, HashMap<String, (Vec<Type>, Option<Type>)>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariantShape {
+    Unit,
+    Tuple(Vec<Type>),
+    Struct(Vec<(String, Type)>),
 }
 
 impl TypeChecker {
@@ -42,6 +53,8 @@ impl TypeChecker {
             current_span: None,
             continue_on_error: true,
             struct_fields: HashMap::new(),
+            enum_variants: HashMap::new(),
+            impl_methods: HashMap::new(),
         }
     }
 
@@ -92,6 +105,16 @@ impl TypeChecker {
     fn collect_item(&mut self, item: &Item) {
         match item {
             Item::Fn(fn_decl) => {
+                for gp in &fn_decl.generic_params {
+                    let constraints: Vec<TypeBound> = gp
+                        .node
+                        .constraints
+                        .iter()
+                        .map(|c| TypeBound::new(c.node.trait_name.name.clone()))
+                        .collect();
+                    let ty = Type::GenericParam(gp.node.name.name.clone(), constraints);
+                    self.env.insert_generic(gp.node.name.name.clone(), ty);
+                }
                 let param_types: Vec<Type> = fn_decl
                     .params
                     .iter()
@@ -107,6 +130,9 @@ impl TypeChecker {
                     return_type,
                     None, // phase will be inferred from body
                 );
+                for gp in &fn_decl.generic_params {
+                    self.env.remove_generic(&gp.node.name.name);
+                }
             }
             Item::Struct(struct_decl) => {
                 let ty = Type::Named(struct_decl.name.name.clone());
@@ -123,9 +149,57 @@ impl TypeChecker {
                     .collect();
                 self.struct_fields.insert(struct_decl.name.name.clone(), fields);
             }
+            Item::Impl(impl_decl) => {
+                let type_name = impl_decl.type_name.name.clone();
+                for entry in &impl_decl.items {
+                    if let ImplItem::Fn(fn_decl) = &entry.node {
+                        let param_types: Vec<Type> = fn_decl
+                            .params
+                            .iter()
+                            .map(|p| self.ast_type_to_type(&p.node.typ.node))
+                            .collect();
+                        let return_type = fn_decl
+                            .return_type
+                            .as_ref()
+                            .map(|rt| self.ast_type_to_type(&rt.node));
+                        self.impl_methods
+                            .entry(type_name.clone())
+                            .or_default()
+                            .insert(fn_decl.name.name.clone(), (param_types, return_type));
+                    }
+                }
+            }
             Item::Enum(enum_decl) => {
                 let ty = Type::Named(enum_decl.name.name.clone());
                 self.env.insert_type(enum_decl.name.name.clone(), ty);
+                let variants = enum_decl
+                    .variants
+                    .iter()
+                    .map(|v| match &v.node {
+                        EnumVariant::Simple(id) => (id.name.clone(), EnumVariantShape::Unit),
+                        EnumVariant::Tuple(id, tys) => (
+                            id.name.clone(),
+                            EnumVariantShape::Tuple(
+                                tys.iter().map(|t| self.ast_type_to_type(&t.node)).collect(),
+                            ),
+                        ),
+                        EnumVariant::Struct(id, fields) => (
+                            id.name.clone(),
+                            EnumVariantShape::Struct(
+                                fields
+                                    .iter()
+                                    .map(|f| {
+                                        (
+                                            f.node.name.name.clone(),
+                                            self.ast_type_to_type(&f.node.typ.node),
+                                        )
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    })
+                    .collect();
+                self.enum_variants.insert(enum_decl.name.name.clone(), variants);
             }
             Item::Const(_const_decl) => {
                 // Will be type-checked in the second pass
@@ -503,6 +577,7 @@ impl TypeChecker {
 
             // Names
             Expr::Ident(ident) => self.check_ident_expr(ident),
+            Expr::Path(path) => self.check_path_expr(path),
 
             // Operators
             Expr::Unary(op, operand) => self.check_unary_expr(op, operand),
@@ -588,7 +663,9 @@ impl TypeChecker {
 
         match op {
             UnOp::Neg => {
-                if !operand_type.is_numeric() {
+                if !operand_type.is_numeric()
+                    && !matches!(operand_type, Type::GenericParam(..) | Type::Unknown)
+                {
                     self.report(TypeError::IncompatibleUnaryOp {
                         op: "-".to_string(),
                         operand: operand_type.name(),
@@ -611,7 +688,9 @@ impl TypeChecker {
         match op {
             // Arithmetic operators
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if !left_type.is_numeric() || !right_type.is_numeric() {
+                let generic = matches!(left_type, Type::GenericParam(..) | Type::Unknown)
+                    || matches!(right_type, Type::GenericParam(..) | Type::Unknown);
+                if !generic && (!left_type.is_numeric() || !right_type.is_numeric()) {
                     self.report(TypeError::IncompatibleBinaryOp {
                         op: format!("{:?}", op),
                         left: left_type.name(),
@@ -638,7 +717,9 @@ impl TypeChecker {
                 right_type.clone()
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if !left_type.is_numeric() || !right_type.is_numeric() {
+                let generic = matches!(left_type, Type::GenericParam(..) | Type::Unknown)
+                    || matches!(right_type, Type::GenericParam(..) | Type::Unknown);
+                if !generic && (!left_type.is_numeric() || !right_type.is_numeric()) {
                     self.report(TypeError::IncompatibleBinaryOp {
                         op: format!("{:?}", op),
                         left: left_type.name(),
@@ -745,6 +826,30 @@ impl TypeChecker {
                     }
                 }
             }
+            Pattern::EnumVariant { enum_name, variant, fields } => {
+                let ename = enum_name.as_ref().map(|i| i.name.clone()).or_else(|| {
+                    if let Type::Named(n) = ty { Some(n.clone()) } else { None }
+                });
+                if let Some(ename) = ename {
+                    if let Some(variants) = self.enum_variants.get(&ename).cloned() {
+                        if let Some((_, shape)) = variants.iter().find(|(n, _)| n == &variant.name) {
+                            match shape {
+                                EnumVariantShape::Tuple(types) => {
+                                    for (pat, ty) in fields.iter().zip(types.iter()) {
+                                        self.bind_pattern(&pat.node, ty);
+                                    }
+                                }
+                                EnumVariantShape::Struct(sfields) => {
+                                    for (pat, (_, ty)) in fields.iter().zip(sfields.iter()) {
+                                        self.bind_pattern(&pat.node, ty);
+                                    }
+                                }
+                                EnumVariantShape::Unit => {}
+                            }
+                        }
+                    }
+                }
+            }
             Pattern::Array(_) | Pattern::Or(_) => {
                 // Simplified: don't bind anything for arrays and or-patterns
             }
@@ -780,13 +885,19 @@ impl TypeChecker {
     fn check_closure_expr(&mut self, closure: &ClosureExpr) -> Type {
         self.env.enter_scope();
 
-        // Closures use inferred param types for now
         let param_types: Vec<Type> = closure
             .params
             .iter()
-            .map(|p| {
-                self.env.insert_variable(p.name.clone(), Type::Unknown, None);
-                Type::Unknown
+            .enumerate()
+            .map(|(i, p)| {
+                let ty = closure
+                    .param_types
+                    .get(i)
+                    .and_then(|t| t.as_ref())
+                    .map(|t| self.ast_type_to_type(&t.node))
+                    .unwrap_or(Type::Unknown);
+                self.env.insert_variable(p.name.clone(), ty.clone(), None);
+                ty
             })
             .collect();
 
@@ -861,6 +972,46 @@ impl TypeChecker {
         }
     }
 
+    fn check_path_expr(&mut self, path: &[Ident]) -> Type {
+        if path.len() == 2 {
+            let enum_name = &path[0].name;
+            let variant_name = &path[1].name;
+            if let Some(variants) = self.enum_variants.get(enum_name) {
+                if let Some((_, shape)) = variants.iter().find(|(n, _)| n == variant_name) {
+                    match shape {
+                        EnumVariantShape::Unit => return Type::Named(enum_name.clone()),
+                        _ => {
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "enum variant `{}::{}` requires constructor arguments",
+                                    enum_name, variant_name
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    self.report(TypeError::UndefinedType {
+                        name: format!("{}::{}", enum_name, variant_name),
+                    });
+                }
+            } else {
+                self.report(TypeError::UndefinedType {
+                    name: enum_name.clone(),
+                });
+            }
+        } else if path.len() == 1 {
+            return self.check_ident_expr(&path[0]);
+        } else {
+            self.report(TypeError::Other {
+                message: format!(
+                    "unsupported path `{}`",
+                    path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("::")
+                ),
+            });
+        }
+        Type::Error
+    }
+
     /// Check a function call expression.
     fn check_call_expr(&mut self, call: &CallExpr) -> Type {
         // MultiVector geometric-algebra built-ins: handled directly (they are the
@@ -870,6 +1021,68 @@ impl TypeChecker {
         // - mv_reverse(a) -> MultiVector
         // - mv_mix_key(mv, key) -> MultiVector
         // - mv_project_scalar / mv_scalar / mv_g0(a) -> f64 (observable scalar)
+        if let Expr::Path(path) = &call.function.node {
+            if path.len() == 2 {
+                let enum_name = path[0].name.clone();
+                let variant_name = path[1].name.clone();
+                if let Some(variants) = self.enum_variants.get(&enum_name).cloned() {
+                    if let Some((_, shape)) = variants.iter().find(|(n, _)| n == &variant_name) {
+                        match shape {
+                            EnumVariantShape::Tuple(expected) => {
+                                if call.args.len() != expected.len() {
+                                    self.report(TypeError::ArgumentCountMismatch {
+                                        function: format!("{}::{}", enum_name, variant_name),
+                                        expected: expected.len(),
+                                        actual: call.args.len(),
+                                    });
+                                }
+                                for (i, (arg, expected_ty)) in
+                                    call.args.iter().zip(expected.iter()).enumerate()
+                                {
+                                    let arg_ty = self.check_expr(&arg.node);
+                                    if !types_compatible(&arg_ty, expected_ty) {
+                                        self.report(TypeError::ArgumentTypeMismatch {
+                                            function: format!("{}::{}", enum_name, variant_name),
+                                            position: i,
+                                            expected: expected_ty.name(),
+                                            actual: arg_ty.name(),
+                                        });
+                                    }
+                                }
+                                return Type::Named(enum_name);
+                            }
+                            EnumVariantShape::Struct(fields) => {
+                                if call.args.len() != fields.len() {
+                                    self.report(TypeError::ArgumentCountMismatch {
+                                        function: format!("{}::{}", enum_name, variant_name),
+                                        expected: fields.len(),
+                                        actual: call.args.len(),
+                                    });
+                                }
+                                for arg in &call.args {
+                                    let _ = self.check_expr(&arg.node);
+                                }
+                                return Type::Named(enum_name);
+                            }
+                            EnumVariantShape::Unit => {
+                                self.report(TypeError::ArgumentCountMismatch {
+                                    function: format!("{}::{}", enum_name, variant_name),
+                                    expected: 0,
+                                    actual: call.args.len(),
+                                });
+                                return Type::Named(enum_name);
+                            }
+                        }
+                    } else {
+                        self.report(TypeError::UndefinedType {
+                            name: format!("{}::{}", enum_name, variant_name),
+                        });
+                        return Type::Error;
+                    }
+                }
+            }
+        }
+
         if let Expr::Ident(ident) = &call.function.node {
             match ident.name.as_str() {
                 "multivector" | "geo_product" | "mv_reverse" | "mv_mix_key" => {
@@ -923,8 +1136,38 @@ impl TypeChecker {
                     }
                     return Type::Unit;
                 }
-                "args_count" | "now_ns" => {
+                "args_count" | "now_ns" | "min_u64" | "max_u64" | "str_len" => {
                     return Type::U64;
+                }
+                "sqrt" | "abs_f64" | "sin" | "cos" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::F64;
+                }
+                "str_eq" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::Bool;
+                }
+                "str_concat" | "read_file" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::String;
+                }
+                "write_file" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::U64;
+                }
+                "file_exists" => {
+                    for arg in &call.args {
+                        let _ = self.check_expr(&arg.node);
+                    }
+                    return Type::Bool;
                 }
                 "args_get" => {
                     for arg in &call.args {
@@ -1008,16 +1251,42 @@ impl TypeChecker {
     fn check_method_call(
         &mut self,
         obj: &Node<Expr>,
-        _method: &Ident,
+        method: &Ident,
         args: &[Node<Expr>],
     ) -> Type {
-        let _obj_type = self.check_expr(&obj.node);
-        // Check each argument
+        let obj_type = self.check_expr(&obj.node);
+        if let Type::Named(type_name) = &obj_type {
+            if let Some(methods) = self.impl_methods.get(type_name).cloned() {
+                if let Some((param_types, ret)) = methods.get(&method.name) {
+                    let skip_self = 1; // first parameter is the receiver
+                    let expected_args = param_types.len().saturating_sub(skip_self);
+                    if args.len() != expected_args {
+                        self.report(TypeError::ArgumentCountMismatch {
+                            function: format!("{}.{}", type_name, method.name),
+                            expected: expected_args,
+                            actual: args.len(),
+                        });
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        let arg_ty = self.check_expr(&arg.node);
+                        if let Some(expected) = param_types.get(i + skip_self) {
+                            if !types_compatible(&arg_ty, expected) {
+                                self.report(TypeError::ArgumentTypeMismatch {
+                                    function: format!("{}.{}", type_name, method.name),
+                                    position: i,
+                                    expected: expected.name(),
+                                    actual: arg_ty.name(),
+                                });
+                            }
+                        }
+                    }
+                    return ret.clone().unwrap_or(Type::Unit);
+                }
+            }
+        }
         for arg in args {
             let _ = self.check_expr(&arg.node);
         }
-        // In a full implementation, we'd do method lookup on the object type.
-        // For now, return Unknown.
         Type::Unknown
     }
 
@@ -1414,6 +1683,11 @@ pub fn types_compatible(a: &Type, b: &Type) -> bool {
 
     // If either is Error, allow it (cascading errors)
     if a == &Type::Error || b == &Type::Error {
+        return true;
+    }
+
+    // Generic parameters are checked at instantiation/monomorphization.
+    if matches!(a, Type::GenericParam(..)) || matches!(b, Type::GenericParam(..)) {
         return true;
     }
 

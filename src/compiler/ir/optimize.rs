@@ -246,8 +246,9 @@ fn fold_expr(expr: IrExpr) -> IrExpr {
             optimize_stmts(&mut stmts);
             IrExpr::Block(stmts)
         }
-        IrExpr::Closure { params, body } => IrExpr::Closure {
+        IrExpr::Closure { params, param_types, body } => IrExpr::Closure {
             params,
+            param_types,
             body: Box::new(fold_expr(*body)),
         },
         IrExpr::StructLiteral { name, fields } => IrExpr::StructLiteral {

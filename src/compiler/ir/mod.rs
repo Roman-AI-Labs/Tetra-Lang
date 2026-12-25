@@ -84,6 +84,7 @@ pub enum MemorySpace {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
     pub functions: Vec<IrFunction>,
+    pub methods: Vec<IrMethod>,
     pub structs: Vec<IrStruct>,
     pub enums: Vec<IrEnum>,
     pub constants: Vec<IrConst>,
@@ -99,8 +100,15 @@ pub struct IrParam {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct IrMethod {
+    pub type_name: String,
+    pub function: IrFunction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct IrFunction {
     pub name: String,
+    pub generic_params: Vec<String>,
     pub params: Vec<IrParam>,
     pub return_type: IrType,
     pub requires: Vec<String>,
@@ -209,6 +217,7 @@ pub enum IrStmt {
 pub enum IrExpr {
     Literal(IrLiteral),
     Variable(String),
+    Path(Vec<String>),
     Unary {
         op: IrUnOp,
         expr: Box<IrExpr>,
@@ -253,6 +262,7 @@ pub enum IrExpr {
     Block(Vec<IrStmt>),
     Closure {
         params: Vec<String>,
+        param_types: Vec<Option<IrType>>,
         body: Box<IrExpr>,
     },
     StructLiteral {
@@ -309,6 +319,11 @@ pub enum IrPattern {
     Tuple(Vec<IrPattern>),
     Array(Vec<IrPattern>),
     Struct(String, Vec<(String, Option<IrPattern>)>),
+    EnumVariant {
+        enum_name: Option<String>,
+        variant: String,
+        fields: Vec<IrPattern>,
+    },
     Or(Vec<IrPattern>),
 }
 
@@ -328,6 +343,7 @@ impl Lowerer {
     fn program(&mut self, program: &ast::Program) -> IrProgram {
         let mut out = IrProgram {
             functions: Vec::new(),
+            methods: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
             constants: Vec::new(),
@@ -408,7 +424,10 @@ impl Lowerer {
                 ast::Item::Impl(impl_decl) => {
                     for entry in &impl_decl.items {
                         match &entry.node {
-                            ast::ImplItem::Fn(f) => out.functions.push(self.function(f)),
+                            ast::ImplItem::Fn(f) => out.methods.push(IrMethod {
+                                type_name: impl_decl.type_name.name.clone(),
+                                function: self.function(f),
+                            }),
                             ast::ImplItem::Const(c) => out.constants.push(IrConst {
                                 name: c.name.name.clone(),
                                 ty: c.typ.as_ref().map(|t| lower_type(&t.node)),
@@ -424,6 +443,11 @@ impl Lowerer {
     fn function(&mut self, f: &ast::FnDecl) -> IrFunction {
         IrFunction {
             name: f.name.name.clone(),
+            generic_params: f
+                .generic_params
+                .iter()
+                .map(|g| g.node.name.name.clone())
+                .collect(),
             params: f
                 .params
                 .iter()
@@ -624,6 +648,9 @@ fn lower_expr(expr: &ast::Expr) -> IrExpr {
     match expr {
         ast::Expr::Literal(lit) => IrExpr::Literal(lower_literal(lit)),
         ast::Expr::Ident(id) => IrExpr::Variable(id.name.clone()),
+        ast::Expr::Path(path) => {
+            IrExpr::Path(path.iter().map(|i| i.name.clone()).collect())
+        }
         ast::Expr::FieldAccess(obj, field) => IrExpr::FieldAccess {
             object: Box::new(lower_expr(&obj.node)),
             field: field.name.clone(),
@@ -674,6 +701,11 @@ fn lower_expr(expr: &ast::Expr) -> IrExpr {
         ast::Expr::Block(block) => IrExpr::Block(lower_block(&block.node)),
         ast::Expr::Closure(c) => IrExpr::Closure {
             params: c.params.iter().map(|p| p.name.clone()).collect(),
+            param_types: c
+                .param_types
+                .iter()
+                .map(|t| t.as_ref().map(|t| lower_type(&t.node)))
+                .collect(),
             body: Box::new(lower_expr(&c.body.node)),
         },
         ast::Expr::StructLiteral(s) => IrExpr::StructLiteral {
@@ -812,6 +844,13 @@ fn lower_pattern(pattern: &ast::Pattern) -> IrPattern {
                 })
                 .collect(),
         ),
+        ast::Pattern::EnumVariant { enum_name, variant, fields } => {
+            IrPattern::EnumVariant {
+                enum_name: enum_name.as_ref().map(|i| i.name.clone()),
+                variant: variant.name.clone(),
+                fields: fields.iter().map(|p| lower_pattern(&p.node)).collect(),
+            }
+        }
         ast::Pattern::Or(items) => {
             IrPattern::Or(items.iter().map(|i| lower_pattern(&i.node)).collect())
         }
@@ -859,6 +898,17 @@ pub fn print_program(program: &IrProgram) -> String {
         out.push_str(&format_params(&t.params));
         out.push_str(&format!(" -> {}\n", format_type(&t.return_type)));
         format_block(&t.body, 1, &mut out);
+    }
+    for m in &program.methods {
+        out.push_str(&format!(
+            "impl {} {{ fn {}{} -> {}\n",
+            m.type_name,
+            m.function.name,
+            format_params(&m.function.params),
+            format_type(&m.function.return_type)
+        ));
+        format_block(&m.function.body, 1, &mut out);
+        out.push_str("}\n");
     }
     for f in &program.functions {
         out.push_str(&format!("fn {}{} -> {}\n", f.name, format_params(&f.params), format_type(&f.return_type)));
@@ -1049,6 +1099,7 @@ fn format_expr(expr: &IrExpr) -> String {
             IrLiteral::Unit => "()".to_string(),
         },
         IrExpr::Variable(name) => name.clone(),
+        IrExpr::Path(path) => path.join("::"),
         IrExpr::Unary { op, expr } => format!(
             "{}{}",
             match op {
@@ -1124,7 +1175,7 @@ fn format_expr(expr: &IrExpr) -> String {
             out.push('}');
             out
         }
-        IrExpr::Closure { params, body } => {
+        IrExpr::Closure { params, body, .. } => {
             format!("|{}| {}", params.join(", "), format_expr(body))
         }
         IrExpr::StructLiteral { name, fields } => format!(
@@ -1210,6 +1261,26 @@ fn format_pattern(pattern: &IrPattern) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        IrPattern::EnumVariant { enum_name, variant, fields } => {
+            let mut out = String::new();
+            if let Some(e) = enum_name {
+                out.push_str(e);
+                out.push_str("::");
+            }
+            out.push_str(variant);
+            if !fields.is_empty() {
+                out.push('(');
+                out.push_str(
+                    &fields
+                        .iter()
+                        .map(format_pattern)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                out.push(')');
+            }
+            out
+        }
         IrPattern::Or(items) => items
             .iter()
             .map(format_pattern)

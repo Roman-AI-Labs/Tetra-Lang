@@ -1,0 +1,8 @@
+// @expect-stdout: 42
+// @expect-exit: 0
+fn identity<T>(x: T) -> T { return x; }
+fn add_generic<T: Add>(a: T, b: T) -> T { return a + b; }
+fn main_fn() {
+    let a: u64 = 40;
+    emit_u64(identity(a) + add_generic(1, 1));
+}

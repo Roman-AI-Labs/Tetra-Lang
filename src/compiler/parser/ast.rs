@@ -454,6 +454,8 @@ pub enum Expr {
     // ─── Names & Access ───
     /// Identifier: `x`, `my_var`
     Ident(Ident),
+    /// Qualified path: `Enum::Variant`, `module::item`
+    Path(Vec<Ident>),
     /// Field access: `expr.field`
     FieldAccess(Box<Node<Expr>>, Ident),
     /// Tuple field access: `expr.0`, `expr.1`
@@ -594,6 +596,12 @@ pub enum Pattern {
     Array(Vec<Node<Pattern>>),
     /// Struct pattern: `Point { x, y }`
     Struct(Ident, Vec<(Ident, Option<Node<Pattern>>)>),
+    /// Enum variant pattern: `Color::Red` or `Shape::Circle(r)`
+    EnumVariant {
+        enum_name: Option<Ident>,
+        variant: Ident,
+        fields: Vec<Node<Pattern>>,
+    },
     /// Or pattern: `A | B`
     Or(Vec<Node<Pattern>>),
 }
@@ -602,6 +610,8 @@ pub enum Pattern {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureExpr {
     pub params: Vec<Ident>,
+    /// Optional type annotations parallel to `params`.
+    pub param_types: Vec<Option<Node<TypeExpr>>>,
     pub body: Box<Node<Expr>>,
 }
 

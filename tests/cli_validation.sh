@@ -161,6 +161,42 @@ else
 fi
 cd "$WORK"
 
+# 10b2. Package add/remove/update + lockfile
+cd "$WORK/projects"
+"$TETRA" new lib >/dev/null 2>&1
+"$TETRA" new app2 >/dev/null 2>&1
+cd app2
+if "$TETRA" add lib --path ../lib >/dev/null 2>&1 && grep -q 'lib = { path = "../lib" }' Tetra.toml && grep -q 'checksum = ' Tetra.lock; then
+    ok "Tetra add writes manifest and lockfile"
+else
+    bad "Tetra add writes manifest and lockfile"
+fi
+expect_ok "Tetra build refreshes lockfile" "$TETRA" build
+if "$TETRA" remove lib >/dev/null 2>&1 && ! grep -q '^lib =' Tetra.toml; then
+    ok "Tetra remove removes dependency"
+else
+    bad "Tetra remove removes dependency"
+fi
+expect_ok "Tetra update" "$TETRA" update
+cd "$WORK"
+
+# 10b3. Installer/uninstaller user-local flow
+INSTALL_DIR="$WORK/install-bin"
+if bash "$ROOT/install.sh" --bin-dir "$INSTALL_DIR" >/dev/null 2>&1 && [[ -x "$INSTALL_DIR/Tetra" && -L "$INSTALL_DIR/tetra" ]]; then
+    if [[ "$("$INSTALL_DIR/Tetra" --version)" == Tetra* && "$("$INSTALL_DIR/tetra" --version)" == Tetra* ]]; then
+        ok "install.sh installs Tetra and tetra alias"
+    else
+        bad "install.sh installed binaries do not run"
+    fi
+else
+    bad "install.sh installs Tetra and tetra alias"
+fi
+if bash "$ROOT/uninstall.sh" --bin-dir "$INSTALL_DIR" >/dev/null 2>&1 && [[ ! -e "$INSTALL_DIR/Tetra" && ! -e "$INSTALL_DIR/tetra" ]]; then
+    ok "uninstall.sh removes installed commands"
+else
+    bad "uninstall.sh removes installed commands"
+fi
+
 # 10c. Generic fold/unfold and if-expression tests are in Tetra test; check LLVM parity too
 
 # 10d. Lint command
@@ -182,6 +218,41 @@ if "$TETRA" lint --deny-warnings lintbad.tetra >/dev/null 2>&1; then
     bad "Tetra lint --deny-warnings fails on warnings"
 else
     ok "Tetra lint --deny-warnings fails on warnings"
+fi
+
+# 10e. LSP smoke test
+if python3 - "$TETRA" <<'PYLSP' >/dev/null 2>&1
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], 'lsp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def send(obj):
+    data = json.dumps(obj).encode()
+    p.stdin.write(b'Content-Length: %d\r\n\r\n' % len(data) + data)
+    p.stdin.flush()
+def recv():
+    headers = {}
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            raise SystemExit(1)
+        if line in (b'\r\n', b'\n'):
+            break
+        k, v = line.decode().split(':', 1)
+        headers[k.lower()] = v.strip()
+    return json.loads(p.stdout.read(int(headers['content-length'])))
+send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+assert recv()['result']['capabilities']['hoverProvider'] is True
+send({'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': 'file:///a.tetra', 'languageId': 'tetra', 'version': 1, 'text': 'fn main_fn() { emit_u64(1); }\n'}}})
+assert recv()['params']['diagnostics'] == []
+send({'jsonrpc': '2.0', 'id': 2, 'method': 'shutdown', 'params': None})
+recv()
+send({'jsonrpc': '2.0', 'method': 'exit', 'params': None})
+p.stdin.close()
+raise SystemExit(p.wait(timeout=5))
+PYLSP
+then
+    ok "Tetra lsp initialize/diagnostics/shutdown"
+else
+    bad "Tetra lsp initialize/diagnostics/shutdown"
 fi
 
 # 11. IR command

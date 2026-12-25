@@ -372,3 +372,65 @@ enums/generics/monomorphization, closures/methods, complete stdlib/runtime/ABI,
 package registry/lockfile dependency graph, LSP/debugger, token-aware formatter,
 custom native backend, self-hosting/bootstrap, full fuzzing/CI matrix/release
 process.
+
+
+---
+
+## Tetra 1.0 endgame continuation (current session)
+
+### Completed and verified
+
+- **Language features across parser/AST/semantic/IR/interpreter/Rust/LLVM**:
+  - enums (unit + tuple variants) with `Enum::Variant` construction and match
+    patterns;
+  - generic functions with constraint mapping in Rust and monomorphization in
+    LLVM (verified `identity<T>` and `add<T: Add>` on all three backends);
+  - closures (`|x| ...` / `|x: u64| ...`): Rust/interpreter capture supported;
+    LLVM supports typed non-capturing closures with explicit diagnostic otherwise;
+  - struct methods (`impl Type { fn m(self: Type, ...) }`): Rust/LLVM/interpreter
+    parity verified;
+  - parser support for enum/impl/const/use declarations, qualified paths,
+    struct/tuple literals, tuple field access, wildcard match patterns.
+- **Standard library builtins**: `sqrt`, `abs_f64`, `sin`, `cos`, `min_u64`,
+  `max_u64`, `str_len`, `str_eq`, `str_concat`, `read_file`, `write_file`,
+  `file_exists`, plus prior emit/args/time/phase/fold builtins; verified parity
+  across Rust/LLVM/interpreter.
+- **Package management**: `Tetra add <pkg> --path DIR`, `Tetra remove`,
+  `Tetra update`, `Tetra.toml` `[dependencies]` parsing, `Tetra.lock` with
+  SHA-256 checksums, build-time lockfile refresh.
+- **Tooling**: `Tetra lsp` (diagnostics/hover/definition/symbols/completion/
+  formatting), VS Code extension files + syntax grammar, brace-aware idempotent
+  `Tetra fmt`, `uninstall.sh`, install/uninstall validation.
+- **Hardening**: added `tests/hardening.rs` (malformed input no-panic, fuzz
+  smoke, deterministic parse/lower/codegen, overflow wrapping, repeated
+  compilation); added enum/generics/closures/methods/stdlib/file_io/overflow
+  conformance tests; added `tests/backend_parity.sh` running every
+  `tests/tetra/*.tetra` across Rust/LLVM/interpreter.
+- **Documentation**: `docs/stdlib.md`, `docs/SELF_HOSTING.md`,
+  `docs/benchmark_methodology.md`, updated `docs/SPEC.md`, `docs/cli.md`,
+  `docs/compiler_implementation.md`, README notes.
+
+### Validation (final results)
+
+- `cargo test --release`: **228 passed, 0 failed**.
+- `Tetra test`: **23 passed, 0 failed**.
+- `tests/backend_parity.sh`: **23 passed, 0 failed** (Rust/LLVM/interpreter
+  output + exit-code parity on every conformance test).
+- `tests/cli_validation.sh`: **43 passed, 0 failed** (including LSP smoke,
+  package add/remove/update/lockfile, install/uninstall, lint, diagnostics,
+  filename spaces, args/exit codes, backend parity).
+- Full `benchmarks/benchmark.sh`: C 4/4, Rust 4/4, Tetra 6/6; 29 workloads
+  rendered; no performance claim made.
+- Standalone `tetra native_benchmark.tetra`: prints iter/s + checksum
+  (`20959140`, matching Rust/LLVM).
+
+### Still not complete for full 1.0 endgame
+
+- Cross-file module/import resolution and visibility graph.
+- Structured error handling (`Result`/`Option`/`?`), heap collections, directory/
+  process APIs.
+- Full LLVM coverage for MultiVector/HTTP, complex enum/pattern forms, untyped/
+  capturing closures, general string formatting.
+- Custom native backend and self-hosting/bootstrap.
+- Remote package registry, debugger/DAP integration, full CI/fuzzing/release
+  signing process.

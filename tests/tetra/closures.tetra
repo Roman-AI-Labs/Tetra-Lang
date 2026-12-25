@@ -1,0 +1,9 @@
+// @expect-stdout: 42
+// @expect-stdout: 42
+// @expect-exit: 0
+fn main_fn() {
+    let f = |x: u64| x + 1;
+    emit_u64(f(41));
+    let g = |a: u64, b: u64| a * b;
+    emit_u64(g(6, 7));
+}

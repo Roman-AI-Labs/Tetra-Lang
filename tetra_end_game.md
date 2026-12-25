@@ -667,3 +667,29 @@ After 1.0 LTS:
 - The project’s active work is maintenance, bug fixes, security updates,
   performance tuning within compatibility guarantees, and optional RFC-driven
   evolution — not foundational compiler/language construction.
+
+
+---
+
+## Status Snapshot (endgame implementation continuation)
+
+Implemented and verified in the current repository:
+
+- Native `Tetra` CLI with `run/build/check/lint/test/fmt/bench/ir/llvm/lsp/new/init/add/remove/update`, `--backend rust|llvm|interp`, install/uninstall scripts.
+- Language: functions, typed locals, control flow, structs, enums (unit/tuple),
+  fixed arrays, tuples, match, generics + LLVM monomorphization, closures
+  (Rust/interpreter capture; LLVM typed non-capturing), methods, phase
+  transitions/memory, scalar+generic fold/unfold, superpose, basic file/string/
+  math/time/console builtins.
+- Compiler: IR verifier + reference interpreter, Rust backend, LLVM backend with
+  Rust/LLVM/interpreter parity checks, conservative optimizer.
+- Tooling: project manifest + local path dependencies + lockfile, linter,
+  brace-aware formatter, LSP server + VS Code extension, test runner, benchmark
+  suite + repeated statistics/RSS/regression gates, standalone native benchmark.
+- Tests: 228 Rust tests, 23 Tetra conformance tests, backend parity harness,
+  CLI validation, install/uninstall validation, hardening tests.
+
+Still outstanding before claiming full 1.0 LTS: cross-file module loader,
+structured error handling/collections/process APIs, complete LLVM coverage for
+remaining backend-specific features, custom native backend, self-hosting
+bootstrap, remote registry, debugger/DAP, full CI/release signing/fuzzing.
