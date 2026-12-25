@@ -260,7 +260,13 @@ def main() -> int:
     parser.add_argument("--out-dir", default=str(ROOT / "benchmarks" / "results_live" / "repeated"))
     parser.add_argument("--benchmark-script", default=str(DEFAULT_SCRIPT))
     parser.add_argument("--no-color", action="store_true", default=True)
-    parser.add_argument("--baseline", default=None, help="previous stats.json to compare against")
+    parser.add_argument(
+        "--baseline",
+        nargs="?",
+        const="",
+        default=None,
+        help="previous stats.json to compare against; omit path to use <out-dir>/stats.json",
+    )
     parser.add_argument("--threshold", type=float, default=0.15, help="allowed median regression fraction")
     parser.add_argument("--fail-on-regression", action="store_true")
     args = parser.parse_args()
@@ -275,6 +281,23 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    baseline_data = None
+    if args.baseline is not None:
+        if args.baseline == "":
+            baseline_path = out_dir / "stats.json"
+            if not baseline_path.is_file():
+                print(
+                    f"error: no baseline found at {baseline_path}; run once without --baseline first",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            baseline_path = Path(args.baseline)
+        if not baseline_path.is_file():
+            print(f"error: baseline not found: {baseline_path}", file=sys.stderr)
+            return 2
+        baseline_data = json.loads(baseline_path.read_text())
 
     runs: list[list[dict]] = []
     run_rss_kb: list[int] = []
@@ -317,15 +340,10 @@ def main() -> int:
     records = aggregate(runs)
 
     regressions = []
-    if args.baseline:
-        baseline_path = Path(args.baseline)
-        if not baseline_path.is_file():
-            print(f"error: baseline not found: {baseline_path}", file=sys.stderr)
-            return 2
-        baseline = json.loads(baseline_path.read_text())
+    if baseline_data is not None:
         base_map = {
             (r["language"], r["benchmark"], r["variant"]): r["median_ops_per_sec"]
-            for r in baseline.get("records", [])
+            for r in baseline_data.get("records", [])
         }
         for r in records:
             key = (r["language"], r["benchmark"], r["variant"])

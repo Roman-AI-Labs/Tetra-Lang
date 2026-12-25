@@ -29,8 +29,9 @@ cross-backend correctness. It also remains wired into `benchmark.sh` as the
 
 `benchmarks/repeated_benchmark.py` runs the suite N times, collects median, mean,
 standard deviation, min/max, per-run summaries, and environment metadata
-(compilers, CPU, memory, git commit, build flags). It supports `--baseline`,
-`--threshold`, and `--fail-on-regression` for CI-style regression gates.
+(compilers, CPU, memory, git commit, build flags). It supports `--baseline`
+(with an optional path; omitted means `<out-dir>/stats.json`), `--threshold`,
+and `--fail-on-regression` for CI-style regression gates.
 
 ## Fairness / correctness rules
 
