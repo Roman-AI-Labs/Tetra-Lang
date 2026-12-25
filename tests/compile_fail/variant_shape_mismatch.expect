@@ -1,0 +1,2 @@
+error: Type error: enum variant `Shape::Dot` is not a struct variant
+variant_shape_mismatch.tetra:3:

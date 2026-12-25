@@ -1,0 +1,2 @@
+error: Type error: unknown field `z` in enum variant pattern `Shape::Rect`
+unknown_enum_pattern_field.tetra:4:

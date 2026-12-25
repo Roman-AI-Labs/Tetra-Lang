@@ -1,0 +1,4 @@
+enum Shape { Dot, Rect { w: u64, h: u64 } }
+fn main_fn() {
+    let s = Shape::Tri { a: 1 };
+}

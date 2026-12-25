@@ -1,0 +1,2 @@
+error: Type error: enum pattern `Shape::Rect` does not match type `i64`
+non_enum_pattern.tetra:4:

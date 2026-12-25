@@ -40,6 +40,9 @@ TETRA_BIN="$TETRA" bash "$ROOT/tests/backend_parity.sh"
 echo "== CLI validation =="
 TETRA_BIN="$TETRA" bash "$ROOT/tests/cli_validation.sh"
 
+echo "== Negative diagnostic validation =="
+TETRA_BIN="$TETRA" bash "$ROOT/tests/negative_validation.sh"
+
 echo "== Benchmarks =="
 if [[ "$QUICK" == "true" ]]; then
     TETRA_BIN="$TETRA" bash "$ROOT/benchmarks/benchmark.sh" --quick --out-dir "$ROOT/benchmarks/results_live"

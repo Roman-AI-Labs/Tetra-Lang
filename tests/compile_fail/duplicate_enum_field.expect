@@ -1,0 +1,2 @@
+error: Type error: duplicate field `w` in enum variant `Shape::Rect`
+duplicate_enum_field.tetra:3:

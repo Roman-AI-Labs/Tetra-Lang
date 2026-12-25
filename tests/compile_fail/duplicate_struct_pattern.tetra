@@ -1,0 +1,6 @@
+struct Point { x: u64, y: u64 };
+fn main_fn() {
+    let p = Point { x: 1, y: 2 };
+    let v = match (p) { Point { x, x, y } => x };
+    emit_u64(v);
+}

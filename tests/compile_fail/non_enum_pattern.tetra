@@ -1,0 +1,6 @@
+enum Shape { Rect { w: u64, h: u64 } }
+fn main_fn() {
+    let n: u64 = 1;
+    let v = match (n) { Shape::Rect { w, h } => w };
+    emit_u64(v);
+}

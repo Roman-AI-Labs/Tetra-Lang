@@ -1,0 +1,2 @@
+error: Type error: duplicate field `x` in struct pattern `Point`
+duplicate_struct_pattern.tetra:4:

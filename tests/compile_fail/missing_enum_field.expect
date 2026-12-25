@@ -1,0 +1,2 @@
+error: Type error: missing field `h` in enum variant pattern `Shape::Rect`
+missing_enum_field.tetra:4:

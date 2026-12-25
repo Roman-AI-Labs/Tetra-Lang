@@ -21,5 +21,7 @@ jobs:
         run: TETRA_BIN="$PWD/target/release/Tetra" bash tests/backend_parity.sh
       - name: CLI validation
         run: TETRA_BIN="$PWD/target/release/Tetra" bash tests/cli_validation.sh
+      - name: Negative diagnostic validation
+        run: TETRA_BIN="$PWD/target/release/Tetra" bash tests/negative_validation.sh
       - name: Benchmark smoke
         run: TETRA_BIN="$PWD/target/release/Tetra" bash benchmarks/benchmark.sh --quick --no-color

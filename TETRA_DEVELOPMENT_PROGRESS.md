@@ -1,7 +1,7 @@
 # Tetra Development Progress
 
-Last updated: 2026-12-24
-Repository: `/sdcard/opencode/tetra` (git HEAD `d4711af`, with pre-existing unrelated local changes preserved)
+Last updated: 2026-12-25
+Repository: `/sdcard/opencode/tetra` (base HEAD `1e8d7bf`; earlier phases were recorded at `d4711af`, with pre-existing unrelated local changes preserved)
 
 ## Phase 0 — Repository inspection and baseline
 
@@ -465,3 +465,60 @@ signing.
   validation, benchmark smoke/full) — `--quick` run passed.
 - Added `.github/workflows/ci.yml` for Linux CI with Rust tests, conformance +
   backend parity, CLI validation, and benchmark smoke.
+
+
+## M2.7 — Pattern matching completion + negative conformance (2026-12-25)
+
+### Completed and verified
+
+- **Struct patterns**: parser/AST support `Point { x: a, y: b }`, shorthand
+  `Point { x, y }`, wildcard fields `x: _`, trailing commas, and arbitrary
+  nested patterns across structs/enums/tuples/arrays/literals.
+- **Enum struct variants**: parser/AST support named-field construction
+  (`Shape::Rect { w: 6, h: 7 }`) and patterns (`Shape::Rect { w, h }` /
+  `Shape::Rect { w: ww, h: hh }`). Construction evaluates field expressions
+  left-to-right in source order, then packs by declaration order.
+- **Type checker**: validates named fields for struct and enum struct-variant
+  literals/patterns (unknown, duplicate, missing, mistyped fields), binds
+  shorthand/nested pattern variables with real field types, and reports
+  pattern/type mismatches with spans.
+- **IR + interpreter + Rust backend**: new `IrExpr::EnumStructLiteral` and
+  `IrPattern::EnumStructVariant` nodes, textual IR printing, interpreter
+  construction/matching, and Rust codegen for all new forms.
+- **LLVM backend**: lowers enum struct literals and patterns, struct patterns,
+  tuple/array patterns, and nested combinations; structs may contain enum
+  fields; enum payload layout now resolves before struct layouts.
+- **Negative diagnostics**: added `tests/compile_fail/` (10 cases with `.expect`
+  sidecars) and `tests/negative_validation.sh`; wired into
+  `scripts/release_check.sh` and CI. Added malformed pattern snippets to
+  `tests/hardening.rs`.
+- **Tests/examples/docs**: added `tests/tetra/struct_patterns.tetra`,
+  `enum_struct_variants.tetra`, `nested_patterns.tetra`, and
+  `examples/pattern_matching.tetra`; updated `docs/SPEC.md`,
+  `docs/compiler_implementation.md`, and removed stale/contradictory status
+  claims (old test-failure count, RSS claim, outdated LLVM “not yet lowered”
+  list).
+
+### Validation (final results)
+
+- `cargo test --release`: **230 passed, 0 failed** (222 lib + 3 bin + 5 hardening).
+- `Tetra test`: **27 passed, 0 failed**.
+- `tests/backend_parity.sh`: **27 passed, 0 failed** (Rust/LLVM/interpreter
+  output + exit-code parity on every `tests/tetra/*.tetra` program).
+- `tests/cli_validation.sh`: **45 passed, 0 failed**.
+- `tests/negative_validation.sh`: **10 passed, 0 failed**.
+- `scripts/release_check.sh --quick`: **passed** (fresh build, Rust tests,
+  backend parity, CLI validation, negative validation, benchmark smoke:
+  C 4/4, Rust 4/4, Tetra 6/6, 29 workloads rendered).
+- Pre-existing unrelated WIP (`README.md`, `benchmarks/repeated_benchmark.py`,
+  `showcase_firewall_bypass/`, `tetra_fold_sandbox/`) was left untouched.
+
+### Remaining after this increment
+
+- Match exhaustiveness/unreachable-arm diagnostics and `..` rest patterns.
+- Generic enum instantiation + LLVM monomorphization; `Option`/`Result`/`?`.
+- LLVM capturing/untyped closures, slices, MultiVector/HTTP, full string
+  formatting stdlib, parallel superpose.
+- Heap collections/arenas, directory/process APIs, custom native backend,
+  self-hosting bootstrap, remote registry, debugger/DAP, full CI/fuzzing/release
+  signing.

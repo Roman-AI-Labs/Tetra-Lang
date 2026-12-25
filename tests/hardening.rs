@@ -36,6 +36,12 @@ fn malformed_inputs_do_not_panic() {
         "fn main_fn() { \"unicode λ 🚀\"; }",
         "\0\0\0",
         "fn main_fn() { return return return; }",
+        "struct P { x: u64 }; fn main_fn() { match (p) { P { => 0 } } }",
+        "enum E { R { w: u64 } } fn main_fn() { let e = E::R { w: }; }",
+        "enum E { R { w: u64 } } fn main_fn() { match (e) { E::R { w: } => 0 } }",
+        "fn main_fn() { let p = P { x: 1, }; }",
+        "fn main_fn() { match (x) { P { x: , } => 0 } }",
+        "enum E { R { w: u64 } } fn main_fn() { let e = E::R { w: 1, }; }",
     ];
     for case in cases {
         let result = panic::catch_unwind(|| {

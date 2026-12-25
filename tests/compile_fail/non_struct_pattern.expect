@@ -1,0 +1,2 @@
+error: Type error: struct pattern `Point` does not match type `i64`
+non_struct_pattern.tetra:4:

@@ -1,0 +1,2 @@
+error: Type error: unknown field `z` in struct pattern `Point`
+unknown_struct_field.tetra:4:

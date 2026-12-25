@@ -1,0 +1,2 @@
+error: Type error: field `w` of `Shape::Rect` has wrong type: expected `u64`, but found `String`
+wrong_field_type.tetra:3:
