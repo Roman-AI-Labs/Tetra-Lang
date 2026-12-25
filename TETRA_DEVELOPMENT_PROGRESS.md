@@ -582,3 +582,22 @@ signing.
   on the modified scripts.
 - `benchmarks/repeated_benchmark.py --baseline` now accepts an omitted path to
   reuse `<out-dir>/stats.json`.
+
+### L3/L4/TLS lab consistency fix
+
+- Root cause of `l3l4tls_lab_consistent=False`: the blocked-port deny listener
+  can RST fast enough that `via_firewall()`'s `connect()` raises
+  `ECONNRESET`; it returned `L4_BLOCKED` while the harness expected
+  `L4_DROPPED` (the lab's own `PASS_LAB` string was also hardcoded).
+- Fixed `l3l4tls_lab.py` to classify blocked-port resets as `L4_DROPPED` while
+  keeping missing-listener (`ECONNREFUSED`) as `L4_BLOCKED`, and to compute
+  `PASS_LAB`/`FAIL_LAB` from canonical trial verdicts plus firewall-stat
+  invariants (nonzero exit on failure).
+- Hardened `run_harness.sh` merge checks: expected verdicts, exact firewall
+  counters plus `connections == forwarded + dropped` and drop-category sum,
+  `PASS_LAB` prefix on both report and lab output, lab stdout/report verdict
+  agreement, and canonical report SHA-256 agreement with `.lab_out.json`.
+- Re-ran `showcase_firewall_bypass/firewall_bypass.sh` in fail-closed mode:
+  all checks True including `l3l4tls_lab_consistent=True`, overall `PASS`,
+  audit digest `0557114b74600c0f4b0f6dede2d6a302f55840829bb20a13e9d18bf3c400c484`
+  (recomputable from `audit_report.json + gate_audit.log + l3l4tls_report.json`).

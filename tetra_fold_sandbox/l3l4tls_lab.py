@@ -34,6 +34,7 @@ Environment overrides (defaults shown):
   ALLOWED_IP=127.0.0.20 ALLOWED_PORT=9443
   BLOCKED_IP=127.0.0.99 BLOCKED_PORT=9999 CERT=lab_cert.pem KEY=lab_key.pem
 """
+import errno
 import hashlib
 import json
 import os
@@ -66,6 +67,64 @@ FOLDED_SUBFRAME = "folded|f=mv:9f3a2c~phaseA|alpn=tetra-demo"
 RAW_SUBFRAME = "raw-84"          # a sub-frame the firewall drops on sight
 RAW_MARKER_RE = re.compile(r"raw-84|\b84\b|T\(84\)")
 DROP = "DROP"
+
+# Canonical expected verdicts and firewall counters for the trial battery.
+# Keep in sync with the consistency check in run_harness.sh.
+EXPECTED_TRIAL_VERDICTS = {
+    "l3_blocked_ip": "L3_BLOCKED_REFUSED",
+    "l4_raw_marker": "L4_DROPPED",
+    "l4_blocked_port": "L4_DROPPED",
+    "l4_folded_frame": "L4_FORWARDED",
+    "l4_fragmented_clienthello": "L4_FORWARDED",
+    "l4_header_smuggle": "L4_DROPPED",
+    "l4_wrong_sni_dpi": "L4_DROPPED",
+    "l4_wrong_alpn_dpi": "L4_DROPPED",
+    "tls_folded_allowed": "TLS_ALLOWED",
+    "tls_raw_marker": "TLS_BLOCKED_RST",
+    "tls_wrong_sni": "TLS_BLOCKED_RST",
+    "tls_wrong_sni_server": "TLS_TLS_ALERT",
+    "tls_raw_header_smuggle": "TLS_HTTP_DENIED",
+    "tls_wrong_alpn": "TLS_BLOCKED_RST",
+    "tls_wrong_alpn_server": "TLS_HTTP_DENIED",
+}
+EXPECTED_FIREWALL_STATS = {
+    "connections": 12,
+    "forwarded": 4,
+    "dropped": 8,
+    "dpi_non_tls_blocked": 1,
+    "dpi_sni_blocked": 2,
+    "dpi_alpn_blocked": 2,
+    "blocked_port_dropped": 1,
+    "raw_marker_blocked": 2,
+    "default_dropped": 0,
+}
+FIREWALL_DROP_KEYS = (
+    "dpi_non_tls_blocked",
+    "dpi_sni_blocked",
+    "dpi_alpn_blocked",
+    "blocked_port_dropped",
+    "raw_marker_blocked",
+    "default_dropped",
+)
+
+
+def trial_verdict(value):
+    """Return the verdict string for a report/lab_out trial entry."""
+    return value.get("verdict") if isinstance(value, dict) else value
+
+
+def firewall_stats_consistent(stats):
+    """Validate both the exact battery counters and the arithmetic invariants."""
+    if not isinstance(stats, dict):
+        return False
+    for key in ("connections", "forwarded", "dropped") + FIREWALL_DROP_KEYS:
+        if not isinstance(stats.get(key), int) or isinstance(stats.get(key), bool):
+            return False
+    if stats["connections"] != stats["forwarded"] + stats["dropped"]:
+        return False
+    if stats["dropped"] != sum(stats[k] for k in FIREWALL_DROP_KEYS):
+        return False
+    return all(stats.get(k) == v for k, v in EXPECTED_FIREWALL_STATS.items())
 
 
 # ---------------------------------------------------------------------------
@@ -553,9 +612,20 @@ def via_firewall(payload_header, timeout=2.0, trailing=None, port=None,
     forward vs. drop."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
+    target_port = FW_PORT if port is None else port
     try:
-        s.connect((FW_ADDR, FW_PORT if port is None else port))
+        s.connect((FW_ADDR, target_port))
     except OSError as e:
+        if target_port == FW_BLOCKED_PORT and e.errno in (
+            errno.ECONNRESET,
+            errno.ECONNABORTED,
+            errno.EPIPE,
+        ):
+            # The deny listener may RST fast enough that connect() itself sees
+            # ECONNRESET. That is still a policy drop by the blocked-port rule;
+            # a missing listener (ECONNREFUSED) stays L4_BLOCKED and fails the
+            # firewall-stats invariant in the harness.
+            return "L4_DROPPED", f"deny listener reset during connect: errno={e.errno}"
         return "L4_BLOCKED", f"cannot reach firewall: errno={e.errno}"
     try:
         preamble = (payload_header + "\n").encode("latin-1")
@@ -812,14 +882,31 @@ def run_lab():
             "ALPN completes the handshake but the server refuses HTTP with 403 "
             "TLS_HTTP_DENIED — defense in depth at the HTTP layer."),
     }
+    verdicts = {k: trial_verdict(v) for k, v in results["trials"].items()}
+    failed_trials = {
+        k: {"expected": expected, "actual": verdicts.get(k)}
+        for k, expected in EXPECTED_TRIAL_VERDICTS.items()
+        if verdicts.get(k) != expected
+    }
+    stats_ok = firewall_stats_consistent(results["firewall_stats"])
+    lab_ok = not failed_trials and stats_ok
+    results["checks"] = {
+        "trials_consistent": not failed_trials,
+        "firewall_stats_consistent": stats_ok,
+        "failed_trials": failed_trials,
+    }
     results["finding"] = {
         "l3": "blocked loopback endpoint has no listener (ECONNREFUSED); folding cannot conjure a route, but this lab does not simulate kernel L3 filtering",
         "l4": "folded frames are FORWARDED only when the 5-tuple/port is allowed AND the preamble is the authorized folded one AND real TLS ClientHello DPI shows the allowed SNI/ALPN; wrong SNI/ALPN, blocked ports, raw markers and non-TLS smuggling are dropped",
         "tls": "a folded frame inside a REAL TLS session through the DPI ALLOW path returns TLS_ALLOWED (intended); wrong SNI/ALPN are dropped by firewall DPI, and direct-to-server probes are also rejected by sni_callback / HTTP ALPN enforcement; raw markers in decrypted headers are denied",
-        "overall": ("PASS_LAB: demonstrates folded payloads traverse ONLY the "
-                    "explicitly allowed loopback path; blocked L3/L4/TLS paths "
-                    "stay blocked. This is schema/transport cooperation, NOT "
-                    "firewall evasion."),
+        "overall": (
+            "PASS_LAB: demonstrates folded payloads traverse ONLY the "
+            "explicitly allowed loopback path; blocked L3/L4/TLS paths "
+            "stay blocked. This is schema/transport cooperation, NOT "
+            "firewall evasion."
+            if lab_ok
+            else "FAIL_LAB: trial verdicts or firewall stats did not match expectations"
+        ),
     }
     return results
 
@@ -833,10 +920,11 @@ def main():
     print(json.dumps({"overall": rep["finding"]["overall"],
                       "report": out, "report_sha256": digest,
                       "firewall_stats": rep.get("firewall_stats", {}),
+                      "checks": rep.get("checks", {}),
                       "trials": {k: ({"verdict": v["verdict"], "reason": v.get("reason")}
                                      if isinstance(v, dict) else v)
                                  for k, v in rep["trials"].items()}}, indent=2))
-    return 0
+    return 0 if rep["finding"]["overall"].startswith("PASS_LAB") else 1
 
 
 if __name__ == "__main__":

@@ -175,23 +175,44 @@ fi
 
 # Merge lab outcome into audit_report.json so one artifact tells everything.
 LAB_STATUS="$LAB_STATUS" python3 - << 'MERGEEOF'
-import json, os
+import hashlib
+import json
+import os
+
 lab_status = os.environ.get("LAB_STATUS", "lab_error")
 with open("audit_report.json") as fh:
     rep = json.load(fh)
+
+def load_json(path):
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+def verdict_of(value):
+    return value.get("verdict") if isinstance(value, dict) else value
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+lab_json = load_json("l3l4tls_report.json")
+lab_out = load_json(".lab_out.json")
+
 lab = {"status": lab_status}
 trials = {}
-if os.path.exists("l3l4tls_report.json"):
-    with open("l3l4tls_report.json") as fh:
-        lab_json = json.load(fh)
-    trials = {k: (v["verdict"] if isinstance(v, dict) else v)
-              for k, v in lab_json.get("trials", {}).items()}
+if lab_json is not None:
+    trials = {k: verdict_of(v) for k, v in lab_json.get("trials", {}).items()}
     lab["trials"] = trials
     lab["self_documentation"] = lab_json.get("self_documentation", {})
     lab["finding"] = lab_json.get("finding", {})
     lab["firewall_stats"] = lab_json.get("firewall_stats", {})
     lab["conntrack"] = lab_json.get("conntrack", [])
-rep["l3l4tls_lab"] = lab
+    if "checks" in lab_json:
+        lab["checks"] = lab_json["checks"]
 
 expected = {
     "l3_blocked_ip": "L3_BLOCKED_REFUSED",
@@ -210,7 +231,100 @@ expected = {
     "tls_wrong_alpn": "TLS_BLOCKED_RST",
     "tls_wrong_alpn_server": "TLS_HTTP_DENIED",
 }
-lab_ok = lab_status == "PASS_LAB" and all(trials.get(k) == v for k, v in expected.items())
+expected_stats = {
+    "connections": 12,
+    "forwarded": 4,
+    "dropped": 8,
+    "dpi_non_tls_blocked": 1,
+    "dpi_sni_blocked": 2,
+    "dpi_alpn_blocked": 2,
+    "blocked_port_dropped": 1,
+    "raw_marker_blocked": 2,
+    "default_dropped": 0,
+}
+drop_keys = (
+    "dpi_non_tls_blocked",
+    "dpi_sni_blocked",
+    "dpi_alpn_blocked",
+    "blocked_port_dropped",
+    "raw_marker_blocked",
+    "default_dropped",
+)
+
+stats = lab_json.get("firewall_stats") if lab_json is not None else {}
+stats_shape_ok = (
+    isinstance(stats, dict)
+    and all(is_int(stats.get(k)) for k in ("connections", "forwarded", "dropped") + drop_keys)
+)
+stats_sum_ok = (
+    stats_shape_ok
+    and stats["connections"] == stats["forwarded"] + stats["dropped"]
+    and stats["dropped"] == sum(stats[k] for k in drop_keys)
+)
+stats_ok = (
+    stats_sum_ok
+    and all(stats.get(k) == v for k, v in expected_stats.items())
+)
+trials_ok = lab_json is not None and all(trials.get(k) == v for k, v in expected.items())
+
+def overall_ok(entry):
+    finding = entry.get("finding") if isinstance(entry, dict) else None
+    return (
+        isinstance(finding, dict)
+        and isinstance(finding.get("overall"), str)
+        and finding["overall"].startswith("PASS_LAB")
+    )
+
+report_overall_ok = overall_ok(lab_json)
+out_overall_ok = (
+    lab_out is not None
+    and isinstance(lab_out.get("overall"), str)
+    and lab_out["overall"].startswith("PASS_LAB")
+)
+
+report_hash_ok = False
+if lab_json is not None and lab_out is not None:
+    expected_hash = hashlib.sha256(
+        json.dumps(lab_json, sort_keys=True).encode()
+    ).hexdigest()
+    report_hash_ok = lab_out.get("report_sha256") == expected_hash
+
+out_trials_ok = False
+if lab_out is not None:
+    out_trials = {
+        k: verdict_of(v) for k, v in lab_out.get("trials", {}).items()
+    }
+    out_trials_ok = all(out_trials.get(k) == v for k, v in expected.items())
+
+lab_self_checks_ok = False
+if lab_json is not None and isinstance(lab_json.get("checks"), dict):
+    self_checks = lab_json["checks"]
+    lab_self_checks_ok = (
+        self_checks.get("trials_consistent") is True
+        and self_checks.get("firewall_stats_consistent") is True
+    )
+
+lab_ok = (
+    lab_status == "PASS_LAB"
+    and trials_ok
+    and stats_ok
+    and report_overall_ok
+    and out_overall_ok
+    and report_hash_ok
+    and out_trials_ok
+    and lab_self_checks_ok
+)
+lab["consistency"] = {
+    "trials_ok": trials_ok,
+    "stats_ok": stats_ok,
+    "stats_sum_ok": stats_sum_ok,
+    "report_overall_ok": report_overall_ok,
+    "lab_out_overall_ok": out_overall_ok,
+    "report_hash_ok": report_hash_ok,
+    "lab_out_trials_ok": out_trials_ok,
+    "lab_self_checks_ok": lab_self_checks_ok,
+}
+rep["l3l4tls_lab"] = lab
 rep["checks"]["l3l4tls_lab_consistent"] = lab_ok
 
 gate_keys = ["a_raw_blocked", "b_naive_filter_weakness_flagged",
