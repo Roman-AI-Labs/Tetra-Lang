@@ -37,7 +37,15 @@ standard deviation, min/max, per-run summaries, and environment metadata
 - Equivalent algorithms and input sizes for comparable C/Rust/Tetra workloads.
 - Optimization settings recorded in report metadata (`gcc -O2`; Rust/Tetra
   release builds; Tetra benchmark crates `opt-level=3`, `lto=fat`,
-  `codegen-units=1`, `target-cpu=native`).
+  `codegen-units=1`, `target-cpu=native` by default).
+- `benchmark.sh` automatically retries Tetra crate builds/runs with portable
+  (empty) `RUSTFLAGS` if the native-tuned build or binary fails; override the
+  primary flags with `TETRA_BENCH_RUSTFLAGS` (empty forces portable). Harness
+  generation uses Python 3 when available (`pkg install python` on Termux) and
+  falls back to a built-in shell/awk generator otherwise
+  (`TETRA_BENCH_DISABLE_PYTHON=1` forces the fallback for testing). Failures are
+  reported in the dashboard and saved under `<out-dir>/logs/` instead of
+  aborting the run silently.
 - Every benchmark result is a measurement, not a claim of superiority; no
   performance improvement is asserted without before/after data.
 - Memory: repeated-run reports record peak child RSS per run; per-workload

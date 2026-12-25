@@ -70,6 +70,30 @@ BAR_LOW='▒'
 BAR_EMPTY='░'
 
 mkdir -p "$OUT_DIR"
+LOG_DIR="$OUT_DIR/logs"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+FAIL_DETAILS=()
+
+# The generated Tetra timing harness is written by a small Python 3 helper.
+# Prefer python3/python when available; fixup_tetra_gen_shell is the fallback.
+PYTHON_BIN=""
+if [[ "${TETRA_BENCH_DISABLE_PYTHON:-0}" == "1" ]]; then
+    PYTHON_BIN=""
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+fi
+
+# Default to native tuning for the generated Tetra benchmark crate, with an
+# automatic portable (empty RUSTFLAGS) retry if the build or binary fails.
+# Override with TETRA_BENCH_RUSTFLAGS=... (set it to empty to force portable).
+TETRA_BENCH_RUSTFLAGS_DEFAULT="${TETRA_BENCH_RUSTFLAGS--C target-cpu=native}"
+RUSTFLAG_CANDIDATES=()
+if [[ -n "$TETRA_BENCH_RUSTFLAGS_DEFAULT" ]]; then
+    RUSTFLAG_CANDIDATES+=("$TETRA_BENCH_RUSTFLAGS_DEFAULT")
+fi
+RUSTFLAG_CANDIDATES+=("")
 
 # Filesystems such as Android's /sdcard are mounted noexec: binaries can be
 # written there but not run. Detect that and stage build artifacts on an
@@ -101,6 +125,9 @@ echo -e "Quick mode: ${GREEN}$QUICK${RESET}"
 echo -e "Colors: ${GREEN}$COLOR${RESET}"
 if [[ "$STAGE_BUILD" == "true" ]]; then
     echo -e "Build staging: ${CYAN}$BUILD_ROOT${RESET} ${DIM}(source filesystem is noexec)${RESET}"
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+    echo -e "${YELLOW}Note: python3 not found; using the built-in shell harness generator.${RESET}"
 fi
 echo ""
 
@@ -211,6 +238,77 @@ append_json() {
     fi
 }
 
+# Pure-shell fallback for fixup_tetra_gen.py, used when Python 3 is absent.
+# Produces the same Rust timing/JSON harness around the generated benchmark.
+fixup_tetra_gen_shell() {
+    local src="$1"
+    local bench_name="$2"
+    local tmp="${src}.shelltmp"
+    local warmup=5
+    local iters=20
+    case "$bench_name" in
+        4d_math) warmup=10; iters=50 ;;
+        compute) warmup=5; iters=50 ;;
+        serialization|relay|phase|native|native_benchmark) warmup=10; iters=50 ;;
+    esac
+
+    awk '
+        /^#!\[allow\(/ { sub(/^#!/, "#"); print; next }
+        /^\/\/ Tetra Benchmark Timing Harness/ { exit }
+        /^\/\/ Tetra entry point/ { exit }
+        { print }
+    ' "$src" > "$tmp" || return 1
+
+    local variants
+    variants=$(grep -oE 'fn[[:space:]]+bench_[A-Za-z0-9_]+[[:space:]]*\(' "$tmp" \
+        | sed -E 's/^fn[[:space:]]+//; s/[[:space:]]*\($//' \
+        | awk '!seen[$0]++') || return 1
+    if [[ -z "$variants" ]]; then
+        echo "ERROR: No benchmark variants found" >&2
+        rm -f "$tmp"
+        return 1
+    fi
+
+    {
+        printf '\n// Tetra Benchmark Timing Harness\n'
+        printf '#[allow(non_snake_case)]\n#[allow(unused_imports)]\n#[allow(unused_variables)]\n#[allow(dead_code)]\n#[allow(unused_mut)]\n#[allow(unused_assignments)]\n'
+        printf 'use std::time::Instant;\nuse std::hint::black_box;\n\n'
+        printf 'fn main() {\n'
+        printf '    let warmup: u64 = if std::env::var("QUICK").is_ok() { 3 } else { %d };\n' "$warmup"
+        printf '    let iters: u64 = if std::env::var("QUICK").is_ok() { 20 } else { %d };\n' "$iters"
+        printf '    let mut results: Vec<(String, f64)> = Vec::new();\n\n'
+        local v vname
+        while IFS= read -r v; do
+            [[ -z "$v" ]] && continue
+            vname="${v#bench_}"
+            printf '    let mut _acc = 0.0f64;\n'
+            printf '    for _s in 0..warmup { _acc += %s(_s as f64); }\n' "$v"
+            printf '    black_box(_acc);\n'
+            printf '    let start_%s = Instant::now();\n' "$v"
+            printf '    _acc = 0.0;\n'
+            printf '    for _s in 0..iters { _acc += black_box(%s(_s as f64)); }\n' "$v"
+            printf '    black_box(_acc);\n'
+            printf '    let elapsed_%s = start_%s.elapsed().as_secs_f64();\n' "$v" "$v"
+            printf '    results.push(("%s".to_string(), elapsed_%s));\n\n' "$vname" "$v"
+        done <<< "$variants"
+        printf '    println!("---JSON-START---");\n'
+        printf '    print!("[");\n'
+        printf '    let mut first = true;\n'
+        printf '    for (name, elapsed) in &results {\n'
+        printf '        if !first { print!(","); }\n'
+        printf '        first = false;\n'
+        printf '        let throughput = if *elapsed > 0.0 { iters as f64 / *elapsed } else { 0.0 };\n'
+        printf '        println!("{{\\"benchmark\\":\\"%s\\",\\"variant\\":\\"{}\\",\\"language\\":\\"Tetra\\",\\"elapsed_sec\\":{:.6},\\"iterations\\":{},\\"throughput_ops_per_sec\\":{:.0}}}", name, elapsed, iters, throughput);\n' "$bench_name"
+        printf '    }\n'
+        printf '    println!("]");\n'
+        printf '    println!("---JSON-END---");\n'
+        printf '}\n'
+    } >> "$tmp" || { rm -f "$tmp"; return 1; }
+
+    mv "$tmp" "$src" || return 1
+    echo "shell harness written ($bench_name)" >&2
+}
+
 for bench_pair in "${BENCHMARKS[@]}"; do
     IFS=':' read -r category binary <<< "$bench_pair"
     
@@ -229,8 +327,11 @@ for bench_pair in "${BENCHMARKS[@]}"; do
             append_json "$json"
             RUN_STATUS+=("$category-C:RUN")
         else
+            rc=$?
+            printf '%s\n' "$output" > "$LOG_DIR/${category}_c.log" 2>/dev/null || true
             echo -ne "${RED}[FAIL]${RESET}"
             RUN_STATUS+=("$category-C:FAIL")
+            FAIL_DETAILS+=("$category-C exited $rc (log: $LOG_DIR/${category}_c.log)")
         fi
     else
         echo -ne "${YELLOW}[N/A]${RESET}"
@@ -250,8 +351,11 @@ for bench_pair in "${BENCHMARKS[@]}"; do
             append_json "$json"
             RUN_STATUS+=("$category-Rust:RUN")
         else
+            rc=$?
+            printf '%s\n' "$output" > "$LOG_DIR/${category}_rust.log" 2>/dev/null || true
             echo -ne "${RED}[FAIL]${RESET}"
             RUN_STATUS+=("$category-Rust:FAIL")
+            FAIL_DETAILS+=("$category-Rust exited $rc (log: $LOG_DIR/${category}_rust.log)")
         fi
     else
         echo -ne "${YELLOW}[N/A]${RESET}"
@@ -266,13 +370,26 @@ for bench_pair in "${BENCHMARKS[@]}"; do
         TETRA_SRC="$SCRIPT_DIR/$binary.tetra"
     fi
     TETRA_GEN="$OUT_DIR/${binary}_generated.rs"
-    
-    if [[ -f "$TETRA_CLI" ]] && [[ -f "$TETRA_SRC" ]]; then
-        if "$TETRA_CLI" "$TETRA_SRC" "$TETRA_GEN" >/dev/null 2>&1; then
+
+    if [[ ! -f "$TETRA_CLI" || ! -f "$TETRA_SRC" ]]; then
+        echo -ne "${YELLOW}[N/A]${RESET}"
+        RUN_STATUS+=("${category}-Tetra:N/A")
+    else
+        GEN_LOG="$LOG_DIR/${binary}_tetra_codegen.log"
+        rm -f "$TETRA_GEN" 2>/dev/null || true
+        if ! "$TETRA_CLI" "$TETRA_SRC" "$TETRA_GEN" >"$GEN_LOG" 2>&1 || [[ ! -s "$TETRA_GEN" ]]; then
+            echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
+            RUN_STATUS+=("${category}-Tetra:NO-COMPILE")
+            FAIL_DETAILS+=("$category-Tetra codegen failed (log: $GEN_LOG)")
+        else
             TMP_CRATE="$BUILD_ROOT/tetra_${binary}_crate"
-            mkdir -p "$TMP_CRATE/src"
-            
-            cat > "$TMP_CRATE/Cargo.toml" <<TOML
+            SETUP_OK=true
+            mkdir -p "$TMP_CRATE/src" 2>/dev/null || SETUP_OK=false
+            if [[ "$SETUP_OK" == "true" ]]; then
+                cp "$TETRA_GEN" "$TMP_CRATE/src/main.rs" 2>/dev/null || SETUP_OK=false
+            fi
+            if [[ "$SETUP_OK" == "true" ]]; then
+                cat > "$TMP_CRATE/Cargo.toml" <<TOML || SETUP_OK=false
 [package]
 name = "tetra_bench_${binary}"
 version = "0.1.0"
@@ -286,40 +403,67 @@ panic = "abort"
 overflow-checks = false
 debug-assertions = false
 TOML
-            
-            # Wrap with JSON timing harness
-            cp "$TETRA_GEN" "$TMP_CRATE/src/main.rs"
-            python3 "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "$category" >/dev/null 2>&1
-            
-            # Native CPU + aggressive LLVM opts for the generated crate only
-            if (cd "$TMP_CRATE" && RUSTFLAGS="-C target-cpu=native -C llvm-args=-enable-dfa-jump-thread" cargo build --release >/dev/null 2>&1); then
-                TETRA_BIN="$TMP_CRATE/target/release/tetra_bench_${binary}"
-                if [[ "$QUICK" == "true" ]]; then
-                    cmd_out=$(QUICK=1 "$TETRA_BIN" 2>&1) ; rc=$?
+            fi
+            FIX_LOG="$LOG_DIR/${binary}_tetra_harness.log"
+            if [[ "$SETUP_OK" == "true" ]]; then
+                if [[ -n "$PYTHON_BIN" ]]; then
+                    "$PYTHON_BIN" "$SCRIPT_DIR/fixup_tetra_gen.py" "$TMP_CRATE/src/main.rs" "$category" >"$FIX_LOG" 2>&1 || SETUP_OK=false
                 else
-                    cmd_out=$("$TETRA_BIN" 2>&1) ; rc=$?
+                    fixup_tetra_gen_shell "$TMP_CRATE/src/main.rs" "$category" >"$FIX_LOG" 2>&1 || SETUP_OK=false
                 fi
-                output="$cmd_out"
-                if [[ $rc -eq 0 ]]; then
+            fi
+            if [[ "$SETUP_OK" != "true" ]]; then
+                echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
+                RUN_STATUS+=("${category}-Tetra:NO-COMPILE")
+                FAIL_DETAILS+=("$category-Tetra harness setup failed (logs: $LOG_DIR/${binary}_tetra_*.log)")
+            else
+                TETRA_OK=false
+                TETRA_BUILT=false
+                TETRA_LAST_RC=0
+                output=""
+                attempt=0
+                for rustflags in "${RUSTFLAG_CANDIDATES[@]}"; do
+                    attempt=$((attempt + 1))
+                    BUILD_LOG="$LOG_DIR/${binary}_tetra_build_${attempt}.log"
+                    RUN_LOG="$LOG_DIR/${binary}_tetra_run_${attempt}.log"
+                    if ! (cd "$TMP_CRATE" && RUSTFLAGS="$rustflags" cargo build --release >"$BUILD_LOG" 2>&1); then
+                        continue
+                    fi
+                    TETRA_BUILT=true
+                    TETRA_BIN="$TMP_CRATE/target/release/tetra_bench_${binary}"
+                    if [[ ! -x "$TETRA_BIN" ]]; then
+                        continue
+                    fi
+                    if [[ "$QUICK" == "true" ]]; then
+                        if output=$(QUICK=1 "$TETRA_BIN" 2>&1); then rc=0; else rc=$?; fi
+                    else
+                        if output=$("$TETRA_BIN" 2>&1); then rc=0; else rc=$?; fi
+                    fi
+                    printf '%s\n' "$output" > "$RUN_LOG" 2>/dev/null || true
+                    if [[ $rc -eq 0 ]]; then
+                        TETRA_OK=true
+                        TETRA_LAST_RC=0
+                        break
+                    else
+                        TETRA_LAST_RC=$rc
+                    fi
+                done
+                if [[ "$TETRA_OK" == "true" ]]; then
                     echo -ne "${GREEN}[RUN]${RESET}"
                     json=$(extract_json_from_output "$output")
                     append_json "$json"
-                    RUN_STATUS+=("$category-Tetra:RUN")
-                else
+                    RUN_STATUS+=("${category}-Tetra:RUN")
+                elif [[ "$TETRA_BUILT" == "true" ]]; then
                     echo -ne "${YELLOW}[NO-EXEC]${RESET}"
-                    RUN_STATUS+=("$category-Tetra:NO-EXEC")
+                    RUN_STATUS+=("${category}-Tetra:NO-EXEC")
+                    FAIL_DETAILS+=("$category-Tetra exited $TETRA_LAST_RC after build (logs: $LOG_DIR/${binary}_tetra_run_*.log)")
+                else
+                    echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
+                    RUN_STATUS+=("${category}-Tetra:NO-COMPILE")
+                    FAIL_DETAILS+=("$category-Tetra crate build failed (logs: $LOG_DIR/${binary}_tetra_build_*.log)")
                 fi
-            else
-                echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
-                RUN_STATUS+=("$category-Tetra:NO-COMPILE")
             fi
-        else
-            echo -ne "${YELLOW}[NO-COMPILE]${RESET}"
-            RUN_STATUS+=("$category-Tetra:NO-COMPILE")
         fi
-    else
-        echo -ne "${YELLOW}[N/A]${RESET}"
-        RUN_STATUS+=("$category-Tetra:N/A")
     fi
     echo -e "    ${BOX_VERT}"
     
@@ -474,13 +618,8 @@ SUMMARY_FILE="$OUT_DIR/summary.json"
 
 if [[ -f "$SUMMARY_FILE" ]]; then
     if [[ "$USE_JQ" == "true" ]]; then
-        # ── jq path ──
-        while IFS= read -r line; do
-            benchmark=$(echo "$line" | jq -r '.benchmark // ""')
-            variant=$(echo "$line" | jq -r '.variant // ""')
-            language=$(echo "$line" | jq -r '.language // ""')
-            throughput=$(echo "$line" | jq -r '.throughput_ops_per_sec // 0')
-            
+        # ── jq path: one jq invocation, TSV rows (avoids 4 jq calls per record) ──
+        while IFS=$'\t' read -r benchmark variant language throughput; do
             if [[ -n "$benchmark" ]] && [[ -n "$variant" ]] && [[ -n "$language" ]]; then
                 key="${benchmark}:${variant}"
                 case "$language" in
@@ -489,7 +628,7 @@ if [[ -f "$SUMMARY_FILE" ]]; then
                     "Tetra") tetra_vals["$key"]="$throughput" ;;
                 esac
             fi
-        done < <(jq -c '.[]' "$SUMMARY_FILE" 2>/dev/null)
+        done < <(jq -r '.[] | [(.benchmark // ""), (.variant // ""), (.language // ""), (.throughput_ops_per_sec // 0)] | @tsv' "$SUMMARY_FILE" 2>/dev/null)
     else
         # ── Pure sed fallback: walk individual JSON objects ──
         # Split on "},{" to get individual objects, then extract fields
@@ -648,6 +787,14 @@ echo ""
 echo -e "  ${BOLD}Rendered${RESET}: $total_rendered workloads across C/Rust${DIM}/Tetra${RESET}"
 echo -e "  ${BOLD}Leaders${RESET}: ${GREEN}C Wins: $c_wins${RESET}  ${YELLOW}Rust Wins: $rust_wins${RESET}  ${CYAN}Tetra Wins: $tetra_wins${RESET}"
 
+if [[ ${#FAIL_DETAILS[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "${YELLOW}Issues:${RESET}"
+    for detail in "${FAIL_DETAILS[@]}"; do
+        echo -e "  - $detail"
+    done
+fi
+
 # ============================================================================
 # Summary Footer
 # ============================================================================
@@ -670,8 +817,10 @@ echo -e "  • Rust benchmarks:  ${GREEN}$rust_count/4 completed${RESET}"
 echo -e "  • Tetra benchmarks: ${YELLOW}$tetra_count/6 completed${RESET}"
 echo ""
 echo -e "  Aggregate JSON saved to: ${CYAN}$OUT_DIR/summary.json${RESET}"
-echo -e "  ${DIM}Install jq + bc for richer output:${RESET}"
-echo -e "    Ubuntu/Debian: ${DIM}sudo apt-get install jq bc${RESET}"
-echo -e "    macOS:         ${DIM}brew install jq bc${RESET}"
+if ! command -v jq >/dev/null 2>&1 || ! command -v bc >/dev/null 2>&1; then
+    echo -e "  ${DIM}Install jq + bc for richer output:${RESET}"
+    echo -e "    Ubuntu/Debian: ${DIM}sudo apt-get install jq bc${RESET}"
+    echo -e "    macOS:         ${DIM}brew install jq bc${RESET}"
+fi
 echo ""
 echo -e "${GREEN}Benchmark suite completed!${RESET}"

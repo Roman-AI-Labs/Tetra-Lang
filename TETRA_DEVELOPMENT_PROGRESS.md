@@ -522,3 +522,44 @@ signing.
 - Heap collections/arenas, directory/process APIs, custom native backend,
   self-hosting bootstrap, remote registry, debugger/DAP, full CI/fuzzing/release
   signing.
+
+
+## Benchmark runner reliability fix (2026-12-25)
+
+### Fixed in `benchmarks/benchmark.sh`
+
+- **Silent exit at the first Tetra benchmark**: the generated benchmark binary
+  was run as `cmd_out=$(...); rc=$?` under `set -euo pipefail`, so a nonzero
+  exit (for example SIGILL from native tuning on Termux/PRoot) aborted the whole
+  script before printing any status. Captures are now guarded and failures are
+  reported as `[NO-EXEC]` / `[NO-COMPILE]` with exit code and log paths.
+- **Unguarded harness setup**: `mkdir`, `cp`, `cat`, and the Python harness
+  generator could abort silently after printing `Tetra: `. Every setup step is
+  now checked and reports `[NO-COMPILE]` with logs under `<out-dir>/logs/`.
+- **Python 3 is no longer required**: added a built-in shell/awk harness
+  generator (`fixup_tetra_gen_shell`) used when neither `python3` nor `python`
+  is available (`TETRA_BENCH_DISABLE_PYTHON=1` forces it for testing). The
+  Python helper remains the primary path when available.
+- **Native tuning fallback**: removed the risky
+  `-C llvm-args=-enable-dfa-jump-thread` flag; default `-C target-cpu=native`
+  now automatically retries with portable (empty) `RUSTFLAGS` if the generated
+  crate fails to build or its binary exits nonzero. Override with
+  `TETRA_BENCH_RUSTFLAGS` (empty forces portable).
+- **Faster display on Termux/PRoot**: jq result parsing now makes one TSV jq
+  call instead of four jq processes per JSON record.
+- **Failure visibility**: C/Rust/Tetra failures are collected and printed under
+  `Issues:`; per-attempt logs are written to `<out-dir>/logs/`. Footer only
+  suggests installing jq/bc when either is missing.
+- Updated `docs/benchmark_methodology.md` to document the fallback behavior and
+  flags.
+
+### Validation
+
+- `bash -n benchmarks/benchmark.sh`: OK.
+- Quick mode with default Python harness path: C 4/4, Rust 4/4, Tetra 6/6,
+  29 workloads rendered.
+- Quick mode with `TETRA_BENCH_DISABLE_PYTHON=1` and an invalid primary
+  `TETRA_BENCH_RUSTFLAGS`: shell harness generated, portable fallback built and
+  ran, C 4/4, Rust 4/4, Tetra 6/6, 29 workloads.
+- Full mode (no `--quick`) with shell fallback: C 4/4, Rust 4/4, Tetra 6/6,
+  29 workloads rendered, exit 0.
