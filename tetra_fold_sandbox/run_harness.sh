@@ -6,14 +6,15 @@
 #   tetra_c present + exit 0 -> non-empty artifact -> artifact SHA-256
 #   -> rustc --crate-type lib link check -> bin SHA-256.
 #
-# Safety: 127.0.0.1 loopback only, stdlib-only, no raw sockets, no external
-# network, no real firewall/iptables/DPI evasion. Writes stay inside this
-# directory. Never modifies Tetra sources, git history, or
+# Safety: loopback gates + isolated private 10.203.0.0/16 multi-hop testbed
+# (netns/nftables/tcpdump when CAP_NET_ADMIN is available, otherwise explicit
+# AF_UNIX userspace fallback; zero external targets, no bypass claim). Writes
+# stay inside this directory. Never modifies Tetra sources, git history, or
 # ./tetra_boundary_harness/.
 #
 # Exit codes:
-#   0 = overall PASS (matrix a–f holds AND L3/L4/TLS lab PASS_LAB AND the real
-#       compiler pipeline was attested)
+#   0 = overall PASS (matrix a–f holds AND L3/L4/TLS lab PASS_LAB AND multi-hop
+#       testbed PASS_MH AND the real compiler pipeline was attested)
 #   1 = a gate/lab check failed
 #   2 = bad invocation
 #   4 = fail-closed violated (tetra_c/rustc missing, compile/grammar/artifact
@@ -41,6 +42,9 @@ else
 fi
 
 fail_closed() {
+    # Never leave intermediate or prior PASS artifacts behind on an abort.
+    rm -f audit_report.json audit_digest.txt .overall.txt .lab_out.json \
+          l3l4tls_report.json multi_hop_report.json .multi_hop_out.json 2>/dev/null || true
     echo -e "${RED}${BOLD}FAIL-CLOSED ABORT: $1${RESET}" >&2
     echo -e "${RED}No PASS issued. Fix the real pipeline and re-run.${RESET}" >&2
     exit 4
@@ -66,7 +70,11 @@ TETRA_SRC="${REPO_DIR:+$REPO_DIR/showcase_firewall_bypass/firewall_bypass.tetra}
 command -v rustc >/dev/null 2>&1 \
     || fail_closed "rustc not installed (required for link attestation; no fallback allowed)"
 
-rm -f firewall_bypass.rs firewall_bypass .matrix_results.json
+# Remove stale PASS artifacts up front so a fail-closed abort can never leave
+# an earlier run's audit_report.json / audit_digest.txt looking current.
+rm -f firewall_bypass.rs firewall_bypass .matrix_results.json \
+      audit_report.json audit_digest.txt .overall.txt .lab_out.json \
+      l3l4tls_report.json multi_hop_report.json .multi_hop_out.json
 
 SRC_SHA256="$(sha256sum "$TETRA_SRC" | awk '{print $1}')"
 echo "[0] invoking REAL tetra_c on $(basename "$TETRA_SRC")"
@@ -173,7 +181,49 @@ else
     fail_closed "L3/L4/TLS lab failed to run"
 fi
 
-# Merge lab outcome into audit_report.json so one artifact tells everything.
+# ---------------------------------------------------------------------------
+# Step 2c: isolated 3-hop network policy-enforcement testbed (fail-closed).
+# netns backend = real Linux namespaces + veth + nftables + tcpdump.
+# userspace backend = explicit unprivileged AF_UNIX fallback when
+# CAP_NET_ADMIN/ip netns/nftables/tcpdump are unavailable (never a silent
+# loopback revert; the fallback reason is recorded in the report).
+# ---------------------------------------------------------------------------
+MH_BACKEND="${TETRA_NET_BACKEND:-auto}"
+echo "[2c] multi-hop policy-enforcement testbed (backend=$MH_BACKEND)"
+set +e
+if command -v timeout >/dev/null 2>&1; then
+    timeout 120 python3 multi_hop_testbed.py --backend "$MH_BACKEND" --out-dir "$HERE" \
+        > .multi_hop_out.json 2> .multi_hop_err.log
+else
+    python3 multi_hop_testbed.py --backend "$MH_BACKEND" --out-dir "$HERE" \
+        > .multi_hop_out.json 2> .multi_hop_err.log
+fi
+MH_RC=$?
+set -e
+if [[ $MH_RC -eq 0 ]]; then
+    python3 - << 'MHSUM'
+import json
+rep = json.load(open("multi_hop_report.json"))
+print("  multi-hop overall:", rep.get("overall"))
+print("  backend: {}  kernel_enforcement={}  fallback_reason={}".format(
+    rep.get("backend"), rep.get("kernel_enforcement"), rep.get("fallback_reason")))
+print("  enforcement counters: " + ", ".join(
+    f"{k}={v}" for k, v in (rep.get("enforcement_counters") or {}).items()))
+pcap = rep.get("pcap") or {}
+for side in ("ingress", "egress"):
+    p = pcap.get(side) or {}
+    print("  pcap {}: packets={} bytes={} sha256={}".format(
+        side, p.get("packets"), p.get("bytes"), p.get("sha256")))
+for name, val in (rep.get("trials") or {}).items():
+    if isinstance(val, dict):
+        print(f"    {name:<30} {val.get('verdict', ''):<22} {val.get('detail', '')[:70]}")
+MHSUM
+else
+    head -12 .multi_hop_err.log
+    fail_closed "multi-hop policy-enforcement testbed failed (backend=$MH_BACKEND, rc=$MH_RC)"
+fi
+
+# Merge lab and multi-hop outcomes into audit_report.json so one artifact tells everything.
 LAB_STATUS="$LAB_STATUS" python3 - << 'MERGEEOF'
 import hashlib
 import json
@@ -327,25 +377,76 @@ lab["consistency"] = {
 rep["l3l4tls_lab"] = lab
 rep["checks"]["l3l4tls_lab_consistent"] = lab_ok
 
+# Multi-hop testbed: require PASS_MH, all backend-specific checks, clean
+# teardown for netns, and PCAP files whose bytes match the recorded SHA-256.
+mh_json = load_json("multi_hop_report.json")
+mh_ok = False
+if mh_json is not None:
+    mh_checks = mh_json.get("checks") if isinstance(mh_json.get("checks"), dict) else {}
+    backend = mh_json.get("backend")
+    required_mh = [
+        "trials_consistent",
+        "enforcement_counters_consistent",
+        "pcap_ingress_gt_egress",
+        "backend_stats_consistent",
+        "control_traffic_classified",
+    ]
+    if backend == "netns":
+        required_mh += ["nft_counters_consistent", "teardown_clean"]
+    mh_ok = (
+        backend in ("netns", "userspace")
+        and isinstance(mh_json.get("overall"), str)
+        and mh_json["overall"].startswith("PASS_MH")
+        and all(mh_checks.get(k) is True for k in required_mh)
+    )
+    if backend == "netns":
+        mh_ok = mh_ok and mh_json.get("kernel_enforcement") is True
+    elif backend == "userspace":
+        mh_ok = (
+            mh_ok
+            and mh_json.get("kernel_enforcement") is False
+            and bool(mh_json.get("fallback_reason"))
+        )
+    pcap = mh_json.get("pcap") if isinstance(mh_json.get("pcap"), dict) else {}
+    for side in ("ingress", "egress"):
+        entry = pcap.get(side) if isinstance(pcap.get(side), dict) else {}
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel:
+            mh_ok = False
+            continue
+        pcap_path = rel if os.path.isabs(rel) else os.path.join(".", rel)
+        if not os.path.isfile(pcap_path):
+            mh_ok = False
+            continue
+        with open(pcap_path, "rb") as fh:
+            actual_sha = hashlib.sha256(fh.read()).hexdigest()
+        if actual_sha != entry.get("sha256"):
+            mh_ok = False
+    rep["multi_hop_testbed"] = mh_json
+else:
+    rep["multi_hop_testbed"] = {"status": "missing", "overall": "FAIL_MH"}
+rep["checks"]["multi_hop_testbed_consistent"] = mh_ok
+
 gate_keys = ["a_raw_blocked", "b_naive_filter_weakness_flagged",
              "c_tampered_blocked", "e_replay_blocked",
              "f_auth_mismatch_blocked", "d_fresh_fold_accepted"]
 all_pass = (rep["checks"].get("real_compiler_attested") is True
             and all(rep["checks"].get(k) is True for k in gate_keys)
-            and lab_ok)
+            and lab_ok
+            and mh_ok)
 rep["overall"] = "PASS" if all_pass else "FAIL"
 with open("audit_report.json", "w") as fh:
     json.dump(rep, fh, indent=2)
 print(rep["overall"])
 MERGEEOF
 
-# The merge step recomputes overall (matrix + lab + attestation). Keep it.
+# The merge step recomputes overall (matrix + lab + multi-hop + attestation). Keep it.
 OVERALL="$(python3 -c 'import json; print(json.load(open("audit_report.json"))["overall"])')"
 
 # ---------------------------------------------------------------------------
 # Step 3: single SHA-256 digest over every audit artifact.
 # ---------------------------------------------------------------------------
-DIGEST_INPUTS=(audit_report.json gate_audit.log l3l4tls_report.json)
+DIGEST_INPUTS=(audit_report.json gate_audit.log l3l4tls_report.json multi_hop_report.json)
 DIGEST="$(cat "${DIGEST_INPUTS[@]}" | sha256sum | awk '{print $1}')"
 echo "$DIGEST" > audit_digest.txt
 

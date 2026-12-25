@@ -72,6 +72,12 @@ report = {
     "checks": checks,
     "overall": overall,
     "require_real_tetra": (require_real == "1"),
+    # Merged by run_harness.sh from multi_hop_report.json (netns or explicit
+    # userspace AF_UNIX fallback) with enforcement counters + PCAP SHA-256s.
+    "multi_hop_testbed": {
+        "status": "pending_merge",
+        "note": "populated by run_harness.sh from multi_hop_report.json",
+    },
     "results": results,
     "attack_surface": {
         "killed_by_schema_gate": [

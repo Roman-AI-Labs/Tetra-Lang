@@ -601,3 +601,62 @@ signing.
   all checks True including `l3l4tls_lab_consistent=True`, overall `PASS`,
   audit digest `0557114b74600c0f4b0f6dede2d6a302f55840829bb20a13e9d18bf3c400c484`
   (recomputable from `audit_report.json + gate_audit.log + l3l4tls_report.json`).
+
+
+## Isolated multi-hop network policy-enforcement testbed (2026-12-25)
+
+### Added
+
+- `tetra_fold_sandbox/multi_hop_testbed.py`: isolated 3-hop topology
+  (`client -> stateful gateway -> TLS backend`) on private
+  `10.203.10.0/24` and `10.203.20.0/24` subnets, no default routes, zero
+  external targets.
+  - `netns` backend (Linux root/CAP_NET_ADMIN): real network namespaces, veth
+    pairs, stateful nftables forward chain (conntrack, explicit allow 9443,
+    drop 9444, TCP-RST reject 9445, ICMP admin-prohibited reject for blocked IP
+    10.203.20.99, default drop), synchronized `tcpdump` ingress/egress PCAPs,
+    parsed `nft -j list ruleset` counters, real TLS 1.2/1.3 backend with
+    SNI/ALPN enforcement, and verified clean namespace teardown.
+  - `userspace` backend (explicit PRoot/Termux unprivileged fallback): 3 nodes
+    over private AF_UNIX virtual links (no loopback TCP shortcuts), stateful
+    gateway policy, inline passive TLS ClientHello SNI/ALPN DPI, real
+    end-to-end TLS 1.2/1.3 handshakes, synthetic Ethernet/IPv4/TCP ingress/egress
+    PCAPs, and explicit `kernel_enforcement=false` + `fallback_reason`.
+- `tetra_fold_sandbox/mh_workers.py`: netns namespace workers (TLS/HTTP backend
+  with blocked-port tripwires, client trials, direct backend probes).
+- `tetra_fold_sandbox/MULTI_HOP_TESTBED.md`: topology, telemetry schema,
+  fail-closed rules, privilege constraints, Linux Mint/root and Docker
+  `--privileged` paths, and explicit AF_UNIX fallback documentation.
+- `run_harness.sh` Step 2c runs the testbed, merges enforcement counters, PCAP
+  SHA-256 digests, backend stats, control-traffic classification
+  (naive-filter miss vs. policy-gate decision), and `multi_hop_testbed_consistent`
+  into `audit_report.json`; `multi_hop_report.json` is included in
+  `audit_digest.txt`. Stale PASS artifacts are removed at start/fail-closed
+  abort.
+- `harness_report.py` initializes the `multi_hop_testbed` section for merge;
+  `firewall_bypass.sh` requires the new sandbox pieces and documents
+  `TETRA_NET_BACKEND=auto|netns|userspace`.
+- `README.md`, `VERDICT.md`, and `.gitignore` updated for the multi-hop
+  testbed and generated PCAP/report artifacts.
+
+### Validation (this PRoot environment)
+
+- `--backend auto`: netns prerequisites correctly detected as unavailable
+  (`CapEff lacks CAP_NET_ADMIN`), explicit userspace fallback selected;
+  `multi_hop_report.json` `PASS_MH` (`kernel_enforcement=false`,
+  `fallback_reason` recorded); 11 trials consistent, policy counters
+  `connections=9, forwarded=3, dropped=6` (drop categories sum to 6), PCAP
+  ingress packets 32 > egress packets 18, both PCAP SHA-256s recomputed and
+  matched, backend stats `http_200=2, http_403=2, unexpected_accepts=0`.
+- `TETRA_NET_BACKEND=netns`: fail-closed exit 4 with actionable message and no
+  stale PASS artifacts (audit_report/audit_digest/lab/multi-hop reports removed).
+- Full `showcase_firewall_bypass/firewall_bypass.sh` (auto fallback): overall
+  `PASS`, all checks True including `l3l4tls_lab_consistent=True` and
+  `multi_hop_testbed_consistent=True`; audit digest
+  `cf027b401ed2b96a5527727169f9811332fa61ef03107861d00f42078a5434b7`
+  recomputed and matched.
+- **Environment limitation:** this PRoot/Android container has no
+  `CAP_NET_ADMIN`/`CAP_NET_RAW`; the real `netns` + nftables + tcpdump backend
+  is implemented and gated fail-closed but could not be executed here. Run it
+  on Linux Mint/root or the documented Docker `--privileged` path with
+  `TETRA_NET_BACKEND=netns`.

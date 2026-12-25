@@ -34,6 +34,10 @@ tetra_fold_sandbox/.overall.txt
 tetra_fold_sandbox/audit_digest.txt
 tetra_fold_sandbox/audit_report.json
 tetra_fold_sandbox/l3l4tls_report.json
+tetra_fold_sandbox/multi_hop_report.json
+tetra_fold_sandbox/multi_hop_nft_ruleset.txt
+tetra_fold_sandbox/multi_hop_pcaps/
+tetra_fold_sandbox/.multi_hop_out.json
 
 # Logs, backups, local state, keys
 *.log

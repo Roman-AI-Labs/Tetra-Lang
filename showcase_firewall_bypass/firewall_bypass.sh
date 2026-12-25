@@ -10,17 +10,27 @@
 # gate/lab check fails anywhere in the chain, this script exits nonzero and NO
 # PASS is issued.
 #
-# Safety: loopback-only (127.0.0.1). No external sockets, no raw-socket
-# tricks, no real firewall/iptables/DPI evasion. This script never modifies
-# Tetra sources, git history, or ./tetra_boundary_harness/; all artifacts land
-# in ../tetra_fold_sandbox/.
+# Safety: local/isolated lab only (loopback gates + private 10.203.0.0/16
+# multi-hop subnets in the netns backend; AF_UNIX fallback when unprivileged).
+# Zero external targets, no external sockets, no firewall-bypass claim. This
+# script never modifies Tetra sources, git history, or
+# ./tetra_boundary_harness/; all artifacts land in ../tetra_fold_sandbox/.
 #
 # Usage:
 #   ./firewall_bypass.sh    # full fail-closed run (no arguments accepted)
 #
+# Environment:
+#   TETRA_NET_BACKEND=auto|netns|userspace   (default: auto)
+#     auto      uses real netns+nftables+tcpdump when CAP_NET_ADMIN is present;
+#               otherwise uses the explicit isolated AF_UNIX userspace fallback
+#     netns     fail-closed (exit 4) unless real kernel enforcement is available
+#     userspace force the unprivileged AF_UNIX 3-hop fallback
+#
 # The run includes, in order: sandbox verification -> real tetra_c precheck ->
 # schema-gate matrix (a-f) -> L3/L4/TLS classroom lab (real loopback sockets
-# + TLS via l3l4tls_lab.py) -> unified audit digest over all artifacts.
+# + TLS via l3l4tls_lab.py) -> isolated 3-hop multi-hop policy testbed
+# (netns/nftables/tcpdump or explicit userspace AF_UNIX fallback) -> unified
+# audit digest over all artifacts.
 #
 # Exit codes: 0 = overall PASS (full chain attested), 1 = gate/lab FAIL,
 #             2 = bad args / missing sandbox pieces, 4 = fail-closed violation
@@ -87,7 +97,7 @@ echo
 # Nothing is stubbed or faked here — missing pieces are a hard stop (exit 2).
 # ---------------------------------------------------------------------------
 mkdir -p "$SANDBOX_DIR"
-REQUIRED=(gate_server.py harness_matrix.py harness_report.py run_harness.sh)
+REQUIRED=(gate_server.py harness_matrix.py harness_report.py run_harness.sh multi_hop_testbed.py mh_workers.py)
 MISSING=()
 for f in "${REQUIRED[@]}"; do
     [[ -f "$SANDBOX_DIR/$f" ]] || MISSING+=("$f")
@@ -126,7 +136,7 @@ fi
 # The harness is fail-closed and takes no arguments.
 # ---------------------------------------------------------------------------
 echo
-echo "[3] sandbox harness (strict :9400 / naive :9401, matrix a-f, L3/L4/TLS lab)"
+echo "[3] sandbox harness (strict :9400 / naive :9401, matrix a-f, L3/L4/TLS lab, multi-hop testbed)"
 echo "----------------------------------------------------------------------"
 set +e
 TETRA_COMPILE_STATUS="$TETRA_STATUS" bash "$SANDBOX_DIR/run_harness.sh"

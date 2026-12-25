@@ -217,11 +217,15 @@ tetra_c exit 0
   -> unified digest
 ```
 
-Each run writes a single SHA-256 digest to `tetra_fold_sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json`. It is independently recomputable:
+Each run writes a single SHA-256 digest to `tetra_fold_sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json` + `multi_hop_report.json`. It is independently recomputable:
 
 ```bash
-cat tetra_fold_sandbox/audit_report.json tetra_fold_sandbox/gate_audit.log tetra_fold_sandbox/l3l4tls_report.json | sha256sum
+cat tetra_fold_sandbox/audit_report.json tetra_fold_sandbox/gate_audit.log tetra_fold_sandbox/l3l4tls_report.json tetra_fold_sandbox/multi_hop_report.json | sha256sum
 ```
+
+### Isolated 3-hop policy-enforcement testbed
+
+`tetra_fold_sandbox/multi_hop_testbed.py` moves beyond the loopback gates with an isolated three-node topology (`client -> stateful gateway -> TLS backend`) on private `10.203.10.0/24` and `10.203.20.0/24` subnets, with no default routes and zero external targets. On Linux with `CAP_NET_ADMIN` (`TETRA_NET_BACKEND=netns`) it creates real network namespaces, veth pairs, a stateful nftables conntrack/allow/drop/reject gateway, synchronized `tcpdump` ingress/egress PCAPs, and nft rule counters. On PRoot/Termux/Android without `CAP_NET_ADMIN`, `auto` selects an explicit isolated AF_UNIX userspace fallback (inline TLS SNI/ALPN DPI, stateful policy, synthetic PCAPs, `kernel_enforcement=false`, recorded `fallback_reason`) rather than silently reverting to loopback; forcing `TETRA_NET_BACKEND=netns` fails closed with exit 4. See `tetra_fold_sandbox/MULTI_HOP_TESTBED.md` for the topology, telemetry, Docker/Linux Mint paths, and privilege constraints.
 
 If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` cannot compile, the run fails closed: no stub, no reference implementation stand-in, no PASS. This property is tested by removing the compiler binary and confirming the exit path.
 
@@ -307,6 +311,8 @@ tetra_fold_sandbox/         The auditable policy-gate harness
   harness_report.py           fail-closed report builder (PASS or FAIL, no partial)
   run_harness.sh              orchestrator: attest -> matrix -> lab -> digest
   l3l4tls_lab.py              real-socket L3/L4/TLS classroom lab
+  multi_hop_testbed.py        isolated 3-hop netns/nftables/tcpdump or AF_UNIX fallback testbed
+  MULTI_HOP_TESTBED.md        multi-hop topology, telemetry, privilege/fallback guide
   VERDICT.md                  the full analysis behind the central claim
 ```
 

@@ -191,3 +191,36 @@ Adversarial probing of the original lab found several weak spots, now fixed:
   sandbox/repo whether `tetra_fold_sandbox/` is a sibling or inside the repo,
   and honor a `TETRA_CLI` override for build locations outside the checkout.
 
+## Isolated multi-hop testbed (beyond loopback)
+
+The loopback lab above remains the regression baseline for the HTTP schema
+gates (`:9400`/`:9401`) and the classroom trials. A separate isolated 3-hop
+testbed (`multi_hop_testbed.py`, documented in `MULTI_HOP_TESTBED.md`) adds a
+`client -> gateway -> backend` topology on private `10.203.10.0/24` and
+`10.203.20.0/24` subnets with no default routes and zero external targets:
+
+- **`netns` backend (Linux root/CAP_NET_ADMIN):** real network namespaces, veth
+  pairs, stateful nftables forward chain (conntrack, explicit allow on 9443,
+  explicit drop on 9444, TCP-RST reject on 9445, ICMP admin-prohibited reject
+  for blocked IP `10.203.20.99`, default drop), synchronized `tcpdump` PCAPs on
+  both gateway interfaces, parsed nft counters, real TLS 1.2/1.3 backend with
+  SNI/ALPN enforcement, and clean namespace teardown verification.
+- **`userspace` backend (explicit unprivileged fallback for PRoot/Termux):**
+  three isolated nodes over `AF_UNIX` virtual links in a private temp
+  directory (no loopback TCP shortcuts), stateful gateway policy, inline
+  passive TLS ClientHello SNI/ALPN DPI, real end-to-end TLS 1.2/1.3 handshakes,
+  and synchronized ingress/egress PCAPs. Reported with
+  `kernel_enforcement=false` and an explicit `fallback_reason`; never a silent
+  loopback revert.
+- **Fail-closed integration:** `run_harness.sh` runs the testbed as Step 2c,
+  merges enforcement counters, PCAP SHA-256 digests, control-traffic
+  classification (naive-filter miss vs. policy-gate decision), and backend
+  checks into `audit_report.json`, requires `multi_hop_testbed_consistent=True`
+  for overall `PASS`, and includes `multi_hop_report.json` in the unified audit
+  digest. `TETRA_NET_BACKEND=netns` fails closed (exit 4) when kernel
+  enforcement is unavailable.
+- **Honest boundary:** folded-envelope acceptance by the allowed policy path
+  remains cooperation under policy; blocked IP/port, wrong SNI/ALPN, non-TLS
+  payloads, and raw markers are blocked or denied. No firewall-bypass claim is
+  made.
+
