@@ -458,3 +458,10 @@ directory/process APIs, full LLVM coverage for MultiVector/HTTP/complex enum
 patterns/untyped+capturing closures, custom native backend, self-hosting
 bootstrap, remote package registry, debugger/DAP, full CI/fuzzing/release
 signing.
+
+### Release validation and CI
+
+- Added `scripts/release_check.sh` (build, Rust tests, backend parity, CLI
+  validation, benchmark smoke/full) — `--quick` run passed.
+- Added `.github/workflows/ci.yml` for Linux CI with Rust tests, conformance +
+  backend parity, CLI validation, and benchmark smoke.

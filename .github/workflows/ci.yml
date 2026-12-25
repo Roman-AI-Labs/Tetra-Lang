@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install clang (optional LLVM backend parity)
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Build compiler
+        run: cargo build --release --bin Tetra --bin tetra_c
+      - name: Rust tests
+        run: cargo test --release
+      - name: Tetra conformance + backend parity
+        run: TETRA_BIN="$PWD/target/release/Tetra" bash tests/backend_parity.sh
+      - name: CLI validation
+        run: TETRA_BIN="$PWD/target/release/Tetra" bash tests/cli_validation.sh
+      - name: Benchmark smoke
+        run: TETRA_BIN="$PWD/target/release/Tetra" bash benchmarks/benchmark.sh --quick --no-color
