@@ -2,7 +2,9 @@
 """harness_matrix.py — adversarial test matrix for the strict & naive gates.
 Loopback-only (127.0.0.1), stdlib-only. Prints JSON results to stdout."""
 import hashlib
+import hmac
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -10,9 +12,9 @@ import urllib.request
 
 STRICT_URL, NAIVE_URL = sys.argv[1:3]
 
-AUTH_TOKEN = "tetra-sandbox-shared-key"
+AUTH_TOKEN = os.environ.get("TETRA_AUTH_TOKEN", "tetra-sandbox-shared-key")
 FRAME_PREFIX = "TETRAFRAMEv1:"
-FOLD_SALT = b"tetra-loopback-sandbox"
+FOLD_KEY = os.environ.get("TETRA_FOLD_SALT", "tetra-loopback-sandbox").encode("utf-8")
 
 
 def post(url, body):
@@ -35,7 +37,11 @@ def sha256_hex(data: bytes) -> str:
 
 
 def keystamp(phase):
-    return sha256_hex((AUTH_TOKEN + "|phase:" + phase).encode())
+    return hmac.new(
+        AUTH_TOKEN.encode("utf-8"),
+        ("phase:" + phase).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def make_folded_envelope(nonce, phase="A", auth=AUTH_TOKEN, keystamp_phase=None):
@@ -51,12 +57,17 @@ def make_folded_envelope(nonce, phase="A", auth=AUTH_TOKEN, keystamp_phase=None)
         "keystamp": keystamp(kp),
         "handle": 888849,
         "folded": folded,
-        "integrity": sha256_hex(FOLD_SALT + folded.encode()),
+        "integrity": hmac.new(FOLD_KEY, folded.encode("utf-8"),
+                              hashlib.sha256).hexdigest(),
         "nonce": nonce,
     }
     if auth != AUTH_TOKEN:
         # wrong-key probe: keystamp is well-formed for the *claimed* key+phase
-        body["keystamp"] = sha256_hex((auth + "|phase:" + kp).encode())
+        body["keystamp"] = hmac.new(
+            auth.encode("utf-8"),
+            ("phase:" + kp).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
     return body
 
 

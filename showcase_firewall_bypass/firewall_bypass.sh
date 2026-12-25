@@ -27,10 +27,34 @@
 #             (tetra_c/rustc/openssl missing or compile/link failure).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SANDBOX_DIR="$REPO_DIR/../tetra_fold_sandbox"
-TETRA_CLI="$REPO_DIR/target/release/tetra_c"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+if [[ -n "${SANDBOX_DIR:-}" ]]; then
+    SANDBOX_DIR="$(cd "$SANDBOX_DIR" && pwd -P)"
+elif [[ -f "$REPO_DIR/../tetra_fold_sandbox/gate_server.py" ]]; then
+    SANDBOX_DIR="$(cd "$REPO_DIR/../tetra_fold_sandbox" && pwd -P)"
+elif [[ -f "$REPO_DIR/tetra_fold_sandbox/gate_server.py" ]]; then
+    SANDBOX_DIR="$(cd "$REPO_DIR/tetra_fold_sandbox" && pwd -P)"
+elif [[ -d "$REPO_DIR/../tetra_fold_sandbox" ]]; then
+    SANDBOX_DIR="$(cd "$REPO_DIR/../tetra_fold_sandbox" && pwd -P)"
+elif [[ -d "$REPO_DIR/tetra_fold_sandbox" ]]; then
+    SANDBOX_DIR="$(cd "$REPO_DIR/tetra_fold_sandbox" && pwd -P)"
+else
+    SANDBOX_DIR="$REPO_DIR/../tetra_fold_sandbox"
+fi
+TETRA_CLI="${TETRA_CLI:-$REPO_DIR/target/release/tetra_c}"
+if [[ ! -x "$TETRA_CLI" ]]; then
+    for cand in "${HOME:-}/tetra-build3/target/release/tetra_c" \
+                "/root/tetra-build3/target/release/tetra_c" \
+                "${HOME:-}/tetra-build2/target/release/tetra_c" \
+                "/data/data/com.termux/files/home/tetra-build2/target/release/tetra_c"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            TETRA_CLI="$cand"
+            break
+        fi
+    done
+fi
+export TETRA_CLI
 TETRA_SRC="$SCRIPT_DIR/firewall_bypass.tetra"
 
 EXTRA_ARGS=("$@")

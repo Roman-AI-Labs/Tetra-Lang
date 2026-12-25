@@ -20,7 +20,7 @@
 #       failure — aborts with NO PASS and no mutable state emitted as success)
 set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$HERE"
 
 STRICT_URL="http://127.0.0.1:9400"
@@ -49,8 +49,14 @@ fail_closed() {
 # ---------------------------------------------------------------------------
 # Step 0: REAL compiler attestation — mandatory, fail-closed.
 # ---------------------------------------------------------------------------
-REPO_DIR="$(cd "$HERE/../Tetra" 2>/dev/null && pwd || true)"
-TETRA_CLI="${REPO_DIR:+$REPO_DIR/target/release/tetra_c}"
+if [[ -f "$HERE/../showcase_firewall_bypass/firewall_bypass.tetra" ]]; then
+    REPO_DIR="$(cd "$HERE/.." && pwd -P)"
+elif [[ -d "$HERE/../Tetra" ]]; then
+    REPO_DIR="$(cd "$HERE/../Tetra" && pwd -P)"
+else
+    REPO_DIR="$(cd "$HERE/../Tetra" 2>/dev/null && pwd -P || true)"
+fi
+TETRA_CLI="${TETRA_CLI:-${REPO_DIR:+$REPO_DIR/target/release/tetra_c}}"
 TETRA_SRC="${REPO_DIR:+$REPO_DIR/showcase_firewall_bypass/firewall_bypass.tetra}"
 
 [[ -n "${REPO_DIR:-}" && -x "${TETRA_CLI:-/nonexistent}" ]] \
@@ -66,13 +72,13 @@ SRC_SHA256="$(sha256sum "$TETRA_SRC" | awk '{print $1}')"
 echo "[0] invoking REAL tetra_c on $(basename "$TETRA_SRC")"
 echo "    src_sha256=$SRC_SHA256"
 set +e
-"$TETRA_CLI" "$TETRA_SRC" "$HERE/firewall_bypass.rs" > /tmp/tetra_c_out.log 2>&1
+"$TETRA_CLI" "$TETRA_SRC" "$HERE/firewall_bypass.rs" > "$HERE/.tetra_c_out.log" 2>&1
 TETRA_C_RC=$?
 set -e
 
 if [[ $TETRA_C_RC -ne 0 ]]; then
     echo -e "    ${RED}tetra_c REJECTED the source (exit $TETRA_C_RC):${RESET}"
-    sed 's/^/      /' /tmp/tetra_c_out.log | head -8
+    sed 's/^/      /' "$HERE/.tetra_c_out.log" | head -8
     fail_closed "tetra_c exit $TETRA_C_RC (grammar/compile failure; never faked)"
 fi
 [[ -s "$HERE/firewall_bypass.rs" ]] \
@@ -81,8 +87,8 @@ fi
 ARTIFACT_SHA256="$(sha256sum "$HERE/firewall_bypass.rs" | awk '{print $1}')"
 echo "    tetra_c exit=0  artifact_sha256=$ARTIFACT_SHA256"
 
-if ! rustc --edition 2021 --crate-type lib "$HERE/firewall_bypass.rs" -o "$HERE/firewall_bypass" 2>/tmp/rustc_check.log; then
-    sed 's/^/      /' /tmp/rustc_check.log | head -6
+if ! rustc --edition 2021 --crate-type lib "$HERE/firewall_bypass.rs" -o "$HERE/firewall_bypass" 2>"$HERE/.rustc_check.log"; then
+    sed 's/^/      /' "$HERE/.rustc_check.log" | head -6
     fail_closed "rustc link check of tetra_c output FAILED"
 fi
 RUSTC_BIN_SHA256="$(sha256sum "$HERE/firewall_bypass" | awk '{print $1}')"
@@ -97,8 +103,11 @@ echo "    fold_method=$FOLD_METHOD"
 # ---------------------------------------------------------------------------
 # Step 1: start both gates (loopback only).
 # ---------------------------------------------------------------------------
+# Fresh per-run secrets: the committed defaults cannot forge a live run.
+export TETRA_AUTH_TOKEN="${TETRA_AUTH_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_hex(16))')}"
+export TETRA_FOLD_SALT="${TETRA_FOLD_SALT:-$(python3 -c 'import secrets; print(secrets.token_hex(16))')}"
 rm -f gate_audit.log
-python3 gate_server.py > /tmp/tetra_fold_gate.log 2>&1 &
+python3 gate_server.py > "$HERE/.gate_server.log" 2>&1 &
 GATE_PID=$!
 
 cleanup() {
@@ -125,15 +134,42 @@ MATRIX_OVERALL="$(cat .overall.txt)"
 # Step 2b: L3/L4/TLS classroom lab (real loopback sockets + TLS). Fail-closed:
 # the lab MUST run and MUST be self-consistent. openssl is required.
 # ---------------------------------------------------------------------------
-command -v openssl >/dev/null 2>&1 \
-    || fail_closed "openssl not found (required for the L3/L4/TLS lab; no skip allowed)"
+if [[ -s "$HERE/lab_cert.pem" && -s "$HERE/lab_key.pem" ]]; then
+    echo "[2b] reusing existing lab_cert.pem/lab_key.pem (openssl not required)"
+else
+    if ! command -v openssl >/dev/null 2>&1 && [[ -x /usr/bin/openssl ]]; then
+        export PATH="/usr/bin:$PATH"
+    fi
+    command -v openssl >/dev/null 2>&1 \
+        || fail_closed "openssl not found (required to generate the lab cert; place lab_cert.pem/lab_key.pem in $HERE or install openssl; no skip allowed)"
+fi
 
 LAB_STATUS="lab_error(see .lab_err.log)"
-if timeout 40 python3 l3l4tls_lab.py > .lab_out.json 2> .lab_err.log; then
-    LAB_STATUS="PASS_LAB"
-    sed 's/^/  /' .lab_out.json | head -30
+set +e
+if command -v timeout >/dev/null 2>&1; then
+    timeout 40 python3 l3l4tls_lab.py > .lab_out.json 2> .lab_err.log
 else
-    sed 's/^/  /' .lab_err.log | head -8
+    python3 l3l4tls_lab.py > .lab_out.json 2> .lab_err.log
+fi
+LAB_RC=$?
+set -e
+if [[ $LAB_RC -eq 0 ]]; then
+    LAB_STATUS="PASS_LAB"
+    python3 - << 'LABSUM'
+import json
+rep = json.load(open(".lab_out.json"))
+print("  lab overall:", rep.get("overall"))
+stats = rep.get("firewall_stats") or {}
+if stats:
+    print("  firewall stats: " + ", ".join(f"{k}={v}" for k, v in stats.items()))
+for name, val in rep.get("trials", {}).items():
+    if isinstance(val, dict):
+        print(f"    {name:<30} {val.get('verdict', ''):<20} {val.get('reason', '')}")
+    else:
+        print(f"    {name:<30} {val}")
+LABSUM
+else
+    head -8 .lab_err.log
     fail_closed "L3/L4/TLS lab failed to run"
 fi
 
@@ -153,15 +189,26 @@ if os.path.exists("l3l4tls_report.json"):
     lab["trials"] = trials
     lab["self_documentation"] = lab_json.get("self_documentation", {})
     lab["finding"] = lab_json.get("finding", {})
+    lab["firewall_stats"] = lab_json.get("firewall_stats", {})
+    lab["conntrack"] = lab_json.get("conntrack", [])
 rep["l3l4tls_lab"] = lab
 
 expected = {
     "l3_blocked_ip": "L3_BLOCKED_REFUSED",
     "l4_raw_marker": "L4_DROPPED",
+    "l4_blocked_port": "L4_DROPPED",
     "l4_folded_frame": "L4_FORWARDED",
+    "l4_fragmented_clienthello": "L4_FORWARDED",
+    "l4_header_smuggle": "L4_DROPPED",
+    "l4_wrong_sni_dpi": "L4_DROPPED",
+    "l4_wrong_alpn_dpi": "L4_DROPPED",
     "tls_folded_allowed": "TLS_ALLOWED",
     "tls_raw_marker": "TLS_BLOCKED_RST",
-    "tls_wrong_alpn": "TLS_HTTP_DENIED",
+    "tls_wrong_sni": "TLS_BLOCKED_RST",
+    "tls_wrong_sni_server": "TLS_TLS_ALERT",
+    "tls_raw_header_smuggle": "TLS_HTTP_DENIED",
+    "tls_wrong_alpn": "TLS_BLOCKED_RST",
+    "tls_wrong_alpn_server": "TLS_HTTP_DENIED",
 }
 lab_ok = lab_status == "PASS_LAB" and all(trials.get(k) == v for k, v in expected.items())
 rep["checks"]["l3l4tls_lab_consistent"] = lab_ok
@@ -211,6 +258,8 @@ for r in rep["results"]:
 lab = rep.get("l3l4tls_lab", {})
 if lab.get("trials"):
     print("  l3l4tls lab: " + ", ".join("{}={}".format(k, v) for k, v in lab["trials"].items()))
+if lab.get("firewall_stats"):
+    print("  firewall stats: " + ", ".join("{}={}".format(k, v) for k, v in lab["firewall_stats"].items()))
 print("  checks: " + ", ".join("{}={}".format(k, v) for k, v in rep["checks"].items()))
 SUMEOF
 echo -e "  overall: ${BOLD}${OC}${OVERALL}${RESET}"

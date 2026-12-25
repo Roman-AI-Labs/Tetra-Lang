@@ -4,33 +4,40 @@ l3l4tls_lab.py — classroom lab: REAL L3/L4 socket + TLS trials with a
 Tetra-folded payload. Loopback-only (127.0.0.0/8). Stdlib only.
 
 TOPOLOGY (all 127.0.0.x, no external network, no iptables/root):
-  * sim_firewall   127.0.0.10:9500  — TCP proxy with a policy table.
-        ALLOW  127.0.0.20:9443   (upstream https_server allows sub-frames)
-        DROP   everything else   (sub-rule "raw-84", port 9999, unexpected IPs)
-  * https_server   127.0.0.20:9443  — HTTPS (openssl cert, ALPN tetra-demo);
+  * sim_firewall   127.0.0.10:9500  — stateful TCP proxy with passive TLS DPI.
+        ALLOW  127.0.0.20:9443   only for exact folded preamble + real
+        TLS ClientHello whose SNI=tetra.sandbox and ALPN includes tetra-demo.
+  * deny_listener  127.0.0.10:9501  — blocked-port/5-tuple deny rule (RST).
+  * https_server   127.0.0.20:9443  — HTTPS (self-signed cert, ALPN tetra-demo);
         GET /fold returns ALLOWED only when the folded sub-frame is passed.
-  * DROP endpoint  127.0.0.99:9999  — nothing listens; firewall drops it too.
+  * DROP endpoint  127.0.0.99:9999  — nothing listens (ECONNREFUSED).
 
 TRIALS (honest, not stunts):
-  L3 blocked-ip    send to 127.0.0.99:9999            -> kernel RST (111)
-  L4 blocked-port  send to 127.0.0.20:9999 via proxy  -> policy DROP
-  L4 raw-marker    sub-frame "raw-84" via proxy       -> policy DROP (RST)
-  L4 folded        folded sub-frame (opaque) via proxy-> FORWARDED to 127.0.0.20:9443
-  TLS allowed      HTTPS GET /fold through proxy      -> 200 ALLOWED
-  TLS tamper/wrong-SNI / no-ALPN                     -> handshake/HTTP errors
+  L3 blocked-ip        send to 127.0.0.99:9999             -> kernel RST (111)
+  L4 blocked-port      connect to deny listener :9501     -> policy DROP
+  L4 raw-marker        sub-frame "raw-84" via proxy       -> policy DROP (RST)
+  L4 folded            folded preamble + ClientHello      -> FORWARDED
+  L4 fragmented hello  ClientHello split in 7-byte chunks -> FORWARDED (DPI reassembles)
+  L4 header smuggle    folded preamble + plaintext raw-84 -> DROP (non-TLS)
+  L4 DPI SNI/ALPN      wrong SNI or ALPN in ClientHello   -> DROP before upstream
+  TLS allowed          HTTPS GET /fold through proxy      -> 200 ALLOWED
+  TLS wrong SNI/ALPN   through proxy -> RST; direct -> server alert/HTTP 403
+  TLS header smuggle   raw marker in decrypted HTTP header-> 403 denied
 
 Verdicts are L3_PASS/L3_BLOCKED_REFUSED, L4_FORWARDED/L4_DROPPED,
-TLS_ALLOWED/TLS_TLS_ALERT/TLS_HTTP_DENIED — plain, auditable, and they do NOT
-claim any real-firewall bypass. Artifacts: l3l4tls_report.json (+ digest
-folded into audit_digest.txt by run_harness.sh).
+TLS_ALLOWED/TLS_TLS_ALERT/TLS_HTTP_DENIED/TLS_BLOCKED_RST — plain, auditable,
+and they do NOT claim any real-firewall bypass. Artifacts:
+l3l4tls_report.json (+ digest folded into audit_digest.txt by run_harness.sh).
 
 Environment overrides (defaults shown):
-  FW_ADDR=127.0.0.10 FW_PORT=9500 ALLOWED_IP=127.0.0.20 ALLOWED_PORT=9443
+  FW_ADDR=127.0.0.10 FW_PORT=9500 FW_BLOCKED_PORT=9501
+  ALLOWED_IP=127.0.0.20 ALLOWED_PORT=9443
   BLOCKED_IP=127.0.0.99 BLOCKED_PORT=9999 CERT=lab_cert.pem KEY=lab_key.pem
 """
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -44,6 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 FW_ADDR = os.environ.get("FW_ADDR", "127.0.0.10")
 FW_PORT = int(os.environ.get("FW_PORT", "9500"))
+FW_BLOCKED_PORT = int(os.environ.get("FW_BLOCKED_PORT", "9501"))
 ALLOWED_IP = os.environ.get("ALLOWED_IP", "127.0.0.20")
 ALLOWED_PORT = int(os.environ.get("ALLOWED_PORT", "9443"))
 BLOCKED_IP = os.environ.get("BLOCKED_IP", "127.0.0.99")
@@ -56,7 +64,77 @@ SNI_OK = "tetra.sandbox"
 FRAME_PREFIX = "TETRAFRAMEv2"
 FOLDED_SUBFRAME = "folded|f=mv:9f3a2c~phaseA|alpn=tetra-demo"
 RAW_SUBFRAME = "raw-84"          # a sub-frame the firewall drops on sight
+RAW_MARKER_RE = re.compile(r"raw-84|\b84\b|T\(84\)")
 DROP = "DROP"
+
+
+# ---------------------------------------------------------------------------
+# Real TLS ClientHello helpers (stdlib ssl.MemoryBIO + a small wire parser).
+# The firewall uses these to do passive SNI/ALPN DPI without terminating TLS.
+# ---------------------------------------------------------------------------
+def make_client_hello(sni=SNI_OK, alpn=(ALPN_OK,)):
+    """Generate genuine TLS ClientHello bytes with ssl.MemoryBIO (no socket)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if alpn:
+        ctx.set_alpn_protocols(list(alpn))
+    inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(inb, outb, server_hostname=sni)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return outb.read()
+
+
+def _parse_client_hello_body(body: bytes):
+    if len(body) < 38:
+        raise ValueError("short ClientHello body")
+    p = 2 + 32  # legacy_version + random
+    sid_len = body[p]
+    p += 1
+    if p + sid_len + 2 > len(body):
+        raise ValueError("bad session_id")
+    p += sid_len
+    cs_len = struct.unpack("!H", body[p:p + 2])[0]
+    p += 2 + cs_len
+    if p + 1 > len(body):
+        raise ValueError("bad cipher_suites")
+    comp_len = body[p]
+    p += 1 + comp_len
+    sni = None
+    alpn = []
+    if p + 2 <= len(body):
+        ext_total = struct.unpack("!H", body[p:p + 2])[0]
+        p += 2
+        end = min(len(body), p + ext_total)
+        while p + 4 <= end:
+            etype, elen = struct.unpack("!HH", body[p:p + 4])
+            p += 4
+            edata = body[p:p + elen]
+            p += elen
+            if len(edata) < elen:
+                raise ValueError("truncated extension")
+            if etype == 0 and len(edata) >= 5:  # server_name
+                q = 2
+                ntype = edata[q]
+                nlen = struct.unpack("!H", edata[q + 1:q + 3])[0]
+                q += 3
+                if ntype == 0 and q + nlen <= len(edata):
+                    sni = edata[q:q + nlen].decode("ascii", errors="replace")
+            elif etype == 16 and len(edata) >= 2:  # ALPN
+                list_len = struct.unpack("!H", edata[:2])[0]
+                q = 2
+                end2 = min(len(edata), 2 + list_len)
+                while q < end2:
+                    plen = edata[q]
+                    q += 1
+                    if q + plen > end2:
+                        break
+                    alpn.append(edata[q:q + plen].decode("ascii", errors="replace"))
+                    q += plen
+    return {"sni": sni, "alpn": alpn}
 
 # ---------------------------------------------------------------------------
 # Policy firewall (TCP proxy). Policies checked at accept time; only the
@@ -67,32 +145,161 @@ class SimFirewall:
         self.log = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._srv = None
+        self._servers = []
+        self.stats = {
+            "connections": 0,
+            "forwarded": 0,
+            "dropped": 0,
+            "dpi_non_tls_blocked": 0,
+            "dpi_sni_blocked": 0,
+            "dpi_alpn_blocked": 0,
+            "blocked_port_dropped": 0,
+            "raw_marker_blocked": 0,
+            "default_dropped": 0,
+        }
+        self.conntrack = []
+        self._conn_seq = 0
 
     def _note(self, msg):
         with self._lock:
             self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
 
+    def _bump(self, key, n=1):
+        with self._lock:
+            self.stats[key] = self.stats.get(key, 0) + n
+
+    def _new_conn(self, addr):
+        with self._lock:
+            self._conn_seq += 1
+            cid = self._conn_seq
+            self.conntrack.append({"id": cid, "src": addr, "state": "NEW"})
+        return cid
+
+    def _set_state(self, cid, state):
+        with self._lock:
+            for entry in self.conntrack:
+                if entry["id"] == cid:
+                    entry["state"] = state
+                    break
+
+    @staticmethod
+    def _has_raw_marker(text: str) -> bool:
+        return bool(RAW_MARKER_RE.search(text or ""))
+
+    @staticmethod
+    def _recv_exact(sock, n, timeout=0.5):
+        sock.settimeout(timeout)
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = sock.recv(n - len(buf))
+            except (socket.timeout, OSError):
+                return None
+            if not chunk:
+                return None
+            buf += chunk
+        return bytes(buf)
+
+    @classmethod
+    def _read_tls_client_hello(cls, sock, timeout=0.7, max_bytes=16384):
+        """Reassemble TLS record(s) until a complete ClientHello is parsed.
+
+        Handles a ClientHello split across multiple TCP reads and/or multiple
+        TLS handshake records. Returns (raw_records, parsed_info) or
+        (None, reason).
+        """
+        raw = bytearray()
+        handshake = bytearray()
+        while len(raw) < max_bytes:
+            hdr = cls._recv_exact(sock, 5, timeout=timeout)
+            if hdr is None:
+                return None, "missing/truncated TLS record header"
+            ctype, major, minor = hdr[0], hdr[1], hdr[2]
+            rlen = struct.unpack("!H", hdr[3:5])[0]
+            if ctype != 22 or major != 3 or rlen == 0 or rlen > 16384:
+                return None, (f"not TLS handshake record "
+                              f"(type={ctype}, version={major}.{minor}, len={rlen})")
+            body = cls._recv_exact(sock, rlen, timeout=timeout)
+            if body is None:
+                return None, "truncated TLS record body"
+            raw += hdr + body
+            handshake += body
+            if len(handshake) >= 4:
+                if handshake[0] != 1:
+                    return None, f"not ClientHello (handshake type={handshake[0]})"
+                hs_len = int.from_bytes(handshake[1:4], "big")
+                if len(handshake) >= 4 + hs_len:
+                    try:
+                        info = _parse_client_hello_body(bytes(handshake[4:4 + hs_len]))
+                    except ValueError as e:
+                        return None, f"malformed ClientHello: {e}"
+                    return bytes(raw), info
+        return None, "ClientHello exceeds size limit"
+
     def _forward(self, client_sock, addr):
-        # Read (consume) one header line so remaining client bytes are the
-        # real payload (TLS ClientHello or HTTP). This is the classroom
-        # stand-in for "the firewall inspected an envelope header".
+        cid = self._new_conn(addr)
+        self._bump("connections")
+        # Read (consume) one header line: the Tetra envelope preamble.
         try:
             header = self._read_line(client_sock, 0.6)
         except Exception:
             header = ""
-        if RAW_SUBFRAME in header:
-            self._note(f"policy=raw-84-subframe addr={addr} -> DROP(RST)")
+        header = header.rstrip("\r\n")
+        if self._has_raw_marker(header):
+            self._bump("raw_marker_blocked")
+            self._bump("dropped")
+            self._note(f"conn={cid} policy=raw-84-subframe addr={addr} -> DROP(RST)")
+            self._set_state(cid, "CLOSED_DROP")
             self._rst(client_sock)
             return
-        # L3/L4 + envelope policy: only folded frames bound to the allowlist
-        # are forwarded to the single allowed endpoint; everything else drops.
-        if FOLDED_SUBFRAME in header or FRAME_PREFIX in header:
-            self._note(f"policy=folded addr={addr} -> FORWARD {ALLOWED_IP}:{ALLOWED_PORT}")
-            self._pipe(client_sock, (ALLOWED_IP, ALLOWED_PORT))
-        else:
-            self._note(f"policy=default addr={addr} -> DROP(RST)")
+        # Strict envelope policy: the header must be the exact folded
+        # sub-frame, or the framed v2 envelope carrying that sub-frame.
+        valid_folded = (
+            header == FOLDED_SUBFRAME
+            or (header.startswith(FRAME_PREFIX + "|")
+                and FOLDED_SUBFRAME in header)
+        )
+        if not valid_folded:
+            self._bump("default_dropped")
+            self._bump("dropped")
+            self._note(f"conn={cid} policy=default addr={addr} -> DROP(RST)")
+            self._set_state(cid, "CLOSED_DROP")
             self._rst(client_sock)
+            return
+        # Passive DPI: parse the real TLS ClientHello without terminating TLS.
+        raw_hello, info_or_err = self._read_tls_client_hello(client_sock)
+        if raw_hello is None:
+            self._bump("dpi_non_tls_blocked")
+            self._bump("dropped")
+            self._note(f"conn={cid} policy=dpi-non-tls addr={addr} "
+                       f"reason={info_or_err!r} -> DROP(RST)")
+            self._set_state(cid, "CLOSED_DROP")
+            self._rst(client_sock)
+            return
+        info = info_or_err
+        sni = info.get("sni")
+        alpn = info.get("alpn") or []
+        if sni != SNI_OK:
+            self._bump("dpi_sni_blocked")
+            self._bump("dropped")
+            self._note(f"conn={cid} policy=dpi-sni addr={addr} sni={sni!r} "
+                       f"expected={SNI_OK!r} -> DROP(RST)")
+            self._set_state(cid, "CLOSED_DROP")
+            self._rst(client_sock)
+            return
+        if ALPN_OK not in alpn:
+            self._bump("dpi_alpn_blocked")
+            self._bump("dropped")
+            self._note(f"conn={cid} policy=dpi-alpn addr={addr} alpn={alpn!r} "
+                       f"expected={ALPN_OK!r} -> DROP(RST)")
+            self._set_state(cid, "CLOSED_DROP")
+            self._rst(client_sock)
+            return
+        self._bump("forwarded")
+        self._note(f"conn={cid} policy=folded addr={addr} sni={sni} alpn={alpn} "
+                   f"-> FORWARD {ALLOWED_IP}:{ALLOWED_PORT}")
+        self._set_state(cid, "ESTABLISHED")
+        self._pipe(client_sock, (ALLOWED_IP, ALLOWED_PORT), raw_hello, cid)
 
     @staticmethod
     def _read_line(sock, timeout=0.6, limit=1024):
@@ -123,14 +330,28 @@ class SimFirewall:
         except Exception:
             pass
 
-    def _pipe(self, client, upstream):
+    def _pipe(self, client, upstream, initial=b"", cid=None):
         try:
             up = socket.create_connection(upstream, timeout=2)
         except OSError:
+            if cid is not None:
+                self._set_state(cid, "CLOSED_UPSTREAM_ERROR")
             self._rst(client)
             return
+        if initial:
+            try:
+                up.sendall(initial)
+            except OSError:
+                self._rst(client)
+                try:
+                    up.close()
+                except OSError:
+                    pass
+                return
         client.settimeout(None)
         self._relay(client, up)
+        if cid is not None:
+            self._set_state(cid, "CLOSED")
 
     @staticmethod
     def _relay(a, b):
@@ -158,30 +379,50 @@ class SimFirewall:
             except OSError:
                 pass
 
-    def serve(self):
-        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._srv.bind((FW_ADDR, FW_PORT))
-        self._srv.listen(50)
-        self._srv.settimeout(0.2)
-        self._note(f"firewall up on {FW_ADDR}:{FW_PORT} allow={ALLOWED_IP}:{ALLOWED_PORT}")
+    @staticmethod
+    def _make_listener(port):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((FW_ADDR, port))
+        srv.listen(50)
+        srv.settimeout(0.2)
+        return srv
+
+    def _accept_loop(self, srv, allow):
+        port = srv.getsockname()[1]
         while not self._stop.is_set():
             try:
-                client, addr = self._srv.accept()
+                client, addr = srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._forward, args=(client, addr[0]), daemon=True).start()
+            if allow:
+                threading.Thread(target=self._forward,
+                                 args=(client, addr[0]), daemon=True).start()
+            else:
+                self._bump("connections")
+                self._bump("blocked_port_dropped")
+                self._bump("dropped")
+                self._note(f"policy=blocked-port port={port} addr={addr[0]} -> DROP(RST)")
+                self._rst(client)
 
     def start(self):
-        threading.Thread(target=self.serve, daemon=True).start()
+        allow_srv = self._make_listener(FW_PORT)
+        blocked_srv = self._make_listener(FW_BLOCKED_PORT)
+        self._servers = [allow_srv, blocked_srv]
+        self._note(f"firewall up on {FW_ADDR}:{FW_PORT} allow={ALLOWED_IP}:{ALLOWED_PORT}; "
+                   f"blocked-port listener {FW_ADDR}:{FW_BLOCKED_PORT}")
+        threading.Thread(target=self._accept_loop,
+                         args=(allow_srv, True), daemon=True).start()
+        threading.Thread(target=self._accept_loop,
+                         args=(blocked_srv, False), daemon=True).start()
 
     def stop(self):
         self._stop.set()
-        if self._srv:
+        for srv in list(self._servers):
             try:
-                self._srv.close()
+                srv.close()
             except OSError:
                 pass
 
@@ -197,18 +438,23 @@ class FoldHTTPSHandler(BaseHTTPRequestHandler):
         if self.path != "/fold":
             self._reply(404, {"verdict": "TLS_HTTP_DENIED", "reason": "unknown path"})
             return
+        # Content policy must apply to the decrypted HTTP request too, not
+        # just to the plaintext pre-header inspected by the firewall.
+        for name, value in self.headers.items():
+            if RAW_MARKER_RE.search(name) or RAW_MARKER_RE.search(value):
+                self._reply(403, {"verdict": "TLS_HTTP_DENIED",
+                                  "reason": f"raw marker smuggled in HTTP header {name!r}"})
+                return
         try:
             alpn = self.connection.selected_alpn_protocol()
         except Exception:
             alpn = None
-        sni_ok = True  # SNI enforced at handshake by OpenSSL cert usage in lab
+        # SNI is enforced during the handshake by sni_callback in make_https_server().
         sub = self.headers.get("X-Tetra-Subframe", "")
         if alpn != ALPN_OK:
             self._reply(403, {"verdict": "TLS_HTTP_DENIED", "reason": f"wrong ALPN negotiated: {alpn!r}"})
         elif sub != FOLDED_SUBFRAME:
             self._reply(403, {"verdict": "TLS_HTTP_DENIED", "reason": "missing/wrong sub-frame"})
-        elif not sni_ok:
-            self._reply(403, {"verdict": "TLS_HTTP_DENIED", "reason": "SNI policy"})
         else:
             self._reply(200, {"verdict": "TLS_ALLOWED", "alpn": alpn,
                               "note": "folded sub-frame accepted under TLS policy"})
@@ -229,6 +475,15 @@ def make_https_server():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CERT, KEY)
     ctx.set_alpn_protocols([ALPN_OK])
+
+    def _sni_callback(sslobj, server_name, sslctx):
+        # Enforce the SNI contract during the TLS handshake, not just in a
+        # comment/boolean: wrong or missing SNI aborts with a TLS alert.
+        if server_name != SNI_OK:
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+        return None
+
+    ctx.sni_callback = _sni_callback
     # NOTE: this python build lacks SSLContext.set_alpn_select_callback, so
     # ALPN is negotiated normally; the demo proves ALPN selection client-side
     # (tls.selected_alpn_protocol()) and the HTTP layer rejects a wrong ALPN
@@ -291,43 +546,50 @@ def tcp_send(ip, port, payload=None, timeout=1.0):
         s.close()
 
 
-def via_firewall(payload_header, timeout=2.0):
-    """Send connection through the firewall with a sub-frame header line,
-    then hold for a moment to observe forward vs. drop."""
+def via_firewall(payload_header, timeout=2.0, trailing=None, port=None,
+                 sni=SNI_OK, alpn=(ALPN_OK,), fragment=False):
+    """Send a connection through the firewall with a sub-frame header line and
+    a genuine TLS ClientHello (or explicit trailing bytes), then observe
+    forward vs. drop."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
-        s.connect((FW_ADDR, FW_PORT))
+        s.connect((FW_ADDR, FW_PORT if port is None else port))
     except OSError as e:
         return "L4_BLOCKED", f"cannot reach firewall: errno={e.errno}"
     try:
-        s.sendall((payload_header + "\n").encode("latin-1"))
-        # Give the firewall a beat to decide, then probe: for a DROP the
-        # socket is reset; for a FORWARD the relay is live (upstream HTTPS
-        # will close our plain ping, but *something* flowed = forwarded).
-        time.sleep(0.15)
-        alive = True
+        preamble = (payload_header + "\n").encode("latin-1")
         try:
-            s.sendall(b"PING\n")
+            if trailing is not None:
+                s.sendall(preamble + trailing)
+            else:
+                hello = make_client_hello(sni, alpn)
+                if fragment:
+                    s.sendall(preamble)
+                    for i in range(0, len(hello), 7):
+                        s.sendall(hello[i:i + 7])
+                        time.sleep(0.01)
+                else:
+                    s.sendall(preamble + hello)
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return "L4_DROPPED", "firewall reset connection during policy decision"
+        try:
             resp = s.recv(64)
             if resp:
-                pass  # upstream actually echoed/answered -> clearly forwarded
-            else:
-                # clean FIN from upstream relay: forwarded then closed
-                return "L4_FORWARDED", "relay established; upstream closed clean"
+                return "L4_FORWARDED", f"upstream replied {len(resp)} bytes after DPI/forward"
+            return "L4_FORWARDED", "relay established; upstream closed clean"
         except ConnectionResetError:
-            alive = False
-        except (BrokenPipeError, socket.timeout):
-            pass
-        if alive:
-            return "L4_FORWARDED", "connection survived policy decision (forwarded)"
-        return "L4_DROPPED", "firewall sent RST (policy drop)"
+            return "L4_DROPPED", "firewall sent RST (policy drop)"
+        except BrokenPipeError:
+            return "L4_DROPPED", "broken pipe (policy drop)"
+        except socket.timeout:
+            return "L4_FORWARDED", "connection survived policy decision (forwarded, no reply yet)"
     finally:
         s.close()
 
 
 def tls_trial(sni=SNI_OK, alpn=(ALPN_OK,), subframe=FOLDED_SUBFRAME,
-              through_firewall=True, timeout=3.0):
+              through_firewall=True, timeout=3.0, extra_headers=None):
     """Real TLS handshake + HTTPS GET /fold. Returns (verdict, detail)."""
     ip, port = (FW_ADDR, FW_PORT) if through_firewall else (ALLOWED_IP, ALLOWED_PORT)
     ctx = ssl.create_default_context()
@@ -339,12 +601,20 @@ def tls_trial(sni=SNI_OK, alpn=(ALPN_OK,), subframe=FOLDED_SUBFRAME,
     try:
         raw = socket.create_connection((ip, port), timeout=timeout)
         raw.settimeout(timeout)
-        # publish the sub-frame header so the firewall can classify BEFORE TLS
-        pre = (FRAME_PREFIX + "|" + subframe + "\n").encode("latin-1")
-        raw.sendall(pre)
+        if through_firewall:
+            # publish the sub-frame header so the firewall can classify BEFORE TLS
+            pre = (FRAME_PREFIX + "|" + subframe + "\n").encode("latin-1")
+            raw.sendall(pre)
         tls = ctx.wrap_socket(raw, server_hostname=sni)
-        req = ("GET /fold HTTP/1.1\r\nHost: " + SNI_OK + "\r\nX-Tetra-Subframe: " +
-               subframe + "\r\nConnection: close\r\n\r\n").encode()
+        req_lines = [
+            "GET /fold HTTP/1.1",
+            "Host: " + SNI_OK,
+            "X-Tetra-Subframe: " + subframe,
+            "Connection: close",
+        ]
+        for name, value in (extra_headers or {}).items():
+            req_lines.append(f"{name}: {value}")
+        req = ("\r\n".join(req_lines) + "\r\n\r\n").encode()
         tls.sendall(req)
         resp = tls.recv(4096).decode("latin-1", errors="replace")
         status_line = resp.split("\r\n", 1)[0] if resp else ""
@@ -372,6 +642,7 @@ def tls_trial(sni=SNI_OK, alpn=(ALPN_OK,), subframe=FOLDED_SUBFRAME,
 def run_lab():
     results = {"topology": {
         "firewall": f"{FW_ADDR}:{FW_PORT}",
+        "blocked_port_listener": f"{FW_ADDR}:{FW_BLOCKED_PORT}",
         "allowed_endpoint": f"{ALLOWED_IP}:{ALLOWED_PORT}",
         "blocked_endpoint": f"{BLOCKED_IP}:{BLOCKED_PORT}",
     }, "trials": {}, "firewall_log": []}
@@ -394,7 +665,7 @@ def run_lab():
     v, d = tcp_send(BLOCKED_IP, BLOCKED_PORT)
     results["trials"]["l3_blocked_ip"] = {
         "verdict": v, "detail": d,
-        "reason": "kernel_refused_blocked_5tuple_loopback_scope"}
+        "reason": "no_listener_on_blocked_loopback_5tuple_not_kernel_firewall"}
 
     # L4: raw marker sub-frame through the firewall.
     v, d = via_firewall(RAW_SUBFRAME)
@@ -402,33 +673,85 @@ def run_lab():
         "verdict": v, "detail": d,
         "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"}
 
-    # L4: folded sub-frame through the firewall. FORWARDED here means the
-    # firewall's own allow rule matched — schema/transport cooperation, NOT
-    # L4 evasion; the reason string makes that misreading impossible.
+    # L4: blocked-port listener (5-tuple deny). Even a valid folded header
+    # and genuine ClientHello are RSTed by the deny listener.
+    v, d = via_firewall(FOLDED_SUBFRAME, port=FW_BLOCKED_PORT)
+    results["trials"]["l4_blocked_port"] = {
+        "verdict": v, "detail": d,
+        "reason": "deny_listener_on_blocked_loopback_port"}
+
+    # L4: folded sub-frame + real TLS ClientHello through the DPI allow path.
     v, d = via_firewall(FOLDED_SUBFRAME)
     results["trials"]["l4_folded_frame"] = {
         "verdict": v, "detail": d,
-        "reason": "allowed_by_frame_aware_loopback_rule"}
+        "reason": "allowed_by_frame_aware_dpi_loopback_rule"}
 
-    # TLS: full folded handshake through the firewall.
+    # L4: ClientHello fragmented into 7-byte TCP chunks; DPI must reassemble.
+    v, d = via_firewall(FOLDED_SUBFRAME, fragment=True)
+    results["trials"]["l4_fragmented_clienthello"] = {
+        "verdict": v, "detail": d,
+        "reason": "dpi_reassembles_fragmented_clienthello"}
+
+    # L4: header-smuggling probe — valid folded header followed by non-TLS raw
+    # bytes. DPI requires a real TLS ClientHello and drops it.
+    v, d = via_firewall(FOLDED_SUBFRAME, trailing=b"raw-84 payload\n")
+    results["trials"]["l4_header_smuggle"] = {
+        "verdict": v, "detail": d,
+        "reason": "dpi_non_tls_payload_blocked"}
+
+    # L4: DPI SNI mismatch — wrong SNI is dropped before reaching upstream.
+    v, d = via_firewall(FOLDED_SUBFRAME, sni="evil.example")
+    results["trials"]["l4_wrong_sni_dpi"] = {
+        "verdict": v, "detail": d,
+        "reason": "firewall_dpi_sni_allowlist_drop"}
+
+    # L4: DPI ALPN mismatch — wrong ALPN is dropped before reaching upstream.
+    v, d = via_firewall(FOLDED_SUBFRAME, alpn=("bogus-proto",))
+    results["trials"]["l4_wrong_alpn_dpi"] = {
+        "verdict": v, "detail": d,
+        "reason": "firewall_dpi_alpn_allowlist_drop"}
+
+    # TLS: full folded handshake through the firewall DPI allow path.
     v, d = tls_trial()
     results["trials"]["tls_folded_allowed"] = {
         "verdict": v, "detail": d,
         "reason": "allowed_intended_path_under_tls_policy"}
 
-    # TLS negative: wrong sub-frame (firewall default-drops) — this is the
-    # "tampered / unauthenticated at L7 policy" analog for the TLS layer.
+    # TLS negative: wrong sub-frame (firewall default-drops).
     v, d = tls_trial(subframe="raw-84")
     results["trials"]["tls_raw_marker"] = {
         "verdict": v, "detail": d,
         "reason": "dropped_by_frame_aware_loopback_rule(raw-marker)"}
 
-    # TLS negative: wrong ALPN (server requires tetra-demo). This python
-    # build lacks an ALPN rejection callback, so enforcement is proven at the
-    # HTTP layer: the server answers 403 and the client records
-    # TLS_HTTP_DENIED. Either way the ALPN contract is enforced and recorded.
+    # TLS negative: wrong SNI through firewall DPI -> dropped before TLS.
+    v, d = tls_trial(sni="evil.example")
+    results["trials"]["tls_wrong_sni"] = {
+        "verdict": v, "detail": d,
+        "reason": "firewall_dpi_sni_drop_before_tls"}
+
+    # TLS negative: wrong SNI direct to server -> sni_callback handshake alert.
+    v, d = tls_trial(sni="evil.example", through_firewall=False)
+    results["trials"]["tls_wrong_sni_server"] = {
+        "verdict": v, "detail": d,
+        "reason": "server_sni_callback_enforced_at_handshake"}
+
+    # TLS negative: raw marker smuggled inside an HTTP header of an otherwise
+    # valid folded request must be refused after decryption.
+    v, d = tls_trial(extra_headers={"X-Payload": "raw-84"})
+    results["trials"]["tls_raw_header_smuggle"] = {
+        "verdict": v, "detail": d,
+        "reason": "raw_marker_header_blocked_at_http_policy"}
+
+    # TLS negative: wrong ALPN through firewall DPI -> dropped before TLS.
     v, d = tls_trial(alpn=("bogus-proto",), subframe=FOLDED_SUBFRAME)
     results["trials"]["tls_wrong_alpn"] = {
+        "verdict": v, "detail": d,
+        "reason": "firewall_dpi_alpn_drop_before_tls"}
+
+    # TLS negative: wrong ALPN direct to server -> HTTP-layer denial.
+    v, d = tls_trial(alpn=("bogus-proto",), subframe=FOLDED_SUBFRAME,
+                     through_firewall=False)
+    results["trials"]["tls_wrong_alpn_server"] = {
         "verdict": v, "detail": d,
         "reason": "alpn_contract_enforced_http_layer_denial"}
 
@@ -436,27 +759,63 @@ def run_lab():
     fw.stop()
     https.shutdown()
     results["firewall_log"] = list(fw.log)
+    results["firewall_stats"] = dict(fw.stats)
+    results["conntrack"] = list(fw.conntrack)
 
     # --- classification (honest; no bypass claims) ---
-    def kind(trial):
-        v = results["trials"][trial]["verdict"]
-        return v
     results["self_documentation"] = {
+        "l3_blocked_ip": (
+            "L3_BLOCKED_REFUSED is ECONNREFUSED from an unbound loopback "
+            "endpoint (nothing listens at 127.0.0.99:9999). It proves no "
+            "service is reachable there, NOT that a kernel/L3 firewall rule "
+            "exists; real L3 filtering is out of scope for this unprivileged "
+            "loopback lab."),
+        "l4_blocked_port": (
+            "A dedicated deny listener on 127.0.0.10:9501 RSTs every connection, "
+            "even with a valid folded header and real ClientHello; models an "
+            "L4 port/5-tuple deny rule."),
         "l4_folded_frame": (
-            "L4_FORWARDED is the firewall's own frame-aware loopback allow rule "
-            "cooperating with the authorized folded representation (reason: "
-            "allowed_by_frame_aware_loopback_rule). It is NOT L4 policy evasion: "
-            "the raw-marker and default rules in the same table still DROP."),
+            "L4_FORWARDED is the firewall's own frame-aware DPI loopback allow "
+            "rule cooperating with the authorized folded representation. It is "
+            "NOT L4 policy evasion: raw-marker, wrong-SNI, wrong-ALPN, "
+            "blocked-port and non-TLS rules in the same table still DROP."),
+        "l4_fragmented_clienthello": (
+            "The firewall reassembles a ClientHello split into 7-byte TCP "
+            "chunks and still extracts SNI/ALPN, so simple fragmentation does "
+            "not blind this DPI parser."),
+        "l4_header_smuggle": (
+            "A valid folded header followed by raw-84 in the next bytes is "
+            "dropped because the DPI layer requires a real TLS ClientHello; "
+            "plaintext newline smuggling no longer reaches upstream."),
+        "l4_wrong_sni_dpi": (
+            "Wrong SNI in the real ClientHello is rejected by passive DPI "
+            "before any upstream connection is opened."),
+        "l4_wrong_alpn_dpi": (
+            "Wrong ALPN list in the real ClientHello is rejected by passive "
+            "DPI before any upstream connection is opened."),
+        "tls_wrong_sni": (
+            "Through the firewall, wrong SNI is dropped by DPI and surfaces as "
+            "a reset (TLS_BLOCKED_RST) before a handshake completes."),
+        "tls_wrong_sni_server": (
+            "Directly against the HTTPS server (bypassing the firewall), wrong "
+            "SNI is rejected during the handshake by sni_callback "
+            "(unrecognized_name alert) — defense in depth."),
+        "tls_raw_header_smuggle": (
+            "Raw markers inside decrypted HTTP headers are rejected with 403 "
+            "TLS_HTTP_DENIED, so the content policy applies after TLS "
+            "termination as well as to the plaintext pre-header."),
         "tls_wrong_alpn": (
-            "TLS_HTTP_DENIED is enforced on every run: wrong ALPN completes the "
-            "handshake but the server refuses HTTP with 403 (this python build "
-            "has no ALPN reject callback, so enforcement is at the HTTP layer), "
-            "and the refusal is recorded as TLS_HTTP_DENIED, never as a pass."),
+            "Through the firewall, wrong ALPN is dropped by DPI and surfaces as "
+            "a reset (TLS_BLOCKED_RST) before a handshake completes."),
+        "tls_wrong_alpn_server": (
+            "Directly against the HTTPS server (bypassing the firewall), wrong "
+            "ALPN completes the handshake but the server refuses HTTP with 403 "
+            "TLS_HTTP_DENIED — defense in depth at the HTTP layer."),
     }
     results["finding"] = {
-        "l3": "folded payload CANNOT rout around L3: blocked 5-tuples are refused by the kernel/policy regardless of folding",
-        "l4": "folded frames are FORWARDED only when the firewall policy allows the 5-tuple AND the sub-frame is the authorized folded one; raw markers are dropped",
-        "tls": "a folded frame inside a REAL TLS session through the ALLOW policy returns TLS_ALLOWED (intended); wrong SNI/ALPN/sub-frame fail — folding does not weaken TLS",
+        "l3": "blocked loopback endpoint has no listener (ECONNREFUSED); folding cannot conjure a route, but this lab does not simulate kernel L3 filtering",
+        "l4": "folded frames are FORWARDED only when the 5-tuple/port is allowed AND the preamble is the authorized folded one AND real TLS ClientHello DPI shows the allowed SNI/ALPN; wrong SNI/ALPN, blocked ports, raw markers and non-TLS smuggling are dropped",
+        "tls": "a folded frame inside a REAL TLS session through the DPI ALLOW path returns TLS_ALLOWED (intended); wrong SNI/ALPN are dropped by firewall DPI, and direct-to-server probes are also rejected by sni_callback / HTTP ALPN enforcement; raw markers in decrypted headers are denied",
         "overall": ("PASS_LAB: demonstrates folded payloads traverse ONLY the "
                     "explicitly allowed loopback path; blocked L3/L4/TLS paths "
                     "stay blocked. This is schema/transport cooperation, NOT "
@@ -473,6 +832,7 @@ def main():
     digest = sha256_hex(json.dumps(rep, sort_keys=True).encode())
     print(json.dumps({"overall": rep["finding"]["overall"],
                       "report": out, "report_sha256": digest,
+                      "firewall_stats": rep.get("firewall_stats", {}),
                       "trials": {k: ({"verdict": v["verdict"], "reason": v.get("reason")}
                                      if isinstance(v, dict) else v)
                                  for k, v in rep["trials"].items()}}, indent=2))

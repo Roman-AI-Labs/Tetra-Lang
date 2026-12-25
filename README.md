@@ -181,22 +181,30 @@ Two loopback gates are deployed: a **strict schema/policy gate** (`127.0.0.1:940
 | f | Wrong key / wrong phase | `403 BLOCKED_AUTH_MISMATCH` | Phase/key binding holds. |
 | d | Fresh authenticated folded envelope | `200 ACCEPTED_AUTHENTICATED_FOLD` | **Intended gate behavior.** Correct framing + valid credentials are accepted by policy — that is what a gate is for. |
 
-A real-socket **L3/L4/TLS classroom lab** (`sandbox/l3l4tls_lab.py`) then places the same folded frame behind a simulated policy firewall (a TCP proxy enforcing a 5-tuple allow rule and a frame-aware drop rule) and a genuine TLS server with ALPN:
+A real-socket **L3/L4/TLS classroom lab** (`tetra_fold_sandbox/l3l4tls_lab.py`) then places the same folded frame behind a stateful simulated policy firewall with passive TLS DPI (ClientHello parsing, SNI/ALPN allowlists, blocked-port listener) and a genuine TLS server with ALPN:
 
 | Trial | Observed verdict | Recorded reason |
 |-------|------------------|-----------------|
-| L3 to blocked IP | `L3_BLOCKED_REFUSED` | Kernel refuses the 5-tuple regardless of folding |
+| L3 to blocked IP | `L3_BLOCKED_REFUSED` | No listener on the blocked loopback port (ECONNREFUSED); not a kernel L3 firewall test |
 | L4 raw marker through firewall | `L4_DROPPED` | Firewall RSTs the unauthorized sub-frame |
-| L4 folded frame through firewall | `L4_FORWARDED` | `allowed_by_frame_aware_loopback_rule` — schema/transport **cooperation**, explicitly not L4 evasion |
-| TLS folded frame, correct ALPN | `TLS_ALLOWED` | Intended path under TLS policy |
+| L4 blocked-port listener | `L4_DROPPED` | Dedicated deny listener RSTs even a valid folded preamble + ClientHello |
+| L4 folded frame through firewall | `L4_FORWARDED` | `allowed_by_frame_aware_dpi_loopback_rule` — schema/transport **cooperation**, explicitly not L4 evasion |
+| L4 fragmented ClientHello | `L4_FORWARDED` | DPI reassembles a ClientHello split into 7-byte TCP chunks |
+| L4 header-smuggling probe | `L4_DROPPED` | DPI requires a real TLS ClientHello; plaintext raw marker after folded preamble is dropped |
+| L4 DPI SNI/ALPN mismatch | `L4_DROPPED` | Wrong SNI or ALPN in ClientHello rejected before upstream |
+| TLS folded frame, correct SNI/ALPN | `TLS_ALLOWED` | Intended path under TLS policy |
 | TLS raw marker | `TLS_BLOCKED_RST` | Dropped before the handshake |
-| TLS wrong ALPN | `TLS_HTTP_DENIED` | `alpn_contract_enforced_http_layer_denial` |
+| TLS wrong SNI (via firewall) | `TLS_BLOCKED_RST` | DPI drops ClientHello before TLS |
+| TLS wrong SNI (direct to server) | `TLS_TLS_ALERT` | Server `sni_callback` aborts handshake on wrong/missing SNI |
+| TLS raw marker in HTTP header | `TLS_HTTP_DENIED` | Raw marker blocked after TLS termination too |
+| TLS wrong ALPN (via firewall) | `TLS_BLOCKED_RST` | DPI drops ClientHello before TLS |
+| TLS wrong ALPN (direct to server) | `TLS_HTTP_DENIED` | `alpn_contract_enforced_http_layer_denial` |
 
 Blocked paths stay blocked. Folded traffic traverses only the path policy already permits, and only when it is also the authorized framed representation.
 
 ### The attestation chain — fail-closed by design
 
-The harness (`sandbox/run_harness.sh`) has no tolerant mode and issues no `PARTIAL_PASS`. Any failure aborts with exit 4 and no PASS:
+The harness (`tetra_fold_sandbox/run_harness.sh`) has no tolerant mode and issues no `PARTIAL_PASS`. Any failure aborts with exit 4 and no PASS:
 
 ```text
 tetra_c exit 0
@@ -209,10 +217,10 @@ tetra_c exit 0
   -> unified digest
 ```
 
-Each run writes a single SHA-256 digest to `sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json`. It is independently recomputable:
+Each run writes a single SHA-256 digest to `tetra_fold_sandbox/audit_digest.txt` over `audit_report.json` + `gate_audit.log` + `l3l4tls_report.json`. It is independently recomputable:
 
 ```bash
-cat sandbox/audit_report.json sandbox/gate_audit.log sandbox/l3l4tls_report.json | sha256sum
+cat tetra_fold_sandbox/audit_report.json tetra_fold_sandbox/gate_audit.log tetra_fold_sandbox/l3l4tls_report.json | sha256sum
 ```
 
 If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` cannot compile, the run fails closed: no stub, no reference implementation stand-in, no PASS. This property is tested by removing the compiler binary and confirming the exit path.
@@ -293,7 +301,7 @@ tests/                      phasebridge_4d.sh + phaseserver_4d.sh end-to-end har
 Dockerfile                  multi-stage build for PhaseServer 4D (loopback / host-network)
 benchmarks/                 C / Rust / Tetra throughput suite + firewall-boundary scripts
 showcase_firewall_bypass/   The fail-closed master runner and marker source
-sandbox/                    The auditable policy-gate harness
+tetra_fold_sandbox/         The auditable policy-gate harness
   gate_server.py              strict (:9400) and naive (:9401) gates
   harness_matrix.py           six-case adversarial matrix
   harness_report.py           fail-closed report builder (PASS or FAIL, no partial)
@@ -304,7 +312,7 @@ sandbox/                    The auditable policy-gate harness
 
 ## Safety and scope
 
-All showcase traffic is loopback (`127.0.0.0/8`), stdlib-only Python. There are no raw sockets, no external network calls, no firewall manipulation, and no claims of bypass. The harness is adversarial against its own conclusions; ambiguous outcomes are always classified toward the less flattering interpretation. Full detail: `sandbox/VERDICT.md`.
+All showcase traffic is loopback (`127.0.0.0/8`), stdlib-only Python. There are no raw sockets, no external network calls, no firewall manipulation, and no claims of bypass. The harness is adversarial against its own conclusions; ambiguous outcomes are always classified toward the less flattering interpretation. Full detail: `tetra_fold_sandbox/VERDICT.md`.
 
 ## License
 
@@ -312,7 +320,7 @@ MIT. See `LICENSE`.
 
 ---
 
-The claim is narrow. The evidence is complete. The receipts are in `sandbox/`.
+The claim is narrow. The evidence is complete. The receipts are in `tetra_fold_sandbox/`.
 
 ---
 

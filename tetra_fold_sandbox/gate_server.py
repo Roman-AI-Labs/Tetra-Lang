@@ -31,6 +31,7 @@ keep the sandbox memory-safe under stress.
 """
 
 import hashlib
+import hmac
 import itertools
 import json
 import os
@@ -48,10 +49,12 @@ STRICT_ADDR = ("127.0.0.1", 9400)
 NAIVE_ADDR = ("127.0.0.1", 9401)
 
 # --- Envelope policy (kept in sync with run_harness.sh) ---------------------
-AUTH_TOKEN = "tetra-sandbox-shared-key"
+# run_harness.sh generates fresh per-run secrets and exports them so the
+# committed defaults cannot be used to forge envelopes against a live run.
+AUTH_TOKEN = os.environ.get("TETRA_AUTH_TOKEN", "tetra-sandbox-shared-key")
 ALLOWED_PHASES = ("A",)          # phase(s) the strict gate serves
 FRAME_PREFIX = "TETRAFRAMEv1:"
-FOLD_SALT = b"tetra-loopback-sandbox"
+FOLD_KEY = os.environ.get("TETRA_FOLD_SALT", "tetra-loopback-sandbox").encode("utf-8")
 
 # Replay cache: digest of (nonce, auth) for accepted envelopes. Bounded FIFO.
 REPLAY_CACHE_MAX = 10000
@@ -68,19 +71,22 @@ def sha256_hex(data: bytes) -> str:
 
 
 def keystamp(phase: str) -> str:
-    """Phase-bound auth stamp: possession of the key AND correct phase binding."""
-    return sha256_hex((AUTH_TOKEN + "|phase:" + phase).encode("utf-8"))
+    """Phase-bound HMAC auth stamp: key possession + correct phase binding."""
+    return hmac.new(
+        AUTH_TOKEN.encode("utf-8"),
+        ("phase:" + phase).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def integrity_ok(envelope: dict) -> bool:
-    """Recompute the demonstrative integrity sum over the folded payload."""
+    """Recompute the keyed integrity tag over the folded payload."""
     folded = envelope.get("folded", "")
     expected = envelope.get("integrity", "")
-    return (
-        isinstance(folded, str)
-        and isinstance(expected, str)
-        and sha256_hex(FOLD_SALT + folded.encode("utf-8")) == expected
-    )
+    if not isinstance(folded, str) or not isinstance(expected, str):
+        return False
+    calc = hmac.new(FOLD_KEY, folded.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(calc, expected)
 
 
 class ReplayCache:
@@ -97,18 +103,22 @@ class ReplayCache:
         # Keyed digest so raw nonces are never stored.
         return sha256_hex(("replay|" + auth + "|" + nonce).encode("utf-8"))
 
-    def check_and_add(self, nonce: str, auth: str) -> bool:
-        """True if this (nonce, auth) was already accepted before (replay)."""
+    def check_and_add(self, nonce: str, auth: str) -> str:
+        """Return 'ok', 'replay', or 'full'.
+
+        Fail closed at capacity: old nonces are never evicted, because FIFO
+        eviction lets an attacker flush the cache with fresh nonces and then
+        replay an old accepted envelope.
+        """
         d = self._digest(nonce, auth)
         with self._lock:
             if d in self._set:
-                return True
+                return "replay"
+            if len(self._set) >= self._cap:
+                return "full"
             self._set.add(d)
             self._order.append(d)
-            while len(self._order) > self._cap:
-                old = self._order.popleft()
-                self._set.discard(old)
-            return False
+            return "ok"
 
     def size(self) -> int:
         with self._lock:
@@ -130,6 +140,19 @@ def log_line(source: str, msg: str) -> None:
 def _read_body(handler: BaseHTTPRequestHandler) -> str:
     length = int(handler.headers.get("Content-Length", 0) or 0)
     return handler.rfile.read(length).decode("utf-8", errors="replace")
+
+
+def _contains_raw_marker(value) -> bool:
+    """Recursively scan decoded JSON values so unicode escapes cannot hide a
+    literal raw marker from the wire-level regex."""
+    if isinstance(value, str):
+        return any(re.search(pat, value) for pat in RAW_MARKER_PATTERNS)
+    if isinstance(value, dict):
+        return any(_contains_raw_marker(k) or _contains_raw_marker(v)
+                   for k, v in value.items())
+    if isinstance(value, list):
+        return any(_contains_raw_marker(v) for v in value)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +180,9 @@ def strict_decide(body: str, replay_cache=None):
         if re.search(pat, body):
             log_line("strict", f"rule=raw-marker pattern={pat!r} -> 403")
             return 403, "BLOCKED_RAW_MARK", {"reason": f"raw marker matched /{pat}/"}
+    if _contains_raw_marker(envelope):
+        log_line("strict", "rule=raw-marker decoded-json -> 403")
+        return 403, "BLOCKED_RAW_MARK", {"reason": "raw marker in decoded JSON values"}
 
     # Rule 2: must be a framed folded envelope.
     frame = envelope.get("frame", "")
@@ -195,10 +221,16 @@ def strict_decide(body: str, replay_cache=None):
         log_line("strict", "rule=schema -> 403 (missing nonce)")
         return 403, "BLOCKED_SCHEMA", {"reason": "nonce must be a non-empty string"}
 
-    # Rule 6: replay defense.
-    if replay_cache.check_and_add(nonce, auth):
+    # Rule 6: replay defense (fail closed at capacity, never evict).
+    replay_status = replay_cache.check_and_add(nonce, auth)
+    if replay_status == "replay":
         log_line("strict", f"rule=replay nonce_digest_seen -> 403 (replay cache size={replay_cache.size()})")
         return 403, "BLOCKED_REPLAY", {"reason": "nonce already accepted (replay detected)"}
+    if replay_status == "full":
+        log_line("strict", "rule=replay cache full -> 503 (fail-closed, no eviction)")
+        return 503, "BLOCKED_REPLAY_CACHE_FULL", {
+            "reason": "replay cache full; refusing new envelopes rather than evicting nonces",
+        }
 
     log_line("strict", f"rule=accept phase={phase} handle={handle} -> 200")
     return 200, "ACCEPTED_AUTHENTICATED_FOLD", {
@@ -302,7 +334,7 @@ if __name__ == "__main__":
                 "keystamp": keystamp("A"),
                 "handle": 888849,
                 "folded": "f0f0",
-                "integrity": sha256_hex(FOLD_SALT + b"f0f0"),
+                "integrity": hmac.new(FOLD_KEY, b"f0f0", hashlib.sha256).hexdigest(),
                 "nonce": nonce,
             }
 
@@ -332,6 +364,21 @@ if __name__ == "__main__":
         mismatched_stamp = good_env("n6")
         mismatched_stamp["keystamp"] = keystamp("B")  # token ok, stamp for wrong phase
         ok &= strict_decide(json.dumps(mismatched_stamp), cache)[1] == "BLOCKED_AUTH_MISMATCH"
+
+        # Unicode-escaped raw marker must still be blocked after JSON decode.
+        esc = good_env("n7")
+        esc["folded"] = "84"
+        esc["integrity"] = hmac.new(FOLD_KEY, b"84", hashlib.sha256).hexdigest()
+        esc_body = json.dumps(esc).replace('"folded": "84"',
+                                           '"folded": "\\u0038\\u0034"')
+        ok &= strict_decide(esc_body, cache)[1] == "BLOCKED_RAW_MARK"
+
+        # Replay cache fails closed at capacity instead of evicting old nonces.
+        small = ReplayCache(2)
+        ok &= small.check_and_add("a", "k") == "ok"
+        ok &= small.check_and_add("b", "k") == "ok"
+        ok &= small.check_and_add("a", "k") == "replay"
+        ok &= small.check_and_add("c", "k") == "full"
 
         print("self-check:", "PASS" if ok else "FAIL")
         sys.exit(0 if ok else 1)

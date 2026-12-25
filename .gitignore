@@ -28,6 +28,12 @@ benchmarks/c/bench_compute
 benchmarks/c/bench_relay
 benchmarks/c/bench_serialization
 tetra_fold_sandbox/firewall_bypass
+tetra_fold_sandbox/.lab_out.json
+tetra_fold_sandbox/.matrix_results.json
+tetra_fold_sandbox/.overall.txt
+tetra_fold_sandbox/audit_digest.txt
+tetra_fold_sandbox/audit_report.json
+tetra_fold_sandbox/l3l4tls_report.json
 
 # Logs, backups, local state, keys
 *.log

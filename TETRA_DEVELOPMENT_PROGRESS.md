@@ -563,3 +563,22 @@ signing.
   ran, C 4/4, Rust 4/4, Tetra 6/6, 29 workloads.
 - Full mode (no `--quick`) with shell fallback: C 4/4, Rust 4/4, Tetra 6/6,
   29 workloads rendered, exit 0.
+
+
+## Fold sandbox hardening (2026-12-25)
+
+- Hardened `tetra_fold_sandbox/` against the adversarial findings recorded in
+  `VERDICT.md`: passive TLS ClientHello DPI with SNI/ALPN allowlists and
+  fragmented-record reassembly, blocked-port deny listener, decrypted HTTP
+  header raw-marker scanning, Unicode-escaped JSON marker detection,
+  fail-closed replay-cache capacity, per-run HMAC secrets, and repo/path
+  robustness in `run_harness.sh` and `showcase_firewall_bypass/`.
+- Updated `README.md` and `tetra_fold_sandbox/VERDICT.md` to match the tested
+  behavior (explicitly no firewall-bypass claims).
+- Generated sandbox run artifacts are now gitignored.
+- Validation: `TETRA_CLI=/tmp/tetra-12h/target/release/tetra_c bash
+  tetra_fold_sandbox/run_harness.sh` → `PASS`, all matrix cases and all
+  L3/L4/TLS lab trials consistent; `python3 -m py_compile` and `bash -n` pass
+  on the modified scripts.
+- `benchmarks/repeated_benchmark.py --baseline` now accepts an omitted path to
+  reuse `<out-dir>/stats.json`.
