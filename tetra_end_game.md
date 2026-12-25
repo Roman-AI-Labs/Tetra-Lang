@@ -686,7 +686,7 @@ Implemented and verified in the current repository:
 - Tooling: project manifest + local path dependencies + lockfile, linter,
   brace-aware formatter, LSP server + VS Code extension, test runner, benchmark
   suite + repeated statistics/RSS/regression gates, standalone native benchmark.
-- Tests: 228 Rust tests, 23 Tetra conformance tests, backend parity harness,
+- Tests: 230 Rust tests, 24 Tetra conformance tests, backend parity harness,
   CLI validation, install/uninstall validation, hardening tests.
 
 Still outstanding before claiming full 1.0 LTS: cross-file module loader,

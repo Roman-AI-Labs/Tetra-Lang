@@ -1130,7 +1130,7 @@ impl TypeChecker {
                     return Type::F64;
                 }
                 // ─── Minimal stdout primitive ───
-                "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit" => {
+                "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit" | "panic" | "assert" => {
                     for arg in &call.args {
                         let _ = self.check_expr(&arg.node);
                     }

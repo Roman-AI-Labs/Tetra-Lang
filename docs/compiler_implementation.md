@@ -93,6 +93,16 @@ LLVM backend and is available for future migration of Rust codegen.
 It is used for differential testing (Rust/LLVM/interpreter parity), including
 `examples/phasebridge_4d.tetra`.
 
+### Cross-file module loader
+
+`src/compiler/modules.rs` expands local `import`/`use` declarations into a
+flattened program: it resolves `foo.tetra` / `foo/mod.tetra` relative to the
+source file, searches ancestor `Tetra.toml` path dependencies, detects import
+cycles, parses imported files, and rewrites qualified `foo::bar` references to
+the unqualified imported item name so Rust, LLVM, and interpreter backends all
+see the same program. External `std::...` imports are ignored by the local
+loader.
+
 ### Package management, LSP, formatter
 
 - `Tetra add/remove/update` manage local path dependencies in `Tetra.toml` and

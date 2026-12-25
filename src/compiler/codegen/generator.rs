@@ -3129,6 +3129,22 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                     self.write(")).exists())");
                     return;
                 }
+                "panic" => {
+                    self.write("panic!(\"{}\", ");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(")");
+                    return;
+                }
+                "assert" => {
+                    self.write("assert!(");
+                    if let Some(a) = call.args.first() {
+                        self.generate_expr(&a.node);
+                    }
+                    self.write(")");
+                    return;
+                }
                 "args_get" => {
                     self.write("std::env::args().skip(1).nth((");
                     if let Some(arg) = call.args.first() {

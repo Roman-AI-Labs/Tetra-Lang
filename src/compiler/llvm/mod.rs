@@ -2413,9 +2413,8 @@ impl<'a> FunctionBuilder<'a> {
                     _ => return Err("LLVM backend: indirect calls are not yet supported".to_string()),
                 };
                 match name {
-                    "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit" => {
-                        Ok(LlTy::Void)
-                    }
+                    "emit_u64" | "emit_str" | "emit_line" | "emit_stderr" | "exit"
+                    | "panic" | "assert" => Ok(LlTy::Void),
                     "phase_get" | "phase_transition" | "phase_write" | "phase_read"
                     | "args_count" | "now_ns" => Ok(LlTy::Int { bits: 64, signed: false }),
                     "fold_scalar" => Ok(LlTy::Int { bits: 64, signed: false }),
@@ -3127,6 +3126,31 @@ impl<'a> FunctionBuilder<'a> {
                     "{} = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr {}, ptr {})",
                     r, fmt, v.repr
                 ));
+                return Ok(LlValue::new(LlTy::Void, ""));
+            }
+            "panic" => {
+                self.m.need_runtime = true;
+                self.emit("call void @abort()");
+                self.emit("unreachable");
+                self.terminated = true;
+                return Ok(LlValue::new(LlTy::Void, ""));
+            }
+            "assert" => {
+                let cond = self.eval_required_arg(name, args, 0)?;
+                let cond = self.coerce(cond, &LlTy::I1)?;
+                let ok_l = self.new_label("assert_ok");
+                let fail_l = self.new_label("assert_fail");
+                self.emit(&format!(
+                    "br i1 {}, label %{}, label %{}",
+                    cond.repr, ok_l, fail_l
+                ));
+                self.terminated = true;
+                self.m.need_runtime = true;
+                self.emit_label(&fail_l);
+                self.emit("call void @abort()");
+                self.emit("unreachable");
+                self.emit_label(&ok_l);
+                self.terminated = false;
                 return Ok(LlValue::new(LlTy::Void, ""));
             }
             "exit" => {

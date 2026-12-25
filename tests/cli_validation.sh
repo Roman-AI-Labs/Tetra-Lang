@@ -255,6 +255,37 @@ else
     bad "Tetra lsp initialize/diagnostics/shutdown"
 fi
 
+# 10f. Cross-file module imports (relative + package path dependency)
+mkdir -p "$WORK/mods"
+cat > "$WORK/mods/helper.tetra" <<'EOF2'
+pub fn double(x: u64) -> u64 { return x * 2; }
+EOF2
+cat > "$WORK/mods/main.tetra" <<'EOF2'
+import helper;
+fn main_fn() { emit_u64(helper::double(21)); }
+EOF2
+cd "$WORK/mods"
+if [[ "$("$TETRA" main.tetra)" == "42" && "$("$TETRA" run --backend llvm main.tetra)" == "42" && "$("$TETRA" run --backend interp main.tetra)" == "42" ]]; then
+    ok "cross-file module import (rust/llvm/interp)"
+else
+    bad "cross-file module import (rust/llvm/interp)"
+fi
+cd "$WORK/projects/app2"
+cat > ../lib/src/main.tetra <<'EOF2'
+pub fn triple(x: u64) -> u64 { return x * 3; }
+EOF2
+"$TETRA" add lib --path ../lib >/dev/null 2>&1 || true
+cat > src/main.tetra <<'EOF2'
+import lib;
+fn main_fn() { emit_u64(lib::triple(14)); }
+EOF2
+if [[ "$("$TETRA" src/main.tetra)" == "42" ]]; then
+    ok "path dependency module import"
+else
+    bad "path dependency module import"
+fi
+cd "$WORK"
+
 # 11. IR command
 if "$TETRA" ir hello.tetra | grep -q 'tetra-ir v1'; then ok "Tetra ir"; else bad "Tetra ir"; fi
 

@@ -1364,6 +1364,13 @@ fn parse_validate(
             return Err(diagnostics);
         }
     };
+    let program = match crate::compiler::modules::expand_imports(path, program) {
+        Ok(p) => p,
+        Err(err) => {
+            diagnostics.push(Diagnostic::new(err.file, err.line, err.column, err.message));
+            return Err(diagnostics);
+        }
+    };
 
     // Span-aware phase semantic validation.
     for issue in analyze_program(&program) {

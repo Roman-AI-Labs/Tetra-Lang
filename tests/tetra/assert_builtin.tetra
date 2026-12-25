@@ -1,0 +1,6 @@
+// @expect-stdout: 1
+// @expect-exit: 0
+fn main_fn() {
+    assert(1 == 1);
+    emit_u64(1);
+}

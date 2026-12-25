@@ -434,3 +434,27 @@ process.
 - Custom native backend and self-hosting/bootstrap.
 - Remote package registry, debugger/DAP integration, full CI/fuzzing/release
   signing process.
+
+
+## Final architecture continuation
+
+### Added
+- Cross-file module loader (`src/compiler/modules.rs`): local `import`/`use`
+  resolution relative to source files and ancestor `Tetra.toml` path
+  dependencies, cycle detection, qualified-path rewriting, backend parity.
+- `panic`/`assert` builtins across Rust/LLVM/interpreter.
+- Added `tests/tetra/assert_builtin.tetra` and CLI validation for relative and
+  package-dependency module imports.
+
+### Validation
+- `cargo test --release`: **230 passed, 0 failed**.
+- `Tetra test`: **24 passed, 0 failed**.
+- `tests/backend_parity.sh`: **24 passed, 0 failed**.
+- `tests/cli_validation.sh`: **45 passed, 0 failed**.
+
+### Remaining for full 1.0 LTS
+Structured `Result`/`Option`/`?` error handling, heap collections/arenas,
+directory/process APIs, full LLVM coverage for MultiVector/HTTP/complex enum
+patterns/untyped+capturing closures, custom native backend, self-hosting
+bootstrap, remote package registry, debugger/DAP, full CI/fuzzing/release
+signing.

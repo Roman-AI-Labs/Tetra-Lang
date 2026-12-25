@@ -583,6 +583,8 @@ fn is_builtin(name: &str) -> bool {
             | "read_file"
             | "write_file"
             | "file_exists"
+            | "panic"
+            | "assert"
             | "phase_get"
             | "phase_transition"
             | "phase_write"
@@ -1737,6 +1739,20 @@ impl Interpreter {
                     _ => return Err(EvalError::msg("file_exists expects a string path")),
                 };
                 Ok(Value::Bool(std::path::Path::new(&path).exists()))
+            }
+            "panic" => {
+                let msg = args
+                    .first()
+                    .map(value_to_string)
+                    .unwrap_or_else(|| "panic".to_string());
+                Err(EvalError::msg(format!("panic: {}", msg)))
+            }
+            "assert" => {
+                let ok = args.first().map(|v| v.truthy()).unwrap_or(false);
+                if !ok {
+                    return Err(EvalError::msg("assertion failed"));
+                }
+                Ok(Value::Unit)
             }
             "u64_to_f64" => {
                 let v = args

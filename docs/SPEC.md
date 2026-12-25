@@ -223,6 +223,7 @@ Generic fold/unfold expressions:
 | `min_u64(a,b)`, `max_u64(a,b)` | Unsigned integer min/max |
 | `str_len(s)`, `str_eq(a,b)`, `str_concat(a,b)` | Basic string operations |
 | `read_file(path)`, `write_file(path, content)`, `file_exists(path)` | Basic file I/O |
+| `panic(msg)`, `assert(cond)` | Explicit panic/assertion (abort/error) |
 | `phase_get()` / `current_phase()` | Current phase id |
 | `phase_transition(to)` | Transition; returns previous phase |
 | `phase_write(slot, value)` | Phase-local store; returns current phase |
@@ -246,9 +247,10 @@ Generic fold/unfold expressions:
 
 ## 8. Known Limitations / Not Yet Implemented
 
-- Module body parsing/loading and package-to-module import resolution are still
-  incomplete; `module name;`, `import`, and `use` parse, but cross-file module
-  loading/visibility is not implemented yet.
+- Local file module loading is supported (`import foo;` / `use foo::{...}` with
+  `foo.tetra` or `foo/mod.tetra`, and path dependencies via `Tetra.toml`);
+  qualified `foo::bar` references are flattened to imported item names. Remote
+  registry resolution and full visibility enforcement remain incomplete.
 - The complete memory/ownership model and undefined-behavior rules are not yet
   finalized; values follow backend semantics (Rust-owned values in Rust backend;
   stack/global values in LLVM subset).

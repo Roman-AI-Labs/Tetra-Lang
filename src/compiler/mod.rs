@@ -9,6 +9,7 @@ pub mod performance;
 pub mod diagnostics;
 pub mod semantic;
 pub mod lint;
+pub mod modules;
 pub mod ir;
 pub mod llvm;
 
