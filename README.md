@@ -214,6 +214,7 @@ tetra_c exit 0
   -> SHA-256 of resulting binary
   -> gate matrix a-f all green
   -> L3/L4/TLS lab PASS_LAB, all six verdicts as expected
+  -> multi-hop testbed PASS_MH (netns kernel enforcement or explicit userspace fallback)
   -> unified digest
 ```
 
@@ -225,7 +226,28 @@ cat tetra_fold_sandbox/audit_report.json tetra_fold_sandbox/gate_audit.log tetra
 
 ### Isolated 3-hop policy-enforcement testbed
 
-`tetra_fold_sandbox/multi_hop_testbed.py` moves beyond the loopback gates with an isolated three-node topology (`client -> stateful gateway -> TLS backend`) on private `10.203.10.0/24` and `10.203.20.0/24` subnets, with no default routes and zero external targets. On Linux with `CAP_NET_ADMIN` (`TETRA_NET_BACKEND=netns`) it creates real network namespaces, veth pairs, a stateful nftables conntrack/allow/drop/reject gateway, synchronized `tcpdump` ingress/egress PCAPs, and nft rule counters. On PRoot/Termux/Android without `CAP_NET_ADMIN`, `auto` selects an explicit isolated AF_UNIX userspace fallback (inline TLS SNI/ALPN DPI, stateful policy, synthetic PCAPs, `kernel_enforcement=false`, recorded `fallback_reason`) rather than silently reverting to loopback; forcing `TETRA_NET_BACKEND=netns` fails closed with exit 4. See `tetra_fold_sandbox/MULTI_HOP_TESTBED.md` for the topology, telemetry, Docker/Linux Mint paths, and privilege constraints.
+`tetra_fold_sandbox/multi_hop_testbed.py` moves beyond the loopback gates with an isolated three-node topology (`client -> stateful gateway -> TLS backend`) on private `10.203.10.0/24` and `10.203.20.0/24` subnets, with no default routes and zero external targets. On Linux with `CAP_NET_ADMIN` and `ip`/`nft`/`tcpdump`/`openssl` (`TETRA_NET_BACKEND=netns`) it creates real network namespaces, veth pairs, a stateful nftables conntrack/allow/drop/reject gateway, synchronized `tcpdump` ingress/egress PCAPs, and nft rule counters. On PRoot/Termux/Android where `CAP_NET_ADMIN` or those tools are unavailable, `auto` selects an explicit isolated AF_UNIX userspace fallback (inline TLS SNI/ALPN DPI, stateful policy, synthetic PCAPs, `kernel_enforcement=false`, recorded `fallback_reason`) rather than silently reverting to loopback; forcing `TETRA_NET_BACKEND=netns` fails closed with exit 4. See `tetra_fold_sandbox/MULTI_HOP_TESTBED.md` for the topology, telemetry, Docker/Linux Mint paths, and privilege constraints.
+
+Example verified fail-closed run on Termux/PRoot (`auto` selected the userspace fallback because `ip`, `nft`, `tcpdump`, `openssl` were not installed):
+
+```text
+[2c] multi-hop policy-enforcement testbed (backend=auto)
+  multi-hop overall: PASS_MH
+  backend: userspace  kernel_enforcement=False  fallback_reason=missing required tools: ip, nft, tcpdump, openssl
+  enforcement counters: connections=9, forwarded=3, dropped=6, blocked_ip_dropped=1,
+    blocked_port_dropped=1, blocked_port_rst=1, dpi_non_tls_blocked=1, dpi_sni_blocked=1,
+    dpi_alpn_blocked=1, default_dropped=0, icmp_admin_prohibited=1, tcp_rst_sent=4
+  pcap ingress: packets=32  pcap egress: packets=18
+  checks: a_raw_blocked=True, b_naive_filter_weakness_flagged=True, c_tampered_blocked=True,
+    e_replay_blocked=True, f_auth_mismatch_blocked=True, d_fresh_fold_accepted=True,
+    real_compiler_attested=True, require_real_tetra_satisfied=True,
+    l3l4tls_lab_consistent=True, multi_hop_testbed_consistent=True
+  overall: PASS
+  audit SHA-256(audit_report.json gate_audit.log l3l4tls_report.json multi_hop_report.json):
+  de6346a812bb8d14e01dcacb631a20643d53d3c3a81399f76753ec7c40bdb414
+```
+
+The audit digest is per-run (it covers fresh nonces/timestamps and PCAP hashes); a new run produces a new digest that must be recomputed with the `sha256sum` command above. The key invariant is that `multi_hop_testbed_consistent=True` requires the PCAP SHA-256s, enforcement counters, backend stats, trial verdicts, and teardown/fallback metadata to agree with the report.
 
 If `tetra_c` is missing, rejects the source, or produces an artifact `rustc` cannot compile, the run fails closed: no stub, no reference implementation stand-in, no PASS. This property is tested by removing the compiler binary and confirming the exit path.
 
@@ -309,16 +331,17 @@ tetra_fold_sandbox/         The auditable policy-gate harness
   gate_server.py              strict (:9400) and naive (:9401) gates
   harness_matrix.py           six-case adversarial matrix
   harness_report.py           fail-closed report builder (PASS or FAIL, no partial)
-  run_harness.sh              orchestrator: attest -> matrix -> lab -> digest
+  run_harness.sh              orchestrator: attest -> matrix -> lab -> multi-hop -> digest
   l3l4tls_lab.py              real-socket L3/L4/TLS classroom lab
   multi_hop_testbed.py        isolated 3-hop netns/nftables/tcpdump or AF_UNIX fallback testbed
+  mh_workers.py               namespace workers (TLS backend, client trials, direct probes)
   MULTI_HOP_TESTBED.md        multi-hop topology, telemetry, privilege/fallback guide
   VERDICT.md                  the full analysis behind the central claim
 ```
 
 ## Safety and scope
 
-All showcase traffic is loopback (`127.0.0.0/8`), stdlib-only Python. There are no raw sockets, no external network calls, no firewall manipulation, and no claims of bypass. The harness is adversarial against its own conclusions; ambiguous outcomes are always classified toward the less flattering interpretation. Full detail: `tetra_fold_sandbox/VERDICT.md`.
+The HTTP gates and classroom lab are loopback-only (`127.0.0.1` / `127.0.0.x`). The multi-hop testbed is also local and isolated: `netns` mode uses private `10.203.10.0/24` and `10.203.20.0/24` subnets with no default routes; `userspace` fallback uses private AF_UNIX links in a `0700` temp directory with no TCP/UDP sockets. There are zero external targets, no external network calls, and no claims of bypass. The harness is adversarial against its own conclusions; ambiguous outcomes are always classified toward the less flattering interpretation. Full detail: `tetra_fold_sandbox/VERDICT.md` and `tetra_fold_sandbox/MULTI_HOP_TESTBED.md`.
 
 ## License
 

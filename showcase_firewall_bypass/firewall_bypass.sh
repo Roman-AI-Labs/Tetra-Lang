@@ -84,7 +84,7 @@ else
 fi
 
 echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════════════════════${RESET}"
-echo -e "${BOLD}${CYAN}  TETRA FOLD-vs-POLICY-GATE — MASTER RUNNER (loopback sandbox)${RESET}"
+echo -e "${BOLD}${CYAN}  TETRA FOLD-vs-POLICY-GATE — MASTER RUNNER (loopback + isolated multi-hop sandbox)${RESET}"
 echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════════════════════${RESET}"
 echo -e "${DIM}Source:  $TETRA_SRC${RESET}"
 echo -e "${DIM}Sandbox: $SANDBOX_DIR${RESET}"
