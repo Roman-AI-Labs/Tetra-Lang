@@ -1,0 +1,23 @@
+enum Shape {
+    Dot,
+    Pair(u64, u64),
+    Rect { w: u64, h: u64 },
+}
+struct Labeled { shape: Shape, tag: u64 };
+fn area(s: Shape) -> u64 {
+    return match (s) {
+        Shape::Dot => 0,
+        Shape::Pair(a, b) => a + b,
+        Shape::Rect { w, h } => w * h,
+    };
+}
+fn main_fn() {
+    let rect = Shape::Rect { w: 6, h: 7 };
+    emit_u64(area(rect));
+    let labeled = Labeled { shape: Shape::Rect { w: 3, h: 4 }, tag: 2 };
+    let total = match (labeled) {
+        Labeled { shape: Shape::Rect { w, h }, tag: 2 } => w * h + 2,
+        _ => 0,
+    };
+    emit_u64(total);
+}

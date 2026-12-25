@@ -1217,7 +1217,7 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                 E::Tuple(elems) | E::Array(elems) => elems.iter().all(|n| expr_is_leaf(&n.node, is_leaf_stmt)),
                 E::Block(b) => b.node.stmts.iter().all(|s| is_leaf_stmt(&s.node)),
                 E::Literal(_) | E::Ident(_) | E::Path(_) => true,
-                E::Closure(_) | E::StructLiteral(_) | E::Match(_) => false,
+                E::Closure(_) | E::StructLiteral(_) | E::EnumStructLiteral(_) | E::Match(_) => false,
             }
         }
         fn stmt_is_leaf(s: &crate::compiler::parser::ast::Stmt) -> bool {
@@ -2487,6 +2487,7 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
             Expr::Block(block) => self.generate_block_expr(&block.node),
             Expr::Closure(closure) => self.generate_closure_expr(closure),
             Expr::StructLiteral(struct_lit) => self.generate_struct_literal(struct_lit),
+            Expr::EnumStructLiteral(enum_lit) => self.generate_enum_struct_literal(enum_lit),
 
             // Calls
             Expr::Call(call) => self.generate_call_expr(call),
@@ -2656,6 +2657,27 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
                 }
                 self.write(" }");
             }
+            Pattern::EnumStructVariant { enum_name, variant, fields } => {
+                if let Some(e) = enum_name {
+                    self.write(&format!("{}::", e.name));
+                }
+                self.write(&format!("{} {{ ", variant.name));
+                for (i, (name, pat)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    match pat {
+                        Some(sub_pat) => {
+                            self.write(&format!("{}: ", name.name));
+                            self.generate_pattern(&sub_pat.node);
+                        }
+                        None => {
+                            self.write(&name.name);
+                        }
+                    }
+                }
+                self.write(" }");
+            }
             Pattern::EnumVariant { enum_name, variant, fields } => {
                 if let Some(e) = enum_name {
                     self.write(&format!("{}::", e.name));
@@ -2732,6 +2754,22 @@ pub fn mv_unfold_mv(fmv: MultiVector, key: f64) -> MultiVector {
     fn generate_struct_literal(&mut self, struct_lit: &StructLiteralExpr) {
         self.write(&format!("{} {{ ", struct_lit.name.name));
         for (i, (name, expr)) in struct_lit.fields.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.write(&format!("{}: ", name.name));
+            self.generate_expr(&expr.node);
+        }
+        self.write(" }");
+    }
+
+    /// Generate an enum struct-variant literal expression.
+    fn generate_enum_struct_literal(&mut self, enum_lit: &EnumStructLiteralExpr) {
+        self.write(&format!(
+            "{}::{} {{ ",
+            enum_lit.enum_name.name, enum_lit.variant.name
+        ));
+        for (i, (name, expr)) in enum_lit.fields.iter().enumerate() {
             if i > 0 {
                 self.write(", ");
             }

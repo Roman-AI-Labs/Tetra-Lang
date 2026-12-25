@@ -49,8 +49,9 @@ Currently implemented in the compiler/typechecker:
 - `Folded<T>`, `Superposition<T...>`, `PhaseMap<K, V>`, `MultiVector`.
 
 Rust backend notes: many 4D/runtime types are represented by generated Rust
-code and the inlined phase runtime; the LLVM backend currently supports the
-numeric/bool/String-literal core subset (see `docs/compiler_implementation.md`).
+code and the inlined phase runtime; the LLVM backend supports a growing native
+subset (see `docs/compiler_implementation.md` for the exact coverage and known
+gaps).
 
 ## 4. Statements and Expressions
 
@@ -87,13 +88,33 @@ complement wrapping). This remains a target for explicit spec lock-down.
 
 - Declared with `enum Name { ... }`; variants may be unit (`Red`), tuple
   (`Some(u64)`), or struct-like (`Rect { w: u64, h: u64 }`).
-- Constructed with paths: `Color::Red`, `Maybe::Some(42)`.
+- Constructed with paths: `Color::Red`, `Maybe::Some(42)`, or named fields:
+  `Shape::Rect { w: 6, h: 7 }`.
 - Matched with `Enum::Variant` patterns, including tuple payload bindings:
-  `match (m) { Maybe::Some(x) => x, Maybe::None => 0 }`.
-- Rust backend supports all variant forms; LLVM backend supports unit and tuple
-  variants whose payloads are scalar/bool/pointer types (struct-variant
-  construction/matching is not yet lowered in LLVM). Reference interpreter
-  supports enum construction and matching.
+  `match (m) { Maybe::Some(x) => x, Maybe::None => 0 }`, and named struct-variant
+  fields: `Shape::Rect { w, h }` or `Shape::Rect { w: ww, h: hh }`.
+- Rust backend supports all variant forms. LLVM backend supports unit, tuple,
+  and struct variants whose payloads are scalar/bool/pointer types, including
+  nested patterns over them. Reference interpreter supports enum construction
+  and matching.
+- Generic enum declarations parse, but generic enum instantiation and
+  monomorphization are not yet implemented (generic functions are supported).
+
+### Patterns
+
+- Patterns appear in `match` arms and may be arbitrarily nested across structs,
+  enums, tuples, arrays, and literals.
+- Struct patterns use named fields: `Point { x: a, y: b }`, shorthand
+  `Point { x, y }`, and wildcard fields `x: _`.
+- Enum struct-variant patterns use named fields:
+  `Shape::Rect { w, h }` or `Shape::Rect { w: ww, h: hh }`.
+- All declared fields must be present in a struct or enum struct-variant
+  pattern/literal. Duplicate, unknown, or missing fields are compile-time errors.
+  Rest patterns (`..`) are not yet supported.
+- Source field order does not matter for patterns or struct-variant literals.
+  Construction expressions are evaluated left-to-right in source order.
+- Match arms are evaluated first-match-wins. Exhaustiveness and unreachable-arm
+  diagnostics are not yet enforced.
 
 ### Generics
 
@@ -254,9 +275,12 @@ Generic fold/unfold expressions:
 - The complete memory/ownership model and undefined-behavior rules are not yet
   finalized; values follow backend semantics (Rust-owned values in Rust backend;
   stack/global values in LLVM subset).
-- LLVM backend does not yet cover untyped/capturing closures, complex nested
-  match patterns, enum struct-variant patterns, `MultiVector`, HTTP builtins,
-  full string formatting stdlib, or parallel superpose.
+- LLVM backend does not yet cover untyped/capturing closures, generic enum
+  instantiation/monomorphization, `MultiVector`, HTTP builtins, full string
+  formatting stdlib, slices, or parallel superpose.
+- Pattern matching supports struct, enum struct-variant, tuple, array, literal,
+  wildcard, identifier, and nested patterns. Match exhaustiveness checking and
+  `..` rest patterns are not yet implemented.
 - Parallel superpose/SIMD execution, custom native backend, remote package
   registry, debugger integration, and self-hosting are planned but not
   implemented.
@@ -270,6 +294,8 @@ Generic fold/unfold expressions:
 
 - `tests/tetra/` — positive executable programs with `// @expect-stdout:` and
   `// @expect-exit:` directives, run by `Tetra test`.
+- `tests/compile_fail/` — negative programs with `.expect` diagnostic
+  sidecars, run by `tests/negative_validation.sh`.
 - `tests/cli_validation.sh` — end-to-end CLI, diagnostics, args/exit codes,
   filename spaces, LLVM parity.
 - Rust unit tests in `src/compiler/semantic.rs`, `src/compiler/ir/`,

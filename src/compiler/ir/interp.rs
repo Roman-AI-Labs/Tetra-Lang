@@ -476,7 +476,7 @@ fn verify_expr(
             }
             verify_expr(body, &closure_scope, functions, issues, function);
         }
-        IrExpr::StructLiteral { fields, .. } => {
+        IrExpr::StructLiteral { fields, .. } | IrExpr::EnumStructLiteral { fields, .. } => {
             for (_, e) in fields {
                 verify_expr(e, scope, functions, issues, function);
             }
@@ -542,6 +542,16 @@ fn collect_pattern_bindings(pattern: &IrPattern, scope: &mut HashSet<String>) {
             }
         }
         IrPattern::Struct(_, fields) => {
+            for (name, p) in fields {
+                match p {
+                    Some(p) => collect_pattern_bindings(p, scope),
+                    None => {
+                        scope.insert(name.clone());
+                    }
+                }
+            }
+        }
+        IrPattern::EnumStructVariant { fields, .. } => {
             for (name, p) in fields {
                 match p {
                     Some(p) => collect_pattern_bindings(p, scope),
@@ -1408,7 +1418,7 @@ impl Interpreter {
             IrExpr::Match { expr, arms } => {
                 let value = self.eval_expr(expr)?;
                 for arm in arms {
-                    if let Some(bindings) = match_pattern(&arm.pattern, &value) {
+                    if let Some(bindings) = match_pattern(&arm.pattern, &value, &self.enums) {
                         let mut frame = bindings;
                         let guard_ok = match &arm.guard {
                             Some(g) => {
@@ -1504,6 +1514,63 @@ impl Interpreter {
                 Ok(Value::Struct {
                     name: name.clone(),
                     fields: out,
+                })
+            }
+            IrExpr::EnumStructLiteral { enum_name, variant, fields } => {
+                // Evaluate source-order expressions first (left-to-right), then
+                // arrange payload values in the variant's declaration order.
+                let mut provided: Vec<(String, Value)> = Vec::new();
+                for (fname, fexpr) in fields {
+                    if provided.iter().any(|(n, _)| n == fname) {
+                        return Err(EvalError::msg(format!(
+                            "duplicate field `{}` in `{}::{}`",
+                            fname, enum_name, variant
+                        )));
+                    }
+                    provided.push((fname.clone(), self.eval_expr(fexpr)?));
+                }
+                let def = self.enums.get(enum_name).ok_or_else(|| {
+                    EvalError::msg(format!("unknown enum `{}`", enum_name))
+                })?;
+                let declared = def
+                    .variants
+                    .iter()
+                    .find_map(|v| match v {
+                        IrEnumVariant::Struct(n, fs) if n == variant => Some(fs),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        EvalError::msg(format!(
+                            "enum variant `{}::{}` is not a struct variant",
+                            enum_name, variant
+                        ))
+                    })?;
+                let mut values = Vec::new();
+                for (fname, _) in declared {
+                    let value = provided
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| {
+                            EvalError::msg(format!(
+                                "missing field `{}` in `{}::{}`",
+                                fname, enum_name, variant
+                            ))
+                        })?;
+                    values.push(value);
+                }
+                for (fname, _) in &provided {
+                    if !declared.iter().any(|(n, _)| n == fname) {
+                        return Err(EvalError::msg(format!(
+                            "unknown field `{}` in `{}::{}`",
+                            fname, enum_name, variant
+                        )));
+                    }
+                }
+                Ok(Value::Enum {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    fields: values,
                 })
             }
             IrExpr::Superpose { branches } => {
@@ -2072,9 +2139,13 @@ fn eval_binary(op: IrBinOp, l: Value, r: Value) -> Result<Value, EvalError> {
     }
 }
 
-fn match_pattern(pattern: &IrPattern, value: &Value) -> Option<HashMap<String, Value>> {
+fn match_pattern(
+    pattern: &IrPattern,
+    value: &Value,
+    enums: &HashMap<String, IrEnum>,
+) -> Option<HashMap<String, Value>> {
     let mut bindings = HashMap::new();
-    if match_pattern_into(pattern, value, &mut bindings) {
+    if match_pattern_into(pattern, value, &mut bindings, enums) {
         Some(bindings)
     } else {
         None
@@ -2085,6 +2156,7 @@ fn match_pattern_into(
     pattern: &IrPattern,
     value: &Value,
     bindings: &mut HashMap<String, Value>,
+    enums: &HashMap<String, IrEnum>,
 ) -> bool {
     match pattern {
         IrPattern::Wildcard => true,
@@ -2108,14 +2180,14 @@ fn match_pattern_into(
             Value::Tuple(items) if items.len() == patterns.len() => patterns
                 .iter()
                 .zip(items.iter())
-                .all(|(p, v)| match_pattern_into(p, v, bindings)),
+                .all(|(p, v)| match_pattern_into(p, v, bindings, enums)),
             _ => false,
         },
         IrPattern::Array(patterns) => match value {
             Value::Array(items) if items.len() == patterns.len() => patterns
                 .iter()
                 .zip(items.iter())
-                .all(|(p, v)| match_pattern_into(p, v, bindings)),
+                .all(|(p, v)| match_pattern_into(p, v, bindings, enums)),
             _ => false,
         },
         IrPattern::EnumVariant { enum_name, variant, fields } => match value {
@@ -2132,7 +2204,47 @@ fn match_pattern_into(
                 fields
                     .iter()
                     .zip(vfields.iter())
-                    .all(|(p, v)| match_pattern_into(p, v, bindings))
+                    .all(|(p, v)| match_pattern_into(p, v, bindings, enums))
+            }
+            _ => false,
+        },
+        IrPattern::EnumStructVariant { enum_name, variant, fields } => match value {
+            Value::Enum { enum_name: vname, variant: vvariant, fields: vfields }
+                if vvariant == variant
+                    && enum_name
+                        .as_ref()
+                        .map(|e| e == vname)
+                        .unwrap_or(true) =>
+            {
+                let declared = enums
+                    .get(vname)
+                    .and_then(|def| {
+                        def.variants.iter().find_map(|v| match v {
+                            IrEnumVariant::Struct(n, fs) if n == variant => Some(fs),
+                            _ => None,
+                        })
+                    });
+                let declared = match declared {
+                    Some(d) => d,
+                    None => return false,
+                };
+                if declared.len() != vfields.len() {
+                    return false;
+                }
+                fields.iter().all(|(fname, pat)| {
+                    let idx = match declared.iter().position(|(n, _)| n == fname) {
+                        Some(i) => i,
+                        None => return false,
+                    };
+                    let v = &vfields[idx];
+                    match pat {
+                        Some(p) => match_pattern_into(p, v, bindings, enums),
+                        None => {
+                            bindings.insert(fname.clone(), v.clone());
+                            true
+                        }
+                    }
+                })
             }
             _ => false,
         },
@@ -2140,7 +2252,7 @@ fn match_pattern_into(
             Value::Struct { name: vname, fields: vfields } if vname == name => fields.iter().all(
                 |(fname, pat)| match vfields.iter().find(|(n, _)| n == fname) {
                     Some((_, v)) => match pat {
-                        Some(p) => match_pattern_into(p, v, bindings),
+                        Some(p) => match_pattern_into(p, v, bindings, enums),
                         None => {
                             bindings.insert(fname.clone(), v.clone());
                             true
@@ -2153,7 +2265,7 @@ fn match_pattern_into(
         },
         IrPattern::Or(patterns) => patterns
             .iter()
-            .any(|p| match_pattern_into(p, value, bindings)),
+            .any(|p| match_pattern_into(p, value, bindings, enums)),
     }
 }
 

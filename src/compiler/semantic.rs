@@ -278,6 +278,11 @@ impl Analyzer {
                     self.expr(value);
                 }
             }
+            Expr::EnumStructLiteral(lit) => {
+                for (_, value) in &lit.fields {
+                    self.expr(value);
+                }
+            }
             Expr::Call(call) => {
                 self.expr(&call.function);
                 for arg in &call.args {

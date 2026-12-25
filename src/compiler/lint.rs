@@ -277,6 +277,11 @@ impl Linter {
                     self.expr(e);
                 }
             }
+            Expr::EnumStructLiteral(s) => {
+                for (_, e) in &s.fields {
+                    self.expr(e);
+                }
+            }
             Expr::Call(call) => {
                 if !matches!(&call.function.node, Expr::Ident(_)) {
                     self.expr(&call.function);

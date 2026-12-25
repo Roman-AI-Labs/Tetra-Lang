@@ -450,6 +450,11 @@ fn rewrite_expr(expr: &mut Expr, mappings: &HashMap<Vec<String>, HashSet<String>
                 rewrite_expr(&mut e.node, mappings);
             }
         }
+        Expr::EnumStructLiteral(s) => {
+            for (_, e) in &mut s.fields {
+                rewrite_expr(&mut e.node, mappings);
+            }
+        }
         Expr::Call(c) => {
             rewrite_expr(&mut c.function.node, mappings);
             for a in &mut c.args {

@@ -127,6 +127,8 @@ struct ModuleEmitter {
     structs: HashMap<String, LlTy>,
     enums: HashMap<String, LlTy>,
     struct_fields: HashMap<String, Vec<String>>,
+    /// (enum name, variant name) -> declared field names for struct variants.
+    enum_variant_fields: HashMap<(String, String), Vec<String>>,
     method_sigs: HashMap<(String, String), FnSig>,
     method_fns: Vec<(String, String, IrFunction)>,
     generic_templates: HashMap<String, IrFunction>,
@@ -157,6 +159,7 @@ impl ModuleEmitter {
             structs: HashMap::new(),
             enums: HashMap::new(),
             struct_fields: HashMap::new(),
+            enum_variant_fields: HashMap::new(),
             method_sigs: HashMap::new(),
             method_fns: Vec::new(),
             generic_templates: HashMap::new(),
@@ -336,23 +339,8 @@ entry:
 pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
     let mut m = ModuleEmitter::new();
 
-    let raw_structs: HashMap<String, &IrStruct> = program
-        .structs
-        .iter()
-        .map(|s| (s.name.clone(), s))
-        .collect();
-    let mut resolved = HashMap::new();
-    for s in &program.structs {
-        let mut visiting = BTreeSet::new();
-        resolve_struct_layout(&s.name, &raw_structs, &mut resolved, &mut visiting)?;
-    }
-    for s in &program.structs {
-        m.struct_fields.insert(
-            s.name.clone(),
-            s.fields.iter().map(|(n, _)| n.clone()).collect(),
-        );
-    }
-    m.structs = resolved;
+    // Enums first: scalar/tuple/struct-variant payloads may reference scalars
+    // and other enums. Structs may then contain enums as fields.
     for e in &program.enums {
         let mut variants = Vec::new();
         let mut arity = 0usize;
@@ -368,9 +356,13 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
                 }
                 IrEnumVariant::Struct(n, fields) => {
                     let mut out = Vec::new();
-                    for (_, t) in fields {
+                    let mut names = Vec::new();
+                    for (fname, t) in fields {
+                        names.push(fname.clone());
                         out.push(map_ir_type(t, &m.structs, &m.enums, &HashMap::new())?);
                     }
+                    m.enum_variant_fields
+                        .insert((e.name.clone(), n.clone()), names);
                     (n.clone(), out)
                 }
             };
@@ -386,6 +378,24 @@ pub fn emit_llvm(program: &IrProgram) -> Result<String, String> {
             },
         );
     }
+
+    let raw_structs: HashMap<String, &IrStruct> = program
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    let mut resolved = HashMap::new();
+    for s in &program.structs {
+        let mut visiting = BTreeSet::new();
+        resolve_struct_layout(&s.name, &raw_structs, &mut resolved, &m.enums, &mut visiting)?;
+    }
+    for s in &program.structs {
+        m.struct_fields.insert(
+            s.name.clone(),
+            s.fields.iter().map(|(n, _)| n.clone()).collect(),
+        );
+    }
+    m.structs = resolved;
 
     for method in &program.methods {
         let params = method
@@ -549,6 +559,7 @@ fn resolve_struct_layout(
     name: &str,
     raw: &HashMap<String, &IrStruct>,
     resolved: &mut HashMap<String, LlTy>,
+    enums: &HashMap<String, LlTy>,
     visiting: &mut BTreeSet<String>,
 ) -> Result<LlTy, String> {
     if let Some(existing) = resolved.get(name) {
@@ -564,9 +575,9 @@ fn resolve_struct_layout(
     for (_, ty) in &decl.fields {
         let ll = match ty {
             IrType::Named(n) if raw.contains_key(n) => {
-                resolve_struct_layout(n, raw, resolved, visiting)?
+                resolve_struct_layout(n, raw, resolved, enums, visiting)?
             }
-            other => map_ir_type(other, resolved, &HashMap::new(), &HashMap::new())?,
+            other => map_ir_type(other, resolved, enums, &HashMap::new())?,
         };
         fields.push(ll);
     }
@@ -1901,6 +1912,75 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(LlValue::new(layout, agg))
             }
+            IrExpr::EnumStructLiteral { enum_name, variant, fields } => {
+                let enum_ty = self
+                    .m
+                    .enums
+                    .get(enum_name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown enum `{}`", enum_name))?;
+                let (vidx, field_tys) = match &enum_ty {
+                    LlTy::Enum { variants, .. } => variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| n == variant)
+                        .map(|(i, (_, tys))| (i, tys.clone()))
+                        .ok_or_else(|| {
+                            format!(
+                                "LLVM backend: unknown enum variant `{}::{}`",
+                                enum_name, variant
+                            )
+                        })?,
+                    _ => unreachable!(),
+                };
+                let order = self
+                    .m
+                    .enum_variant_fields
+                    .get(&(enum_name.clone(), variant.clone()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "LLVM backend: `{}::{}` is not a struct variant",
+                            enum_name, variant
+                        )
+                    })?;
+                if order.len() != field_tys.len() {
+                    return Err(format!(
+                        "LLVM backend: inconsistent field layout for `{}::{}`",
+                        enum_name, variant
+                    ));
+                }
+                // Evaluate expressions in source order, then pack by declaration order.
+                let mut provided = HashMap::new();
+                for (fname, fexpr) in fields {
+                    if provided.contains_key(fname) {
+                        return Err(format!(
+                            "LLVM backend: duplicate field `{}` in `{}::{}`",
+                            fname, enum_name, variant
+                        ));
+                    }
+                    provided.insert(fname.clone(), self.eval_expr(fexpr)?);
+                }
+                for fname in provided.keys() {
+                    if !order.iter().any(|n| n == fname) {
+                        return Err(format!(
+                            "LLVM backend: unknown field `{}` in `{}::{}`",
+                            fname, enum_name, variant
+                        ));
+                    }
+                }
+                let mut coerced = Vec::new();
+                for (fname, fty) in order.iter().zip(field_tys.iter()) {
+                    let val = provided.get(fname).cloned().ok_or_else(|| {
+                        format!(
+                            "LLVM backend: missing field `{}` in `{}::{}`",
+                            fname, enum_name, variant
+                        )
+                    })?;
+                    coerced.push(self.coerce(val, fty)?);
+                }
+                self.build_enum_value(&enum_ty, vidx, &coerced)
+            }
             IrExpr::FieldAccess { object, field } => {
                 let obj = self.eval_expr(object)?;
                 let (sname, fields) = match &obj.ty {
@@ -2607,6 +2687,23 @@ impl<'a> FunctionBuilder<'a> {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", name)),
+            IrExpr::EnumStructLiteral { enum_name, variant, .. } => self
+                .m
+                .enums
+                .get(enum_name)
+                .cloned()
+                .filter(|ty| match ty {
+                    LlTy::Enum { variants, .. } => {
+                        variants.iter().any(|(n, _)| n == variant)
+                    }
+                    _ => false,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "LLVM backend: unknown enum struct variant `{}::{}`",
+                        enum_name, variant
+                    )
+                }),
             IrExpr::FieldAccess { object, field } => {
                 let obj = self.infer_expr_type(object)?;
                 match obj {
@@ -2769,10 +2866,24 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(())
             }
-            IrPattern::Struct(_, fields) => {
-                if let LlTy::Struct { fields: tys, .. } = subject_ty {
-                    for (i, (name, p)) in fields.iter().enumerate() {
-                        let ty = tys.get(i).cloned().unwrap_or(LlTy::Void);
+            IrPattern::Struct(sname, fields) => {
+                if let LlTy::Struct { name: Some(actual), fields: tys } = subject_ty {
+                    if actual != sname {
+                        return Ok(());
+                    }
+                    let order = self
+                        .m
+                        .struct_fields
+                        .get(actual)
+                        .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", actual))?;
+                    for (name, p) in fields {
+                        let idx = order.iter().position(|n| n == name).ok_or_else(|| {
+                            format!(
+                                "LLVM backend: unknown field `{}` in struct `{}`",
+                                name, actual
+                            )
+                        })?;
+                        let ty = tys.get(idx).cloned().unwrap_or(LlTy::Void);
                         match p {
                             Some(p) => self.pattern_binding_types(p, &ty, out)?,
                             None => {
@@ -2783,8 +2894,50 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(())
             }
-            IrPattern::EnumVariant { variant, fields, .. } => {
-                if let LlTy::Enum { variants, .. } = subject_ty {
+            IrPattern::EnumStructVariant { enum_name, variant, fields } => {
+                if let LlTy::Enum { name: actual, variants, .. } = subject_ty {
+                    if let Some(expected) = enum_name {
+                        if expected != actual {
+                            return Ok(());
+                        }
+                    }
+                    if let Some((_, tys)) = variants.iter().find(|(n, _)| n == variant) {
+                        let order = self
+                            .m
+                            .enum_variant_fields
+                            .get(&(actual.clone(), variant.clone()))
+                            .ok_or_else(|| {
+                                format!(
+                                    "LLVM backend: `{}::{}` is not a struct variant",
+                                    actual, variant
+                                )
+                            })?;
+                        for (name, p) in fields {
+                            let idx = order.iter().position(|n| n == name).ok_or_else(|| {
+                                format!(
+                                    "LLVM backend: unknown field `{}` in `{}::{}`",
+                                    name, actual, variant
+                                )
+                            })?;
+                            let ty = tys.get(idx).cloned().unwrap_or(LlTy::Void);
+                            match p {
+                                Some(p) => self.pattern_binding_types(p, &ty, out)?,
+                                None => {
+                                    out.insert(name.clone(), ty);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            IrPattern::EnumVariant { enum_name, variant, fields } => {
+                if let LlTy::Enum { name: actual, variants, .. } = subject_ty {
+                    if let Some(expected) = enum_name {
+                        if expected != actual {
+                            return Ok(());
+                        }
+                    }
                     if let Some((_, tys)) = variants.iter().find(|(n, _)| n == variant) {
                         for (p, ty) in fields.iter().zip(tys.iter()) {
                             self.pattern_binding_types(p, ty, out)?;
@@ -2799,6 +2952,30 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn and_cond(&mut self, acc: Option<String>, next: Option<String>) -> Option<String> {
+        match (acc, next) {
+            (None, c) => c,
+            (Some(a), Some(b)) => {
+                let r = self.new_reg();
+                self.emit(&format!("{} = and i1 {}, {}", r, a, b));
+                Some(r)
+            }
+            (Some(a), None) => Some(a),
+        }
+    }
+
+    fn or_cond(&mut self, acc: Option<String>, next: Option<String>) -> Option<String> {
+        match (acc, next) {
+            (None, c) => c,
+            (Some(a), Some(b)) => {
+                let r = self.new_reg();
+                self.emit(&format!("{} = or i1 {}, {}", r, a, b));
+                Some(r)
+            }
+            (Some(a), None) => Some(a),
         }
     }
 
@@ -2859,6 +3036,225 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(Some(cmp))
             }
+            IrPattern::Tuple(patterns) => {
+                let field_tys = match &subject.ty {
+                    LlTy::Struct { name: None, fields } => fields.clone(),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: tuple pattern on non-tuple {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                if patterns.len() != field_tys.len() {
+                    return Err(format!(
+                        "tuple pattern has {} elements, but value has {}",
+                        patterns.len(),
+                        field_tys.len()
+                    ));
+                }
+                let mut cond: Option<String> = None;
+                for (i, pat) in patterns.iter().enumerate() {
+                    let raw = self.new_reg();
+                    self.emit(&format!(
+                        "{} = extractvalue {} {}, {}",
+                        raw,
+                        subject.ty.llvm(),
+                        subject.repr,
+                        i
+                    ));
+                    let val = LlValue::new(field_tys[i].clone(), raw);
+                    let sub = self.pattern_condition(pat, &val, bindings)?;
+                    cond = self.and_cond(cond, sub);
+                }
+                Ok(cond)
+            }
+            IrPattern::Array(patterns) => {
+                let (elem, len) = match &subject.ty {
+                    LlTy::Array { elem, len } => ((**elem).clone(), *len),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: array pattern on non-array {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                if patterns.len() != len {
+                    return Err(format!(
+                        "array pattern has {} elements, but value has {}",
+                        patterns.len(),
+                        len
+                    ));
+                }
+                let mut cond: Option<String> = None;
+                for (i, pat) in patterns.iter().enumerate() {
+                    let ep = self.new_reg();
+                    self.emit(&format!(
+                        "{} = getelementptr [{} x {}], ptr {}, i64 0, i64 {}",
+                        ep,
+                        len,
+                        elem.llvm(),
+                        subject.repr,
+                        i
+                    ));
+                    let raw = self.new_reg();
+                    self.emit(&format!(
+                        "{} = load {}, ptr {}",
+                        raw,
+                        elem.llvm(),
+                        ep
+                    ));
+                    let val = LlValue::new(elem.clone(), raw);
+                    let sub = self.pattern_condition(pat, &val, bindings)?;
+                    cond = self.and_cond(cond, sub);
+                }
+                Ok(cond)
+            }
+            IrPattern::Struct(sname, fields) => {
+                let (actual, field_tys) = match &subject.ty {
+                    LlTy::Struct { name: Some(n), fields } => (n.clone(), fields.clone()),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: struct pattern on non-struct {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                if &actual != sname {
+                    return Ok(Some("false".to_string()));
+                }
+                let order = self
+                    .m
+                    .struct_fields
+                    .get(&actual)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM backend: unknown struct `{}`", actual))?;
+                let mut cond: Option<String> = None;
+                for (fname, pat) in fields {
+                    let idx = order.iter().position(|n| n == fname).ok_or_else(|| {
+                        format!(
+                            "LLVM backend: unknown field `{}` in struct `{}`",
+                            fname, actual
+                        )
+                    })?;
+                    let raw = self.new_reg();
+                    self.emit(&format!(
+                        "{} = extractvalue {} {}, {}",
+                        raw,
+                        subject.ty.llvm(),
+                        subject.repr,
+                        idx
+                    ));
+                    let fty = field_tys.get(idx).cloned().unwrap_or(LlTy::Void);
+                    let val = LlValue::new(fty, raw);
+                    let sub = match pat {
+                        Some(p) => self.pattern_condition(p, &val, bindings)?,
+                        None => self.pattern_condition(
+                            &IrPattern::Ident(fname.clone()),
+                            &val,
+                            bindings,
+                        )?,
+                    };
+                    cond = self.and_cond(cond, sub);
+                }
+                Ok(cond)
+            }
+            IrPattern::EnumStructVariant { enum_name, variant, fields } => {
+                let (ety, variants) = match &subject.ty {
+                    LlTy::Enum { name, variants, .. } => (name.clone(), variants.clone()),
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: enum pattern on non-enum {}",
+                            other.llvm()
+                        ))
+                    }
+                };
+                if let Some(expected_enum) = enum_name {
+                    if expected_enum != &ety {
+                        return Ok(Some("false".to_string()));
+                    }
+                }
+                let (vidx, field_tys) = variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == variant)
+                    .map(|(i, (_, tys))| (i, tys.clone()))
+                    .ok_or_else(|| format!("unknown enum variant `{}::{}`", ety, variant))?;
+                let order = self
+                    .m
+                    .enum_variant_fields
+                    .get(&(ety.clone(), variant.clone()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "LLVM backend: `{}::{}` is not a struct variant",
+                            ety, variant
+                        )
+                    })?;
+                if fields.len() != order.len() {
+                    return Err(format!(
+                        "enum struct pattern `{}::{}` expects {} fields, got {}",
+                        ety,
+                        variant,
+                        order.len(),
+                        fields.len()
+                    ));
+                }
+                for (fname, _) in fields {
+                    if !order.iter().any(|n| n == fname) {
+                        return Err(format!(
+                            "LLVM backend: unknown field `{}` in `{}::{}`",
+                            fname, ety, variant
+                        ));
+                    }
+                }
+                let tag = self.new_reg();
+                self.emit(&format!(
+                    "{} = extractvalue {} {}, 0",
+                    tag,
+                    subject.ty.llvm(),
+                    subject.repr
+                ));
+                let mut cond: Option<String> = None;
+                let tag_cond = self.new_reg();
+                self.emit(&format!(
+                    "{} = icmp eq i32 {}, {}",
+                    tag_cond, tag, vidx
+                ));
+                cond = self.and_cond(cond, Some(tag_cond));
+                for (i, fname) in order.iter().enumerate() {
+                    let fty = field_tys.get(i).cloned().unwrap_or(LlTy::Void);
+                    let raw = self.new_reg();
+                    self.emit(&format!(
+                        "{} = extractvalue {} {}, {}",
+                        raw,
+                        subject.ty.llvm(),
+                        subject.repr,
+                        i + 1
+                    ));
+                    let val = self.unpack_from_i64(&raw, &fty)?;
+                    let pat = fields
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, p)| p.clone())
+                        .ok_or_else(|| {
+                            format!(
+                                "LLVM backend: missing field `{}` in pattern for `{}::{}`",
+                                fname, ety, variant
+                            )
+                        })?;
+                    let sub = match pat {
+                        Some(p) => self.pattern_condition(&p, &val, bindings)?,
+                        None => self.pattern_condition(
+                            &IrPattern::Ident(fname.clone()),
+                            &val,
+                            bindings,
+                        )?,
+                    };
+                    cond = self.and_cond(cond, sub);
+                }
+                Ok(cond)
+            }
             IrPattern::EnumVariant { enum_name, variant, fields } => {
                 let (ety, variants) = match &subject.ty {
                     LlTy::Enum { name, variants, .. } => (name.clone(), variants.clone()),
@@ -2897,11 +3293,13 @@ impl<'a> FunctionBuilder<'a> {
                     subject.ty.llvm(),
                     subject.repr
                 ));
-                let mut cond = self.new_reg();
+                let mut cond: Option<String> = None;
+                let tag_cond = self.new_reg();
                 self.emit(&format!(
                     "{} = icmp eq i32 {}, {}",
-                    cond, tag, vidx
+                    tag_cond, tag, vidx
                 ));
+                cond = self.and_cond(cond, Some(tag_cond));
                 for (i, (pat, fty)) in fields.iter().zip(field_tys.iter()).enumerate() {
                     let raw = self.new_reg();
                     self.emit(&format!(
@@ -2912,36 +3310,19 @@ impl<'a> FunctionBuilder<'a> {
                         i + 1
                     ));
                     let val = self.unpack_from_i64(&raw, fty)?;
-                    if let Some(sub_cond) = self.pattern_condition(pat, &val, bindings)? {
-                        let combined = self.new_reg();
-                        self.emit(&format!(
-                            "{} = and i1 {}, {}",
-                            combined, cond, sub_cond
-                        ));
-                        cond = combined;
-                    }
+                    let sub = self.pattern_condition(pat, &val, bindings)?;
+                    cond = self.and_cond(cond, sub);
                 }
-                Ok(Some(cond))
+                Ok(cond)
             }
             IrPattern::Or(patterns) => {
                 let mut combined: Option<String> = None;
                 for p in patterns {
                     let cond = self.pattern_condition(p, subject, bindings)?;
-                    combined = match (combined, cond) {
-                        (None, c) => c,
-                        (Some(a), Some(b)) => {
-                            let r = self.new_reg();
-                            self.emit(&format!("{} = or i1 {}, {}", r, a, b));
-                            Some(r)
-                        }
-                        (Some(a), None) => Some(a),
-                    };
+                    combined = self.or_cond(combined, cond);
                 }
                 Ok(combined)
             }
-            IrPattern::EnumVariant { .. } => Err(
-                "LLVM backend: enum variant match patterns are not yet supported".to_string(),
-            ),
             other => Err(format!(
                 "LLVM backend: match pattern {:?} is not yet supported",
                 other

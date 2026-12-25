@@ -1,0 +1,22 @@
+// @expect-stdout: 7
+// @expect-stdout: 7
+// @expect-stdout: 42
+// @expect-stdout: 20
+// @expect-stdout: 1
+// @expect-exit: 0
+struct Point { x: u64, y: u64 };
+struct Pair { p: Point, tag: u64 };
+fn main_fn() {
+    let p = Point { x: 3, y: 4 };
+    let a = match (p) { Point { y: py, x: px } => px + py };
+    emit_u64(a);
+    let b = match (p) { Point { x, y } => x + y };
+    emit_u64(b);
+    let nested = Pair { p: Point { x: 40, y: 2 }, tag: 7 };
+    let c = match (nested) { Pair { p: Point { x, y: 2 }, tag: 7 } => x + 2, _ => 0 };
+    emit_u64(c);
+    let d = match (p) { Point { x: 3, y: yy } => yy * 5, _ => 0 };
+    emit_u64(d);
+    let e = match (p) { Point { x: 3, y: _ } => 1, _ => 0 };
+    emit_u64(e);
+}

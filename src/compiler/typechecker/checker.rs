@@ -593,6 +593,7 @@ impl TypeChecker {
             Expr::Block(block) => self.check_block(&block.node),
             Expr::Closure(closure) => self.check_closure_expr(closure),
             Expr::StructLiteral(struct_lit) => self.check_struct_literal_expr(struct_lit),
+            Expr::EnumStructLiteral(enum_lit) => self.check_enum_struct_literal_expr(enum_lit),
 
             // Access
             Expr::FieldAccess(obj, field) => self.check_field_access(obj, field),
@@ -784,8 +785,8 @@ impl TypeChecker {
     fn check_match_arm(&mut self, arm: &MatchArm, scrutinee_type: &Type) -> Type {
         self.env.enter_scope();
 
-        // Bind pattern variables
-        self.bind_pattern(&arm.pattern.node, scrutinee_type);
+        // Bind pattern variables and validate pattern shape/types.
+        self.bind_pattern(&arm.pattern, scrutinee_type);
 
         // Check guard if present
         if let Some(guard) = &arm.guard {
@@ -799,61 +800,358 @@ impl TypeChecker {
         body_type
     }
 
-    fn bind_pattern(&mut self, pattern: &Pattern, ty: &Type) {
-        match pattern {
+    /// Resolve the enum name for an enum pattern and report mismatches.
+    fn resolve_pattern_enum(
+        &mut self,
+        enum_name: &Option<Ident>,
+        variant: &Ident,
+        ty: &Type,
+        span: &Span,
+    ) -> Option<String> {
+        let prev_span = self.current_span.clone();
+        self.current_span = Some(span.clone());
+        let actual_enum = match ty {
+            Type::Named(n) => Some(n.clone()),
+            _ => None,
+        };
+        let resolved = match (enum_name, actual_enum) {
+            (Some(e), Some(actual)) => {
+                if e.name != actual {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "enum pattern `{}::{}` does not match type `{}`",
+                            e.name, variant.name, actual
+                        ),
+                    });
+                    self.current_span = prev_span;
+                    return None;
+                }
+                Some(e.name.clone())
+            }
+            (Some(e), None) => {
+                if !matches!(ty, Type::Unknown | Type::Error | Type::GenericParam(..)) {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "enum pattern `{}::{}` does not match type `{}`",
+                            e.name,
+                            variant.name,
+                            ty.name()
+                        ),
+                    });
+                    self.current_span = prev_span;
+                    return None;
+                }
+                Some(e.name.clone())
+            }
+            (None, Some(actual)) => Some(actual),
+            (None, None) => {
+                if !matches!(ty, Type::Unknown | Type::Error | Type::GenericParam(..)) {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "enum pattern `{}` does not match type `{}`",
+                            variant.name,
+                            ty.name()
+                        ),
+                    });
+                } else {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "cannot infer enum type for pattern `{}`",
+                            variant.name
+                        ),
+                    });
+                }
+                self.current_span = prev_span;
+                return None;
+            }
+        };
+        self.current_span = prev_span;
+        resolved
+    }
+
+    fn bind_pattern(&mut self, pattern: &Node<Pattern>, ty: &Type) {
+        let prev_span = self.current_span.clone();
+        self.current_span = Some(pattern.span.clone());
+        match &pattern.node {
             Pattern::Ident(ident) => {
                 self.env.insert_variable(ident.name.clone(), ty.clone(), self.current_phase.clone());
             }
             Pattern::Wildcard | Pattern::Literal(_) => {}
             Pattern::Tuple(patterns) => {
-                if let Type::Tuple(types) = ty {
-                    for (pat, ty) in patterns.iter().zip(types.iter()) {
-                        self.bind_pattern(&pat.node, ty);
+                match ty {
+                    Type::Tuple(types) => {
+                        if patterns.len() != types.len() {
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "tuple pattern has {} elements, but type `{}` has {}",
+                                    patterns.len(),
+                                    ty.name(),
+                                    types.len()
+                                ),
+                            });
+                        }
+                        for (pat, elem_ty) in patterns.iter().zip(types.iter()) {
+                            self.bind_pattern(pat, elem_ty);
+                        }
+                    }
+                    Type::Unknown | Type::Error | Type::GenericParam(..) => {
+                        for pat in patterns {
+                            self.bind_pattern(pat, &Type::Unknown);
+                        }
+                    }
+                    _ => {
+                        self.report(TypeError::Other {
+                            message: format!(
+                                "tuple pattern does not match type `{}`",
+                                ty.name()
+                            ),
+                        });
                     }
                 }
             }
-            Pattern::Struct(_, fields) => {
-                // Bind each field as a variable
-                for (name, pat) in fields {
-                    if let Some(sub_pat) = pat {
-                        self.bind_pattern(&sub_pat.node, &Type::Unknown);
-                    } else {
-                        self.env.insert_variable(
-                            name.name.clone(),
-                            Type::Unknown,
-                            self.current_phase.clone(),
-                        );
+            Pattern::Array(patterns) => match ty {
+                Type::Array(elem, len) => {
+                    if patterns.len() != *len {
+                        self.report(TypeError::Other {
+                            message: format!(
+                                "array pattern has {} elements, but type `{}` has {}",
+                                patterns.len(),
+                                ty.name(),
+                                len
+                            ),
+                        });
+                    }
+                    for pat in patterns {
+                        self.bind_pattern(pat, elem);
+                    }
+                }
+                Type::Unknown | Type::Error | Type::GenericParam(..) => {
+                    for pat in patterns {
+                        self.bind_pattern(pat, &Type::Unknown);
+                    }
+                }
+                _ => {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "array pattern does not match type `{}`",
+                            ty.name()
+                        ),
+                    });
+                }
+            },
+            Pattern::Struct(ident, fields) => {
+                let struct_name = ident.name.clone();
+                let declared = self.struct_fields.get(&struct_name).cloned();
+                let type_ok = match ty {
+                    Type::Named(actual) => actual == &struct_name,
+                    Type::Unknown | Type::Error | Type::GenericParam(..) => true,
+                    _ => false,
+                };
+                if !type_ok {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "struct pattern `{}` does not match type `{}`",
+                            struct_name,
+                            ty.name()
+                        ),
+                    });
+                } else if declared.is_none() {
+                    self.report(TypeError::UndefinedType {
+                        name: struct_name.clone(),
+                    });
+                } else {
+                    let declared = declared.unwrap();
+                    let mut seen: Vec<String> = Vec::new();
+                    for (field_name, sub_pattern) in fields {
+                        let fname = field_name.name.clone();
+                        if seen.iter().any(|n| n == &fname) {
+                            self.current_span = Some(field_name.span.clone());
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "duplicate field `{}` in struct pattern `{}`",
+                                    fname, struct_name
+                                ),
+                            });
+                        } else {
+                            seen.push(fname.clone());
+                        }
+                        if let Some((_, field_ty)) = declared.iter().find(|(n, _)| n == &fname) {
+                            let field_ty = field_ty.clone();
+                            match sub_pattern {
+                                Some(sub) => self.bind_pattern(sub, &field_ty),
+                                None => {
+                                    self.current_span = Some(field_name.span.clone());
+                                    self.env.insert_variable(
+                                        fname.clone(),
+                                        field_ty,
+                                        self.current_phase.clone(),
+                                    );
+                                }
+                            }
+                        } else {
+                            self.current_span = Some(field_name.span.clone());
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "unknown field `{}` in struct pattern `{}`",
+                                    fname, struct_name
+                                ),
+                            });
+                        }
+                    }
+                    for (expected_name, _) in &declared {
+                        if !seen.iter().any(|n| n == expected_name) {
+                            self.current_span = Some(pattern.span.clone());
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "missing field `{}` in struct pattern `{}`",
+                                    expected_name, struct_name
+                                ),
+                            });
+                        }
                     }
                 }
             }
             Pattern::EnumVariant { enum_name, variant, fields } => {
-                let ename = enum_name.as_ref().map(|i| i.name.clone()).or_else(|| {
-                    if let Type::Named(n) = ty { Some(n.clone()) } else { None }
-                });
-                if let Some(ename) = ename {
-                    if let Some(variants) = self.enum_variants.get(&ename).cloned() {
-                        if let Some((_, shape)) = variants.iter().find(|(n, _)| n == &variant.name) {
-                            match shape {
-                                EnumVariantShape::Tuple(types) => {
-                                    for (pat, ty) in fields.iter().zip(types.iter()) {
-                                        self.bind_pattern(&pat.node, ty);
-                                    }
-                                }
-                                EnumVariantShape::Struct(sfields) => {
-                                    for (pat, (_, ty)) in fields.iter().zip(sfields.iter()) {
-                                        self.bind_pattern(&pat.node, ty);
-                                    }
-                                }
-                                EnumVariantShape::Unit => {}
+                let resolved = self.resolve_pattern_enum(enum_name, variant, ty, &pattern.span);
+                if let Some(ename) = resolved {
+                    let shape = self
+                        .enum_variants
+                        .get(&ename)
+                        .and_then(|variants| variants.iter().find(|(n, _)| n == &variant.name))
+                        .map(|(_, shape)| shape.clone());
+                    match shape {
+                        None => {
+                            self.current_span = Some(variant.span.clone());
+                            self.report(TypeError::UndefinedType {
+                                name: format!("{}::{}", ename, variant.name),
+                            });
+                        }
+                        Some(EnumVariantShape::Tuple(types)) => {
+                            if fields.len() != types.len() {
+                                self.current_span = Some(variant.span.clone());
+                                self.report(TypeError::Other {
+                                    message: format!(
+                                        "enum variant `{}::{}` expects {} fields, got {}",
+                                        ename,
+                                        variant.name,
+                                        types.len(),
+                                        fields.len()
+                                    ),
+                                });
+                            }
+                            for (pat, field_ty) in fields.iter().zip(types.iter()) {
+                                self.bind_pattern(pat, field_ty);
+                            }
+                        }
+                        Some(EnumVariantShape::Struct(_)) => {
+                            self.current_span = Some(variant.span.clone());
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "enum variant `{}::{}` is a struct variant and requires named fields",
+                                    ename, variant.name
+                                ),
+                            });
+                        }
+                        Some(EnumVariantShape::Unit) => {
+                            if !fields.is_empty() {
+                                self.current_span = Some(variant.span.clone());
+                                self.report(TypeError::Other {
+                                    message: format!(
+                                        "enum variant `{}::{}` expects 0 fields, got {}",
+                                        ename,
+                                        variant.name,
+                                        fields.len()
+                                    ),
+                                });
                             }
                         }
                     }
                 }
             }
-            Pattern::Array(_) | Pattern::Or(_) => {
-                // Simplified: don't bind anything for arrays and or-patterns
+            Pattern::EnumStructVariant { enum_name, variant, fields } => {
+                let resolved = self.resolve_pattern_enum(enum_name, variant, ty, &pattern.span);
+                if let Some(ename) = resolved {
+                    let shape = self
+                        .enum_variants
+                        .get(&ename)
+                        .and_then(|variants| variants.iter().find(|(n, _)| n == &variant.name))
+                        .map(|(_, shape)| shape.clone());
+                    match shape {
+                        None => {
+                            self.current_span = Some(variant.span.clone());
+                            self.report(TypeError::UndefinedType {
+                                name: format!("{}::{}", ename, variant.name),
+                            });
+                        }
+                        Some(EnumVariantShape::Struct(declared)) => {
+                            let mut seen: Vec<String> = Vec::new();
+                            for (field_name, sub_pattern) in fields {
+                                let fname = field_name.name.clone();
+                                if seen.iter().any(|n| n == &fname) {
+                                    self.current_span = Some(field_name.span.clone());
+                                    self.report(TypeError::Other {
+                                        message: format!(
+                                            "duplicate field `{}` in enum variant pattern `{}::{}`",
+                                            fname, ename, variant.name
+                                        ),
+                                    });
+                                } else {
+                                    seen.push(fname.clone());
+                                }
+                                if let Some((_, field_ty)) =
+                                    declared.iter().find(|(n, _)| n == &fname)
+                                {
+                                    let field_ty = field_ty.clone();
+                                    match sub_pattern {
+                                        Some(sub) => self.bind_pattern(sub, &field_ty),
+                                        None => {
+                                            self.current_span = Some(field_name.span.clone());
+                                            self.env.insert_variable(
+                                                fname.clone(),
+                                                field_ty,
+                                                self.current_phase.clone(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.current_span = Some(field_name.span.clone());
+                                    self.report(TypeError::Other {
+                                        message: format!(
+                                            "unknown field `{}` in enum variant pattern `{}::{}`",
+                                            fname, ename, variant.name
+                                        ),
+                                    });
+                                }
+                            }
+                            for (expected_name, _) in &declared {
+                                if !seen.iter().any(|n| n == expected_name) {
+                                    self.current_span = Some(pattern.span.clone());
+                                    self.report(TypeError::Other {
+                                        message: format!(
+                                            "missing field `{}` in enum variant pattern `{}::{}`",
+                                            expected_name, ename, variant.name
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            self.current_span = Some(variant.span.clone());
+                            self.report(TypeError::Other {
+                                message: format!(
+                                    "enum variant `{}::{}` is not a struct variant",
+                                    ename, variant.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Pattern::Or(_) => {
+                // Simplified: or-pattern bindings are not supported yet.
             }
         }
+        self.current_span = prev_span;
     }
 
     /// Check a tuple expression.
@@ -910,19 +1208,165 @@ impl TypeChecker {
 
     /// Check a struct literal expression.
     fn check_struct_literal_expr(&mut self, struct_lit: &StructLiteralExpr) -> Type {
-        // Validate that the struct type exists
-        if self.env.lookup_type(&struct_lit.name.name).is_none() {
+        let struct_name = struct_lit.name.name.clone();
+        let declared = self.struct_fields.get(&struct_name).cloned();
+        if self.env.lookup_type(&struct_name).is_none() || declared.is_none() {
             self.report(TypeError::UndefinedType {
-                name: struct_lit.name.name.clone(),
+                name: struct_name.clone(),
             });
+            for (_field_name, field_expr) in &struct_lit.fields {
+                let _ = self.check_expr(&field_expr.node);
+            }
+            return Type::Error;
         }
-
-        // Check each field expression
-        for (_field_name, field_expr) in &struct_lit.fields {
-            let _ = self.check_expr(&field_expr.node);
+        let declared = declared.unwrap();
+        let prev_span = self.current_span.clone();
+        let mut seen: Vec<String> = Vec::new();
+        for (field_name, field_expr) in &struct_lit.fields {
+            let fname = field_name.name.clone();
+            self.current_span = Some(field_name.span.clone());
+            if seen.iter().any(|n| n == &fname) {
+                self.report(TypeError::Other {
+                    message: format!("duplicate field `{}` in struct `{}`", fname, struct_name),
+                });
+            } else {
+                seen.push(fname.clone());
+            }
+            let field_ty = self.check_expr(&field_expr.node);
+            if let Some((_, expected)) = declared.iter().find(|(n, _)| n == &fname) {
+                if !types_compatible(&field_ty, expected) {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "field `{}` of `{}` has wrong type: expected `{}`, but found `{}`",
+                            fname,
+                            struct_name,
+                            expected.name(),
+                            field_ty.name()
+                        ),
+                    });
+                }
+            } else {
+                self.report(TypeError::Other {
+                    message: format!(
+                        "unknown field `{}` in struct `{}`",
+                        fname, struct_name
+                    ),
+                });
+            }
         }
+        for (expected_name, _) in &declared {
+            if !seen.iter().any(|n| n == expected_name) {
+                self.current_span = prev_span.clone();
+                self.report(TypeError::Other {
+                    message: format!(
+                        "missing field `{}` in struct `{}`",
+                        expected_name, struct_name
+                    ),
+                });
+            }
+        }
+        self.current_span = prev_span;
+        Type::Named(struct_name)
+    }
 
-        Type::Named(struct_lit.name.name.clone())
+    /// Check an enum struct-variant literal expression.
+    fn check_enum_struct_literal_expr(&mut self, enum_lit: &EnumStructLiteralExpr) -> Type {
+        let enum_name = enum_lit.enum_name.name.clone();
+        let variant_name = enum_lit.variant.name.clone();
+        let shape = self
+            .enum_variants
+            .get(&enum_name)
+            .and_then(|variants| variants.iter().find(|(n, _)| n == &variant_name))
+            .map(|(_, shape)| shape.clone());
+
+        let declared = match shape {
+            None => {
+                let prev_span = self.current_span.clone();
+                self.current_span = Some(enum_lit.variant.span.clone());
+                if self.enum_variants.contains_key(&enum_name) {
+                    self.report(TypeError::UndefinedType {
+                        name: format!("{}::{}", enum_name, variant_name),
+                    });
+                } else {
+                    self.report(TypeError::UndefinedType {
+                        name: enum_name.clone(),
+                    });
+                }
+                self.current_span = prev_span;
+                for (_, field_expr) in &enum_lit.fields {
+                    let _ = self.check_expr(&field_expr.node);
+                }
+                return Type::Error;
+            }
+            Some(EnumVariantShape::Struct(fields)) => fields,
+            Some(_) => {
+                let prev_span = self.current_span.clone();
+                self.current_span = Some(enum_lit.variant.span.clone());
+                self.report(TypeError::Other {
+                    message: format!(
+                        "enum variant `{}::{}` is not a struct variant",
+                        enum_name, variant_name
+                    ),
+                });
+                self.current_span = prev_span;
+                for (_, field_expr) in &enum_lit.fields {
+                    let _ = self.check_expr(&field_expr.node);
+                }
+                return Type::Named(enum_name);
+            }
+        };
+
+        let prev_span = self.current_span.clone();
+        let mut seen: Vec<String> = Vec::new();
+        for (field_name, field_expr) in &enum_lit.fields {
+            let fname = field_name.name.clone();
+            self.current_span = Some(field_name.span.clone());
+            if seen.iter().any(|n| n == &fname) {
+                self.report(TypeError::Other {
+                    message: format!(
+                        "duplicate field `{}` in enum variant `{}::{}`",
+                        fname, enum_name, variant_name
+                    ),
+                });
+            } else {
+                seen.push(fname.clone());
+            }
+            let field_ty = self.check_expr(&field_expr.node);
+            if let Some((_, expected)) = declared.iter().find(|(n, _)| n == &fname) {
+                if !types_compatible(&field_ty, expected) {
+                    self.report(TypeError::Other {
+                        message: format!(
+                            "field `{}` of `{}::{}` has wrong type: expected `{}`, but found `{}`",
+                            fname,
+                            enum_name,
+                            variant_name,
+                            expected.name(),
+                            field_ty.name()
+                        ),
+                    });
+                }
+            } else {
+                self.report(TypeError::Other {
+                    message: format!(
+                        "unknown field `{}` in enum variant `{}::{}`",
+                        fname, enum_name, variant_name
+                    ),
+                });
+            }
+        }
+        for (expected_name, _) in &declared {
+            if !seen.iter().any(|n| n == expected_name) {
+                self.current_span = prev_span.clone();
+                self.report(TypeError::Other {
+                    message: format!(
+                        "missing field `{}` in enum variant `{}::{}`",
+                        expected_name, enum_name, variant_name
+                    ),
+                });
+            }
+        }
+        self.current_span = prev_span;
+        Type::Named(enum_name)
     }
 
     /// Check a field access expression.

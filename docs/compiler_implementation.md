@@ -87,7 +87,8 @@ LLVM backend and is available for future migration of Rust codegen.
   variables/functions, loop-only break/continue, phase validity, type shape);
 - `run_program`: deterministic reference interpreter for the core language,
   phase state/memory, scalar and generic fold/unfold, superpose, arrays/tuples/
-  structs/match, builtins, and program arguments.
+  structs/enums/pattern matching (including nested struct and enum
+  struct-variant patterns), builtins, and program arguments.
 
 `Tetra run --backend interp <file.tetra>` executes through this interpreter.
 It is used for differential testing (Rust/LLVM/interpreter parity), including
@@ -121,9 +122,13 @@ loader.
 - `src/compiler/lint.rs` + `Tetra lint`: unused variables, assignment to
   immutable variables, unreachable statements after terminators.
 - Parser now supports tuple literals, tuple field access (`t.0`), struct
-  literals (`Point { x: 1, y: 2 }`), wildcard match patterns, and optional
-  trailing commas in match arms.
-- Type checker now resolves struct field access types.
+  literals (`Point { x: 1, y: 2 }`), enum struct-variant literals
+  (`Shape::Rect { w: 6, h: 7 }`), struct patterns (`Point { x, y }`), enum
+  struct-variant patterns (`Shape::Rect { w, h }`), nested patterns, wildcard
+  match patterns, and optional trailing commas in match arms.
+- Type checker now resolves struct field access types and validates named
+  fields for struct literals/patterns and enum struct-variant literals/patterns
+  (unknown, duplicate, missing, and mistyped fields are diagnostics).
 
 ### Optional LLVM backend
 
@@ -147,38 +152,44 @@ Implemented and validated against the Rust backend:
 - `if` expressions (condition, then/else branches, merged value);
 - tuples, structs (named field layout/access), fixed-size arrays, indexing,
   array assignment and `for` loops over arrays;
-- enums (unit and scalar-payload tuple variants) with `Enum::Variant`
-  construction and pattern matching;
+- enums (unit, scalar-payload tuple variants, and struct variants) with
+  `Enum::Variant` / `Enum::Variant { field: value }` construction and pattern
+  matching, including nested patterns;
+- structs may contain enum fields; struct patterns and enum struct-variant
+  patterns are lowered with named-field lookup;
 - generic functions via call-site monomorphization;
 - non-capturing closures with explicit parameter type annotations;
 - struct methods (`impl Type { fn m(self: Type, ...) }`);
-- `match` expressions with literal/wildcard/identifier/guard/enum patterns;
+- `match` expressions with literal/wildcard/identifier/guard/enum/tuple/array/
+  struct patterns, including nested combinations;
 - math/string/file I/O builtins;
 - labeled/unlabeled `superpose` sequential collapse;
 - `emit_u64`, `emit_str`, `emit_line`, `emit_stderr`, `exit`, `u64_to_f64`;
 - `args_count()`/`args_get(i)` via `main(argc, argv)` globals;
 - `now_ns()` via `SystemTime` (Rust) / `clock_gettime(CLOCK_MONOTONIC)` (LLVM).
 
-Verified parity: the 8 new examples, plus
-`examples/phasebridge_4d.tetra` (16-line protocol output), match the Rust
-backend byte-for-byte in the validation script.
+Verified parity: `tests/backend_parity.sh` runs every `tests/tetra/*.tetra`
+program across Rust, LLVM, and interpreter and compares stdout + exit code;
+`examples/phasebridge_4d.tetra` is also covered by CLI validation.
 
-Not yet lowered (returns a clear error, never silent miscompilation): structs,
-enums, impls, generics, arrays/slices, tuples, match, closures, method calls,
-`MultiVector`, HTTP builtins, complex nested match patterns, enum struct-variant
-patterns, capturing/untyped closures, and general string formatting stdlib. Phase
-state in LLVM is process-global rather than thread-local, and phase-memory slots
-are bounded (256 per phase) in this experimental backend.
+Not yet lowered (returns a clear error, never silent miscompilation): generic
+enum instantiation/monomorphization, slices, capturing/untyped closures,
+`MultiVector`, HTTP builtins, general string formatting stdlib, and parallel
+superpose. Phase state in LLVM is process-global rather than thread-local, and
+phase-memory slots are bounded (256 per phase) in this experimental backend.
 
 ## Known limitations
 
-- 9 pre-existing library tests fail in unrelated runtime/security/static
-  analysis modules (see `TETRA_DEVELOPMENT_PROGRESS.md`).
+- Generic enums are parsed and emitted by the Rust backend in simple cases, but
+  the type checker does not yet instantiate generic enum arguments and LLVM
+  does not monomorphize generic enums; generic functions are supported.
+- Match exhaustiveness/unreachable-arm diagnostics and `..` rest patterns are
+  not yet implemented.
 - Many legacy demo files under `examples/` still use grammar beyond the current
   parser (they were already non-compiling at baseline); new runnable examples
   are listed in the progress document.
 - `Tetra fmt` is whitespace normalization only.
 - The original benchmark suite reports throughput (`iter/s`); repeated-run
   statistics are provided by `benchmarks/repeated_benchmark.py` (median/mean/
-  stdev/min/max + metadata). Memory (RSS) measurement is not yet implemented;
-  no performance improvement is claimed.
+  stdev/min/max, peak child RSS, metadata, and baseline regression checks). No
+  performance improvement is claimed without before/after measurement.

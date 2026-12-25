@@ -1185,7 +1185,53 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse call expression
+    /// Parse `{ field: expr, ... }` for a struct or enum struct-variant literal.
+    fn parse_struct_literal_fields(
+        &mut self,
+    ) -> Result<Vec<(Ident, Node<Expr>)>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+            let field_name = self.parse_identifier()?;
+            self.expect(TokenKind::Colon)?;
+            let value = self.parse_expression()?;
+            fields.push((field_name, value));
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(fields)
+    }
+
+    /// Parse `{ field, field: pattern, ... }` for struct-like patterns.
+    fn parse_struct_pattern_fields(
+        &mut self,
+    ) -> Result<Vec<(Ident, Option<Node<Pattern>>)>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
+            let field_name = self.parse_identifier()?;
+            let pattern = if self.check(TokenKind::Colon) {
+                self.advance();
+                Some(self.parse_pattern()?)
+            } else {
+                None
+            };
+            fields.push((field_name, pattern));
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(fields)
+    }
+
+    /// Parse call expression and postfix operations.
     fn parse_call(&mut self) -> Result<Node<Expr>, ParseError> {
         let mut expr = self.parse_primary()?;
         
@@ -1240,28 +1286,26 @@ impl<'a> Parser<'a> {
                 expr = self.parse_function_call(expr)?;
             } else if self.check(TokenKind::LBrace) {
                 // Struct literal: `Point { x: 1, y: 2 }`
-                if let Expr::Ident(name) = expr.node.clone() {
-                    let span = expr.span.clone();
-                    self.advance(); // consume '{'
-                    let mut fields = Vec::new();
-                    while !self.check(TokenKind::RBrace) && !self.check(TokenKind::_EOF) {
-                        let field_name = self.parse_identifier()?;
-                        self.expect(TokenKind::Colon)?;
-                        let value = self.parse_expression()?;
-                        fields.push((field_name, value));
-                        if self.check(TokenKind::Comma) {
-                            self.advance();
-                        } else {
-                            break;
-                        }
+                // Enum struct-variant literal: `Shape::Rect { w: 6, h: 7 }`
+                match expr.node.clone() {
+                    Expr::Ident(name) => {
+                        let span = expr.span.clone();
+                        let fields = self.parse_struct_literal_fields()?;
+                        expr = Node::new(Expr::StructLiteral(StructLiteralExpr {
+                            name,
+                            fields,
+                        }), span);
                     }
-                    self.expect(TokenKind::RBrace)?;
-                    expr = Node::new(Expr::StructLiteral(StructLiteralExpr {
-                        name,
-                        fields,
-                    }), span);
-                } else {
-                    break;
+                    Expr::Path(path) if path.len() == 2 => {
+                        let span = expr.span.clone();
+                        let fields = self.parse_struct_literal_fields()?;
+                        expr = Node::new(Expr::EnumStructLiteral(EnumStructLiteralExpr {
+                            enum_name: path[0].clone(),
+                            variant: path[1].clone(),
+                            fields,
+                        }), span);
+                    }
+                    _ => break,
                 }
             } else if self.check(TokenKind::Arrow) {
                 // Phase transition in expression: expr ->@Phase(n)
@@ -1598,31 +1642,43 @@ impl<'a> Parser<'a> {
                 } else if self.check(TokenKind::ColonColon) {
                     self.advance();
                     let variant = self.parse_identifier()?;
-                    let fields = if self.check(TokenKind::LParen) {
-                        self.advance();
-                        let mut pats = Vec::new();
-                        if !self.check(TokenKind::RParen) {
-                            loop {
-                                pats.push(self.parse_pattern()?);
-                                if !self.check(TokenKind::Comma) {
-                                    break;
-                                }
-                                self.advance();
-                                if self.check(TokenKind::RParen) {
-                                    break;
+                    if self.check(TokenKind::LBrace) {
+                        let fields = self.parse_struct_pattern_fields()?;
+                        Pattern::EnumStructVariant {
+                            enum_name: Some(ident),
+                            variant,
+                            fields,
+                        }
+                    } else {
+                        let fields = if self.check(TokenKind::LParen) {
+                            self.advance();
+                            let mut pats = Vec::new();
+                            if !self.check(TokenKind::RParen) {
+                                loop {
+                                    pats.push(self.parse_pattern()?);
+                                    if !self.check(TokenKind::Comma) {
+                                        break;
+                                    }
+                                    self.advance();
+                                    if self.check(TokenKind::RParen) {
+                                        break;
+                                    }
                                 }
                             }
+                            self.expect(TokenKind::RParen)?;
+                            pats
+                        } else {
+                            Vec::new()
+                        };
+                        Pattern::EnumVariant {
+                            enum_name: Some(ident),
+                            variant,
+                            fields,
                         }
-                        self.expect(TokenKind::RParen)?;
-                        pats
-                    } else {
-                        Vec::new()
-                    };
-                    Pattern::EnumVariant {
-                        enum_name: Some(ident),
-                        variant,
-                        fields,
                     }
+                } else if self.check(TokenKind::LBrace) {
+                    let fields = self.parse_struct_pattern_fields()?;
+                    Pattern::Struct(ident, fields)
                 } else if self.check(TokenKind::LParen) {
                     self.advance();
                     let mut pats = Vec::new();

@@ -1,0 +1,28 @@
+// @expect-stdout: 42
+// @expect-stdout: 7
+// @expect-stdout: 0
+// @expect-stdout: 42
+// @expect-stdout: 2
+// @expect-stdout: 1
+// @expect-stdout: 6
+// @expect-exit: 0
+enum Shape { Dot, Pair(u64, u64), Rect { w: u64, h: u64 } }
+fn area(s: Shape) -> u64 {
+    return match (s) {
+        Shape::Dot => 0,
+        Shape::Pair(a, b) => a + b,
+        Shape::Rect { w, h } => w * h,
+    };
+}
+fn make(x: u64, tag: u64) -> u64 {
+    emit_u64(tag);
+    return x;
+}
+fn main_fn() {
+    emit_u64(area(Shape::Rect { w: 6, h: 7 }));
+    emit_u64(area(Shape::Rect { h: 1, w: 7 }));
+    emit_u64(area(Shape::Dot));
+    emit_u64(area(Shape::Pair(20, 22)));
+    let ordered = Shape::Rect { h: make(2, 2), w: make(3, 1) };
+    emit_u64(area(ordered));
+}

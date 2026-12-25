@@ -269,6 +269,11 @@ pub enum IrExpr {
         name: String,
         fields: Vec<(String, IrExpr)>,
     },
+    EnumStructLiteral {
+        enum_name: String,
+        variant: String,
+        fields: Vec<(String, IrExpr)>,
+    },
     Superpose {
         /// `None` label means an unlabeled branch.
         branches: Vec<(Option<PhaseId>, IrExpr)>,
@@ -319,6 +324,11 @@ pub enum IrPattern {
     Tuple(Vec<IrPattern>),
     Array(Vec<IrPattern>),
     Struct(String, Vec<(String, Option<IrPattern>)>),
+    EnumStructVariant {
+        enum_name: Option<String>,
+        variant: String,
+        fields: Vec<(String, Option<IrPattern>)>,
+    },
     EnumVariant {
         enum_name: Option<String>,
         variant: String,
@@ -716,6 +726,15 @@ fn lower_expr(expr: &ast::Expr) -> IrExpr {
                 .map(|(name, value)| (name.name.clone(), lower_expr(&value.node)))
                 .collect(),
         },
+        ast::Expr::EnumStructLiteral(s) => IrExpr::EnumStructLiteral {
+            enum_name: s.enum_name.name.clone(),
+            variant: s.variant.name.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|(name, value)| (name.name.clone(), lower_expr(&value.node)))
+                .collect(),
+        },
         ast::Expr::Call(call) => lower_call(call),
         ast::Expr::MethodCall(obj, method, args) => IrExpr::MethodCall {
             receiver: Box::new(lower_expr(&obj.node)),
@@ -844,6 +863,21 @@ fn lower_pattern(pattern: &ast::Pattern) -> IrPattern {
                 })
                 .collect(),
         ),
+        ast::Pattern::EnumStructVariant { enum_name, variant, fields } => {
+            IrPattern::EnumStructVariant {
+                enum_name: enum_name.as_ref().map(|i| i.name.clone()),
+                variant: variant.name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(n, p)| {
+                        (
+                            n.name.clone(),
+                            p.as_ref().map(|p| lower_pattern(&p.node)),
+                        )
+                    })
+                    .collect(),
+            }
+        }
         ast::Pattern::EnumVariant { enum_name, variant, fields } => {
             IrPattern::EnumVariant {
                 enum_name: enum_name.as_ref().map(|i| i.name.clone()),
@@ -1187,6 +1221,16 @@ fn format_expr(expr: &IrExpr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        IrExpr::EnumStructLiteral { enum_name, variant, fields } => format!(
+            "{}::{} {{ {} }}",
+            enum_name,
+            variant,
+            fields
+                .iter()
+                .map(|(n, e)| format!("{}: {}", n, format_expr(e)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         IrExpr::Superpose { branches } => format!(
             "superpose {{ {} }}",
             branches
@@ -1261,6 +1305,27 @@ fn format_pattern(pattern: &IrPattern) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        IrPattern::EnumStructVariant { enum_name, variant, fields } => {
+            let mut out = String::new();
+            if let Some(e) = enum_name {
+                out.push_str(e);
+                out.push_str("::");
+            }
+            out.push_str(variant);
+            out.push_str(" { ");
+            out.push_str(
+                &fields
+                    .iter()
+                    .map(|(n, p)| match p {
+                        Some(p) => format!("{}: {}", n, format_pattern(p)),
+                        None => n.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            out.push_str(" }");
+            out
+        }
         IrPattern::EnumVariant { enum_name, variant, fields } => {
             let mut out = String::new();
             if let Some(e) = enum_name {

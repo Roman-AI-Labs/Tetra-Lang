@@ -486,6 +486,8 @@ pub enum Expr {
     Closure(ClosureExpr),
     /// Struct literal: `Point { x: 1, y: 2 }`
     StructLiteral(StructLiteralExpr),
+    /// Enum struct-variant literal: `Shape::Rect { w: 6, h: 7 }`
+    EnumStructLiteral(EnumStructLiteralExpr),
 
     // ─── Calls & Methods ───
     /// Function call: `func(args)`
@@ -596,6 +598,12 @@ pub enum Pattern {
     Array(Vec<Node<Pattern>>),
     /// Struct pattern: `Point { x, y }`
     Struct(Ident, Vec<(Ident, Option<Node<Pattern>>)>),
+    /// Enum struct-variant pattern: `Shape::Rect { w, h }`
+    EnumStructVariant {
+        enum_name: Option<Ident>,
+        variant: Ident,
+        fields: Vec<(Ident, Option<Node<Pattern>>)>,
+    },
     /// Enum variant pattern: `Color::Red` or `Shape::Circle(r)`
     EnumVariant {
         enum_name: Option<Ident>,
@@ -619,6 +627,14 @@ pub struct ClosureExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructLiteralExpr {
     pub name: Ident,
+    pub fields: Vec<(Ident, Node<Expr>)>,
+}
+
+/// Enum struct-variant literal expression: `Shape::Rect { w: 6, h: 7 }`
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumStructLiteralExpr {
+    pub enum_name: Ident,
+    pub variant: Ident,
     pub fields: Vec<(Ident, Node<Expr>)>,
 }
 
