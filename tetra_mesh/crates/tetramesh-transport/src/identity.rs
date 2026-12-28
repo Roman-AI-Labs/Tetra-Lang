@@ -78,6 +78,102 @@ impl DeviceIdentity {
     pub fn fingerprint(&self) -> CertFingerprint {
         certificate_fingerprint(&self.certificate)
     }
+
+    /// Serialise this identity (certificate + private key, hex encoded) so it
+    /// can be persisted across process restarts. Keeping the same identity is
+    /// what lets a paired phone and PC reconnect over Wi-Fi without re-pairing.
+    pub fn to_persisted_json(&self) -> Result<String, IdentityError> {
+        Ok(serde_json::json!({
+            "version": 1,
+            "certificate_hex": hex_encode(&self.certificate.0),
+            "private_key_hex": hex_encode(&self.private_key.0),
+        })
+        .to_string())
+    }
+
+    /// Restore an identity previously produced by [`to_persisted_json`].
+    pub fn from_persisted_json(json: &str) -> Result<Self, IdentityError> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| IdentityError::Generation(format!("invalid identity file: {e}")))?;
+        let cert_hex = value
+            .get("certificate_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IdentityError::Generation("identity file missing certificate_hex".into()))?;
+        let key_hex = value
+            .get("private_key_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IdentityError::Generation("identity file missing private_key_hex".into()))?;
+        let certificate = Certificate(
+            hex_decode(cert_hex)
+                .ok_or_else(|| IdentityError::Generation("invalid certificate_hex".into()))?,
+        );
+        let private_key = PrivateKey(
+            hex_decode(key_hex)
+                .ok_or_else(|| IdentityError::Generation("invalid private_key_hex".into()))?,
+        );
+        Ok(Self {
+            certificate,
+            private_key,
+        })
+    }
+
+    /// Load a persisted identity from `path`, or generate and atomically save a
+    /// new one bound to `device_id` when the file does not exist yet.
+    pub fn load_or_create(path: &std::path::Path, device_id: &str) -> Result<Self, IdentityError> {
+        if let Ok(json) = std::fs::read_to_string(path) {
+            if let Ok(identity) = Self::from_persisted_json(&json) {
+                return Ok(identity);
+            }
+        }
+        let identity = Self::generate(device_id)?;
+        identity.save(path)?;
+        Ok(identity)
+    }
+
+    /// Persist this identity to `path` using a temp file + rename so a crash
+    /// cannot leave a half-written key.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), IdentityError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| IdentityError::Generation(format!("create identity dir: {e}")))?;
+        }
+        let json = self.to_persisted_json()?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)
+            .map_err(|e| IdentityError::Generation(format!("write identity temp: {e}")))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| IdentityError::Generation(format!("replace identity file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
 }
 
 /// A SHA-256 fingerprint of a DER-encoded certificate.
@@ -225,5 +321,20 @@ mod tests {
         let mut store = TrustStore::new();
         store.pin(pinned.certificate.clone());
         assert!(!store.is_trusted(&attacker.certificate));
+    }
+
+    #[test]
+    fn persisted_identity_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("tetramesh-id-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.json");
+        let first = DeviceIdentity::load_or_create(&path, "device-persist").unwrap();
+        let second = DeviceIdentity::load_or_create(&path, "device-persist").unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.certificate.0, second.certificate.0);
+        let json = first.to_persisted_json().unwrap();
+        let restored = DeviceIdentity::from_persisted_json(&json).unwrap();
+        assert_eq!(first.fingerprint(), restored.fingerprint());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

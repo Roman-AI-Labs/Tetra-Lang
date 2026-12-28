@@ -126,6 +126,13 @@ struct DesktopInner {
     sharing_enabled: bool,
     warmup_summary: Option<String>,
     warmup_ratio: Option<f64>,
+    last_boost_summary: Option<String>,
+    last_boost_at: Option<String>,
+    last_phone_boost_ok: Option<bool>,
+    last_phone_boost_ms: Option<f64>,
+    /// Adaptive remote row share for combined execution, learned from measured
+    /// local vs remote per-row execution times (0.5 = equal split initially).
+    combined_remote_share: f64,
     benchmark: BenchmarkReport,
     state_path: Option<PathBuf>,
 }
@@ -228,8 +235,19 @@ impl DesktopApp {
             1024,
             QueuePolicy::Priority,
         );
-        let identity = DeviceIdentity::generate(&local_device.0)
-            .map_err(|e| DashboardError::Runtime(format!("identity generation: {e}")))?;
+        // Persist the desktop identity beside the pairing state so paired
+        // phones recognise the same PC across launcher restarts (Wi-Fi reconnect).
+        let identity = if let Some(state_path) = &state_path {
+            let identity_path = state_path
+                .parent()
+                .map(|dir| dir.join("identity.json"))
+                .unwrap_or_else(|| PathBuf::from("identity.json"));
+            DeviceIdentity::load_or_create(&identity_path, &local_device.0)
+                .map_err(|e| DashboardError::Runtime(format!("identity load/create: {e}")))?
+        } else {
+            DeviceIdentity::generate(&local_device.0)
+                .map_err(|e| DashboardError::Runtime(format!("identity generation: {e}")))?
+        };
 
         let mut inner = DesktopInner {
                 initialized: true,
@@ -269,6 +287,11 @@ impl DesktopApp {
                 sharing_enabled: true,
                 warmup_summary: None,
                 warmup_ratio: None,
+                last_boost_summary: None,
+                last_boost_at: None,
+                last_phone_boost_ok: None,
+                last_phone_boost_ms: None,
+                combined_remote_share: 0.5,
                 benchmark: BenchmarkReport::default(),
                 state_path,
         };
@@ -1045,8 +1068,9 @@ impl DesktopApp {
                 "combined matrix_mul requires at least 2 rows".into(),
             ));
         }
-        let local_rows = rows / 2;
-        let remote_rows = rows - local_rows;
+        let remote_share = { self.inner.lock().await.combined_remote_share };
+        let remote_rows = (((rows as f64) * remote_share).round() as u32).clamp(1, rows - 1);
+        let local_rows = rows - remote_rows;
         let (local_input, remote_input) = split_matrix_mul_input(input, local_rows)
             .map_err(DashboardError::InvalidInput)?;
         let remote_input_len = remote_input.len();
@@ -1192,7 +1216,8 @@ impl DesktopApp {
 
         let local_op = operation.clone();
         let local_task = tokio::task::spawn_blocking(move || {
-            let executor = WorkloadExecutor::with_mvp_operations();
+            // Match the normal local benchmark executor (auto TetraKernel).
+            let executor = WorkloadExecutor::with_auto_tetrakernel();
             let started = Instant::now();
             let result = executor.execute(&local_op, &local_input);
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1321,6 +1346,15 @@ impl DesktopApp {
                 outcome.execution_time_ms,
                 throughput_bytes_s,
             );
+            // Learn the faster side's share from measured per-row execution
+            // times so the next combined run balances both halves (bounded to
+            // avoid starving either device).
+            let local_per_row = local_exec_ms.max(0.1) / (local_rows.max(1) as f64);
+            let remote_per_row =
+                (outcome.execution_time_ms.max(1) as f64) / (remote_rows.max(1) as f64);
+            let target = (local_per_row / (local_per_row + remote_per_row)).clamp(0.15, 0.85);
+            inner.combined_remote_share = (inner.combined_remote_share * 0.4 + target * 0.6)
+                .clamp(0.15, 0.85);
         }
         Ok(CombinedOutcome {
             worker_id,
@@ -2044,9 +2078,20 @@ impl DesktopApp {
             (inner.session_id.clone(), inner.local_device.clone(), workers)
         };
         if workers.is_empty() {
+            let summary = format!(
+                "Desktop: {desktop_summary}{} · No phone connected",
+                ollama_summary.unwrap_or_default()
+            );
+            {
+                let mut inner = self.inner.lock().await;
+                inner.last_boost_summary = Some(summary.clone());
+                inner.last_boost_at = Some(Utc::now().to_rfc3339());
+                inner.last_phone_boost_ok = None;
+                inner.last_phone_boost_ms = None;
+            }
             return serde_json::json!({
                 "status": "desktop_only",
-                "summary": format!("Desktop: {desktop_summary}{} · No phone connected", ollama_summary.unwrap_or_default()),
+                "summary": summary,
                 "desktop": desktop,
                 "ollama": ollama,
                 "workers": []
@@ -2056,6 +2101,7 @@ impl DesktopApp {
         let expected = tetramesh_runtime::blake3_hash(&input);
         let mut worker_results = Vec::new();
         let mut ok_count = 0usize;
+        let mut phone_boost_ms: Option<f64> = None;
         for (worker_id, remote) in &workers {
             let job = Job {
                 job_id: JobId(uuid::Uuid::new_v4()),
@@ -2098,6 +2144,9 @@ impl DesktopApp {
                     let output_ok = outcome.data == expected.to_vec();
                     if checksum_ok && output_ok {
                         ok_count += 1;
+                        if phone_boost_ms.is_none() {
+                            phone_boost_ms = Some(outcome.distributed_wall_ms);
+                        }
                         (true, format!("warmed in {:.1} ms", outcome.distributed_wall_ms))
                     } else {
                         (false, "worker result verification failed".to_string())
@@ -2124,9 +2173,20 @@ impl DesktopApp {
         } else {
             format!("Phone: {ok_count}/{} worker(s) warmed (see Advanced diagnostics)", workers.len())
         };
+        let summary = format!(
+            "Desktop: {desktop_summary}{} · {phone_summary}",
+            ollama_summary.unwrap_or_default()
+        );
+        {
+            let mut inner = self.inner.lock().await;
+            inner.last_boost_summary = Some(summary.clone());
+            inner.last_boost_at = Some(Utc::now().to_rfc3339());
+            inner.last_phone_boost_ok = Some(ok_count == workers.len());
+            inner.last_phone_boost_ms = phone_boost_ms;
+        }
         serde_json::json!({
             "status": status,
-            "summary": format!("Desktop: {desktop_summary}{} · {phone_summary}", ollama_summary.unwrap_or_default()),
+            "summary": summary,
             "desktop": desktop,
             "ollama": ollama,
             "workers": worker_results
@@ -2271,6 +2331,10 @@ impl DesktopApp {
             warmup_summary: inner.warmup_summary.clone(),
             warmup_ratio: inner.warmup_ratio,
             online_workers: connected,
+            last_boost_summary: inner.last_boost_summary.clone(),
+            last_boost_at: inner.last_boost_at.clone(),
+            last_phone_boost_ok: inner.last_phone_boost_ok,
+            last_phone_boost_ms: inner.last_phone_boost_ms,
         };
 
         DashboardState {
@@ -3132,7 +3196,7 @@ fn build_simple_phone(inner: &DesktopInner) -> Option<SimplePhoneLink> {
         device_id_short: short_id(&p.device_id.0),
         device_name: p.device_name.clone(),
         transport: p.last_transport.clone(),
-        status: "Waiting for USB".to_string(),
+        status: "Waiting for phone (Wi-Fi or USB)".to_string(),
         trusted: true,
         rtt_ms: None,
     })

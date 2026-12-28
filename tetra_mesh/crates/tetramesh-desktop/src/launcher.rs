@@ -18,12 +18,18 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use tetramesh::{start_worker_server, AndroidConfig, AndroidWorkerApp, WorkerServer};
+use tetramesh_transport::PairingPayload;
 
 use tetramesh_desktop::tauri_commands::{
     boost_both_impl, connect_worker_impl, get_dashboard_state_impl, get_pairing_bundle_impl,
@@ -32,8 +38,130 @@ use tetramesh_desktop::tauri_commands::{
 };
 
 const DEFAULT_PORT: u16 = 38421;
+const LAN_HTTP_PORT: u16 = 15557;
+const LAN_WORKER_PORT: u16 = 15558;
+const LAN_DISCOVERY_PORT: u16 = 15560;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+struct LanPeer {
+    worker_app: Arc<AndroidWorkerApp>,
+    worker_port: u16,
+    worker_addr: SocketAddr,
+    http_port: u16,
+    lan_ip: Option<IpAddr>,
+    /// Every global IPv4 address on this PC (LAN + Tailscale/VPN), advertised
+    /// so a phone that cannot reach one interface can try another.
+    alt_ips: Vec<IpAddr>,
+    pairing_window_until: AtomicU64,
+}
+
+impl LanPeer {
+    fn arm_pairing(&self, seconds: u64) {
+        let until = now_unix() + seconds;
+        self.pairing_window_until.store(until, Ordering::SeqCst);
+    }
+
+    fn pairing_armed(&self) -> bool {
+        self.pairing_window_until.load(Ordering::SeqCst) > now_unix()
+    }
+
+    fn pairing_armed_secs(&self) -> u64 {
+        self.pairing_window_until
+            .load(Ordering::SeqCst)
+            .saturating_sub(now_unix())
+    }
+
+    async fn public_payload(&self) -> Result<serde_json::Value, String> {
+        self.public_payload_for(self.lan_ip).await
+    }
+
+    /// Build the pairing payload advertising the local address the client
+    /// actually reached us on (LAN or Tailscale), so the phone connects back to
+    /// the reachable interface on multi-homed PCs.
+    async fn public_payload_for(&self, advertised_ip: Option<IpAddr>) -> Result<serde_json::Value, String> {
+        let ip = advertised_ip.unwrap_or(self.worker_addr.ip());
+        let worker_addr = SocketAddr::new(ip, self.worker_port);
+        let payload = self
+            .worker_app
+            .pairing_payload(Some(worker_addr))
+            .await;
+        let key = payload.to_pairing_key().map_err(|e| e.to_string())?;
+        let qr = payload.to_qr_string().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "status": "ok",
+            "service": "tetramesh",
+            "device_id": payload.device_id.0,
+            "device_name": payload.device_name,
+            "fingerprint": payload.fingerprint,
+            "key": key,
+            "qr": qr,
+            "worker_address": worker_addr.to_string(),
+            "worker_port": self.worker_port,
+            "http_port": self.http_port,
+            "lan_ip": ip.to_string(),
+            "alt_ips": self.alt_ips.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "pairing_armed": self.pairing_armed(),
+            "pairing_armed_seconds": self.pairing_armed_secs(),
+        }))
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn detect_lan_ip() -> Option<IpAddr> {
+    // Connecting a UDP socket sends no packets; it only asks the kernel which
+    // local interface would route toward the LAN/default route.
+    for target in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    let ip = local.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_all_ipv4() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if let Ok(output) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                while let Some(part) = parts.next() {
+                    if part == "inet" {
+                        if let Some(cidr) = parts.next() {
+                            if let Ok(ip) = cidr.split('/').next().unwrap_or("").parse::<IpAddr>() {
+                                if !ip.is_loopback() && !out.contains(&ip) {
+                                    out.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(lan) = detect_lan_ip() {
+        if !out.contains(&lan) {
+            out.insert(0, lan);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 struct Cli {
@@ -381,6 +509,7 @@ async fn handle_client(
     state: DesktopState,
     token: String,
     peer_token: String,
+    lan_peer: Option<Arc<LanPeer>>,
 ) -> Result<(), String> {
     let req = match read_request(&mut stream).await {
         Ok(req) => req,
@@ -420,6 +549,22 @@ async fn handle_client(
                         "control_token".to_string(),
                         serde_json::Value::String(peer_token.clone()),
                     );
+                    // Advertise the PC helper's reachable LAN/VPN addresses so
+                    // the phone can reuse them for Wi-Fi boost after USB pairing.
+                    if let Some(lan) = &lan_peer {
+                        obj.insert(
+                            "peer_ips".to_string(),
+                            serde_json::json!(lan
+                                .alt_ips
+                                .iter()
+                                .map(|ip| ip.to_string())
+                                .collect::<Vec<_>>()),
+                        );
+                        obj.insert(
+                            "peer_http_port".to_string(),
+                            serde_json::json!(lan.http_port),
+                        );
+                    }
                 }
                 json_response(&mut stream, 200, bundle).await
             }
@@ -472,6 +617,37 @@ async fn handle_client(
         }
         ("GET", "/api/health") => {
             json_response(&mut stream, 200, serde_json::json!({ "ok": true })).await;
+        }
+        ("GET", "/api/peer_worker") => {
+            if let Some(lan) = &lan_peer {
+                match lan.public_payload().await {
+                    Ok(mut value) => {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert(
+                                "worker_listening".to_string(),
+                                serde_json::Value::Bool(true),
+                            );
+                        }
+                        json_response(&mut stream, 200, value).await;
+                    }
+                    Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+                }
+            } else {
+                json_response(&mut stream, 503, json_error("peer worker unavailable")).await;
+            }
+        }
+        ("POST", "/api/arm_pairing") => {
+            if let Some(lan) = &lan_peer {
+                lan.arm_pairing(300);
+                json_response(
+                    &mut stream,
+                    200,
+                    serde_json::json!({ "armed": true, "seconds": lan.pairing_armed_secs() }),
+                )
+                .await;
+            } else {
+                json_response(&mut stream, 503, json_error("peer worker unavailable")).await;
+            }
         }
         ("GET", "/api/state") => match get_dashboard_state_impl(&state).await {
             Ok(json) => {
@@ -639,6 +815,9 @@ async fn handle_client(
                     return Ok(());
                 }
             };
+            if let Some(lan) = &lan_peer {
+                let _ = lan.worker_app.pair_peer_qr(&qr).await;
+            }
             let caps_result = if address.is_empty() {
                 app.pair_and_connect_worker(&qr).await
             } else {
@@ -962,6 +1141,199 @@ async fn handle_client(
     Ok(())
 }
 
+/// LAN-facing HTTP server used only for Wi-Fi pairing. The dashboard UI stays
+/// loopback-only; this listener exposes the public pairing payload and accepts
+/// a phone pairing key while the pairing window is open (or for a device id
+/// that is already trusted).
+async fn handle_lan_client(
+    mut stream: TcpStream,
+    peer: Arc<LanPeer>,
+    state: DesktopState,
+) -> Result<(), String> {
+    let local_ip = stream.local_addr().ok().map(|a| a.ip());
+    let req = match read_request(&mut stream).await {
+        Ok(req) => req,
+        Err(e) => {
+            write_response(&mut stream, 400, "text/plain; charset=utf-8", e.as_bytes()).await;
+            return Ok(());
+        }
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/health") => {
+            json_response(
+                &mut stream,
+                200,
+                serde_json::json!({ "ok": true, "service": "tetramesh", "role": "peer-helper" }),
+            )
+            .await;
+        }
+        ("GET", "/api/pairing_public") => match peer.public_payload_for(local_ip).await {
+            Ok(value) => json_response(&mut stream, 200, value).await,
+            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+        },
+        ("POST", "/api/pair_phone") => {
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid JSON: {e}"))).await;
+                    return Ok(());
+                }
+            };
+            let key = value
+                .get("key")
+                .or_else(|| value.get("qr"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                json_response(&mut stream, 400, json_error("missing phone pairing key")).await;
+                return Ok(());
+            }
+            let payload = match PairingPayload::from_qr_string(&key) {
+                Ok(p) => p,
+                Err(e) => {
+                    json_response(&mut stream, 400, json_error(format!("invalid pairing key: {e}")))
+                        .await;
+                    return Ok(());
+                }
+            };
+            let phone_id = payload.device_id.clone();
+            let Ok(app) = state.app().await else {
+                json_response(&mut stream, 500, json_error("desktop backend unavailable")).await;
+                return Ok(());
+            };
+            let known = app
+                .trusted_paired_device_ids()
+                .await
+                .iter()
+                .any(|id| id == &phone_id);
+            if !known && !peer.pairing_armed() {
+                json_response(
+                    &mut stream,
+                    403,
+                    json_error("pairing window is closed; press Pair Phone on the PC helper"),
+                )
+                .await;
+                return Ok(());
+            }
+            if let Err(e) = app.pair_device(&key).await {
+                json_response(&mut stream, 400, json_error(format!("pairing failed: {e}"))).await;
+                return Ok(());
+            }
+            if let Err(e) = peer.worker_app.pair_peer_qr(&key).await {
+                json_response(
+                    &mut stream,
+                    400,
+                    json_error(format!("worker trust update failed: {e}")),
+                )
+                .await;
+                return Ok(());
+            }
+            let mut connected = app.is_worker_connected(&phone_id).await;
+            let mut connect_error: Option<String> = None;
+            if !connected {
+                if let Ok(Some(addr)) = payload.socket_addr() {
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        app.connect_remote_worker(addr, &phone_id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => connected = true,
+                        Ok(Err(e)) => connect_error = Some(e.to_string()),
+                        Err(_) => connect_error = Some("connect timed out".to_string()),
+                    }
+                }
+            }
+            json_response(
+                &mut stream,
+                200,
+                serde_json::json!({
+                    "status": "paired",
+                    "device_id": payload.device_id.0,
+                    "device_name": payload.device_name,
+                    "connected": connected,
+                    "error": connect_error,
+                    "worker_address": peer.worker_addr.to_string(),
+                }),
+            )
+            .await;
+        }
+        _ => {
+            json_response(&mut stream, 404, json_error("not found")).await;
+        }
+    }
+    Ok(())
+}
+
+async fn run_lan_http(peer: Arc<LanPeer>, state: DesktopState) {
+    loop {
+        match TcpListener::bind(("0.0.0.0", peer.http_port)).await {
+            Ok(listener) => {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let peer = peer.clone();
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_lan_client(stream, peer, state).await;
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "Wi-Fi pairing listener unavailable on 0.0.0.0:{} ({e}); retrying",
+                    peer.http_port
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+async fn run_discovery(peer: Arc<LanPeer>) {
+    let bind = SocketAddr::from(([0, 0, 0, 0], LAN_DISCOVERY_PORT));
+    loop {
+        match tokio::net::UdpSocket::bind(bind).await {
+            Ok(sock) => {
+                let mut buf = [0u8; 256];
+                loop {
+                    match sock.recv_from(&mut buf).await {
+                        Ok((n, from)) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            if !text.trim().starts_with("TETRAMESH_DISCOVER") {
+                                continue;
+                            }
+                            let payload = peer.worker_app.pairing_payload(Some(peer.worker_addr)).await;
+                            let reply = serde_json::json!({
+                                "service": "tetramesh",
+                                "role": "pc-helper",
+                                "device_id": payload.device_id.0,
+                                "device_name": payload.device_name,
+                                "http_port": peer.http_port,
+                                "worker_port": peer.worker_port,
+                                "lan_ip": peer.lan_ip.map(|ip| ip.to_string()),
+                                "ips": peer.alt_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                            });
+                            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                            let _ = sock.send_to(&bytes, from).await;
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Wi-Fi discovery listener unavailable on UDP {LAN_DISCOVERY_PORT} ({e}); retrying");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = parse_args();
@@ -976,10 +1348,16 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| "TetraMesh Desktop".to_string());
     let state = DesktopState::new();
+    let state_path = PathBuf::from(default_state_path());
+    let state_dir = state_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&state_dir);
     let config = TetraMeshConfig {
         device_id: device_id.clone(),
         device_name: Some(device_name.clone()),
-        state_path: Some(default_state_path()),
+        state_path: Some(state_path.to_string_lossy().to_string()),
     };
     let config_json = match serde_json::to_string(&config) {
         Ok(v) => v,
@@ -992,6 +1370,56 @@ async fn main() {
         eprintln!("failed to initialize TetraMesh backend: {e}");
         std::process::exit(1);
     }
+
+    // PC-side TMP worker: same persistent identity + state directory as the
+    // desktop coordinator, so one PC pairing key trusts both directions.
+    let worker_app = AndroidWorkerApp::new();
+    let worker_config = AndroidConfig {
+        device_id: device_id.clone(),
+        device_name: Some(device_name.clone()),
+        shizuku_advanced_consent: false,
+        api_level: 0,
+        state_dir: Some(state_dir.to_string_lossy().to_string()),
+        platform: Some("linux".to_string()),
+        platform_version: Some(format!(
+            "{} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+    };
+    if let Err(e) = worker_app.initialize(worker_config).await {
+        eprintln!("failed to initialize PC peer worker: {e}");
+        std::process::exit(1);
+    }
+    let worker_addr_bind = SocketAddr::from(([0, 0, 0, 0], LAN_WORKER_PORT));
+    let _worker_server: WorkerServer = match start_worker_server(worker_app.clone(), worker_addr_bind).await {
+        Ok(server) => server,
+        Err(first_err) => match start_worker_server(
+            worker_app.clone(),
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("failed to start PC peer worker ({first_err}; fallback: {e})");
+                std::process::exit(1);
+            }
+        },
+    };
+    let worker_port = _worker_server.local_addr().port();
+    let all_ips = detect_all_ipv4();
+    let lan_ip = detect_lan_ip().or_else(|| all_ips.first().copied());
+    let advertised_ip = lan_ip.unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let peer = Arc::new(LanPeer {
+        worker_app: worker_app.clone(),
+        worker_port,
+        worker_addr: SocketAddr::new(advertised_ip, worker_port),
+        http_port: LAN_HTTP_PORT,
+        lan_ip,
+        alt_ips: all_ips,
+        pairing_window_until: AtomicU64::new(now_unix() + 300),
+    });
 
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
     let listener = match TcpListener::bind(bind_addr).await {
@@ -1025,7 +1453,11 @@ async fn main() {
     println!("TetraMesh × TetraKernel — PhaseLink Dashboard");
     println!("  device: {device_name} ({device_id})");
     println!("  local dashboard: {url}");
-    println!("  security: loopback-only, per-launch token required");
+    println!("  security: dashboard loopback-only, per-launch token required");
+    println!(
+        "  Wi-Fi sharing: PC worker {} · pairing HTTP :{} · discovery UDP :{} (pairing open 5 min)",
+        peer.worker_addr, peer.http_port, LAN_DISCOVERY_PORT
+    );
     if let Some(kernel) = tetramesh_runtime::TetraKernel::load_optional() {
         println!(
             "  TetraKernel: {} ({})",
@@ -1044,18 +1476,30 @@ async fn main() {
         open_browser(&url);
     }
 
-    // Automatic USB pairing/connection + trusted-peer reconnect: when an
-    // authorized ADB device is attached, bridge both loopback pairing
-    // endpoints and connect the worker without manual steps. Trusted peers
-    // with known endpoints are retried while sharing is enabled.
+    // Wi-Fi pairing + discovery listeners (LAN-facing, pairing-gated).
+    {
+        let lan_peer = peer.clone();
+        let lan_state = state.clone();
+        tokio::spawn(async move { run_lan_http(lan_peer, lan_state).await });
+    }
+    {
+        let discovery_peer = peer.clone();
+        tokio::spawn(async move { run_discovery(discovery_peer).await });
+    }
+
+    // Automatic USB pairing/connection + trusted-peer reconnect + periodic
+    // two-way boost: when an authorized ADB device is attached, bridge both
+    // loopback pairing endpoints and connect the worker without manual steps.
+    // Trusted peers with known endpoints are retried while sharing is enabled.
     let auto_state = state.clone();
+    let auto_peer = peer.clone();
     let launcher_port = addr.port();
     tokio::spawn(async move {
         let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             tick += 1;
-            let _ = usb_auto_tick(&auto_state, launcher_port).await;
+            let _ = usb_auto_tick(&auto_state, launcher_port, Some(auto_peer.worker_app.clone())).await;
             if let Ok(app) = auto_state.app().await {
                 if tick.is_multiple_of(5) {
                     let _ = app.reconnect_trusted_peers().await;
@@ -1064,6 +1508,13 @@ async fn main() {
                 // (skipped automatically while sharing is paused or a worker
                 // channel is busy with a job).
                 let _ = app.poll_remote_telemetry().await;
+                // Automatic PC -> phone boost every 30s while sharing is on.
+                if tick.is_multiple_of(15)
+                    && app.is_sharing_enabled().await
+                    && app.dashboard_state().await.session.workers_connected > 0
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(20), app.boost_both()).await;
+                }
             }
         }
     });
@@ -1074,8 +1525,9 @@ async fn main() {
                 let state = state.clone();
                 let token = token.clone();
                 let peer_token = peer_token.clone();
+                let lan_peer = Some(peer.clone());
                 tokio::spawn(async move {
-                    let _ = handle_client(stream, state, token, peer_token).await;
+                    let _ = handle_client(stream, state, token, peer_token, lan_peer).await;
                 });
             }
             Err(e) => {
@@ -1123,7 +1575,11 @@ fn http_get_loopback(port: u16, path: &str, timeout_ms: u64) -> Option<String> {
     Some(body.to_string())
 }
 
-async fn usb_auto_tick(state: &DesktopState, launcher_port: u16) {
+async fn usb_auto_tick(
+    state: &DesktopState,
+    launcher_port: u16,
+    peer_worker: Option<Arc<AndroidWorkerApp>>,
+) {
     let devices = tokio::task::spawn_blocking(adb_devices)
         .await
         .unwrap_or_default();
@@ -1194,6 +1650,9 @@ async fn usb_auto_tick(state: &DesktopState, launcher_port: u16) {
             continue;
         }
         let _ = app.pair_device(qr).await;
+        if let Some(worker) = &peer_worker {
+            let _ = worker.pair_peer_qr(qr).await;
+        }
         let worker_id = tetramesh_core::DeviceId(device_id.to_string());
         if !app.is_worker_connected(&worker_id).await {
             // USB ADB-forward path: marks the transport as USB and re-asserts

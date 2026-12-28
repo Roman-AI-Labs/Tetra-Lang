@@ -210,7 +210,7 @@
     <div class="brand-mark">T</div>
     <div>
       <h1>TetraMesh <span class="muted">×</span> TetraKernel</h1>
-      <small>Simple Mode — Auto-Boost &amp; Share compute fabric</small>
+      <small>Simple Mode — Wi-Fi + USB resource sharing</small>
     </div>
   </div>
   <div class="pills" id="headerPills">
@@ -225,7 +225,7 @@
       <div class="simple-hero-row">
         <div>
           <h2>Auto-Boost &amp; Share</h2>
-          <p class="muted" style="margin:0">Automatically warms this computer and shares compute with trusted phones.</p>
+          <p class="muted" style="margin:0">Automatically warms this PC and shares compute both ways with your phone over Wi-Fi or USB.</p>
         </div>
         <label class="toggle" title="Auto-Boost &amp; Share">
           <input type="checkbox" id="autoShareToggle" checked>
@@ -245,12 +245,14 @@
         <div class="headline" style="margin-bottom:6px">
           <div class="big" id="phoneLinkName">No phone connected</div>
         </div>
-        <div class="muted" id="phoneLinkMeta">Plug in USB or pair a phone in Advanced / Diagnostics.</div>
+        <div class="muted" id="phoneLinkMeta">Open TetraMesh on your phone — Wi-Fi auto-discovers this PC; USB pairs automatically.</div>
         <div class="row" style="margin-top:12px">
           <span class="pill" id="phoneTrustedPill">Not connected</span>
           <button type="button" id="boostBothBtn">Boost Both</button>
+          <button type="button" class="secondary small" id="pairPhoneBtn">Pair Phone (5 min)</button>
           <span class="muted" id="boostBothResult">Ready</span>
         </div>
+        <div class="muted" id="lastBoostLine" style="margin-top:8px">PC → Phone: waiting for first shared job</div>
       </section>
 
       <section class="panel span-6 simple-resources">
@@ -643,10 +645,22 @@
       trustedPill.className = "pill " + (phone.trusted ? "ok" : "warn");
     } else {
       $("phoneLinkName").textContent = "No phone connected";
-      $("phoneLinkMeta").textContent = "Plug in USB or pair a phone in Advanced / Diagnostics.";
+      $("phoneLinkMeta").textContent = "Open TetraMesh on your phone — Wi-Fi auto-discovers this PC; USB pairs automatically.";
       const trustedPill = $("phoneTrustedPill");
       trustedPill.textContent = "Not connected";
       trustedPill.className = "pill";
+    }
+    const lastBoost = $("lastBoostLine");
+    if (lastBoost) {
+      if (simple.last_boost_summary) {
+        const ok = simple.last_phone_boost_ok;
+        const mark = ok === true ? "✓" : (ok === false ? "✗" : "•");
+        lastBoost.textContent = `${mark} ${simple.last_boost_summary}`;
+      } else if (simple.phone && simple.phone.status) {
+        lastBoost.textContent = `PC → Phone: ${simple.phone.status}`;
+      } else {
+        lastBoost.textContent = "PC → Phone: waiting for first shared job";
+      }
     }
     const cores = simple.total_cores;
     const mem = simple.total_memory_bytes;
@@ -941,6 +955,14 @@
   $("pauseShareBtn").addEventListener("click", async () => {
     const paused = $("simpleStatusPill").textContent.trim() === "Paused";
     await setSharing(paused);
+  });
+  $("pairPhoneBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/arm_pairing", { method: "POST", body: "{}" });
+      toast("Wi-Fi pairing open for " + (res.seconds || 300) + " seconds");
+    } catch (e) {
+      toast("Could not open pairing window: " + e.message, true);
+    }
   });
   $("boostBothBtn").addEventListener("click", async () => {
     const out = $("boostBothResult");

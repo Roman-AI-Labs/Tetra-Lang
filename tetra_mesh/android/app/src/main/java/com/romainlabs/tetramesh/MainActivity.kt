@@ -11,34 +11,26 @@ import com.romainlabs.tetramesh.ui.dashboard.DashboardScreen
 import com.romainlabs.tetramesh.ui.theme.TetraMeshTheme
 
 /**
- * Single Simple Mode activity hosting the TetraMesh dashboard.
- *
- * On launch it requests the permissions needed for notifications, QR scanning,
- * and Bluetooth transport discovery, then starts [TetraMeshWorkerService] so
- * the native worker stays alive (Section 21.4).
+ * Single Simple Mode activity: Boost over Wi-Fi, Boost over USB, and shared
+ * phone + PC resources. No Bluetooth, no camera, no QR scanner.
  */
 class MainActivity : AppCompatActivity() {
 
     private val permissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            // Permissions are requested for QR scanning, notifications, and
-            // Bluetooth transport discovery; the foreground worker still starts
-            // regardless of the outcome.
+            // Notifications are optional; the foreground worker starts regardless.
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val permissions = mutableListOf(Manifest.permission.CAMERA)
+        val permissions = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
-            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
-            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        if (permissions.isNotEmpty()) {
+            permissionsLauncher.launch(permissions.toTypedArray())
         }
-        permissionsLauncher.launch(permissions.toTypedArray())
         startWorkerService()
 
         setContent {

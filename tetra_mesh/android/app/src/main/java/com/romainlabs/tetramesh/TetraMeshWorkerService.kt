@@ -110,6 +110,9 @@ class TetraMeshWorkerService : LifecycleService() {
             deviceName = deviceName,
             shizukuAdvancedConsent = permissionBridge.advancedConsent,
             apiLevel = Build.VERSION.SDK_INT,
+            stateDir = filesDir.absolutePath,
+            platform = "android",
+            platformVersion = "Android API ${Build.VERSION.SDK_INT}",
         )
         when (withContext(Dispatchers.IO) { TetraMeshBridge.initialize(config) }) {
             is Promise.Resolved -> Unit
@@ -118,14 +121,17 @@ class TetraMeshWorkerService : LifecycleService() {
                 // surface the error rather than the service crashing.
             }
         }
-        // Auto-start the TLS/TMP listener and generate the pairing payload so
-        // USB/Wi-Fi/Bluetooth pairing is ready as soon as the app launches.
+        // Auto-start the TLS/TMP worker listener and generate the pairing
+        // payload so Wi-Fi and USB boosting are ready as soon as the app opens.
         withContext(Dispatchers.IO) {
+            PeerBoostManager.loadPrefs(applicationContext)
             PairingManager.startAutoListener(applicationContext)
             PairingHttpServer.start()
             UsbAutoConnector.start(applicationContext)
             WorkerRuntime.connectedPeerAlias = PairingManager.loadPeerAlias(applicationContext)
+            PeerBoostManager.refreshLocalResources(applicationContext)
             BoostManager.autoTick(applicationContext)
+            PeerBoostManager.autoTick(applicationContext)
             LaptopBoostManager.autoTick(applicationContext)
         }
     }
@@ -136,6 +142,8 @@ class TetraMeshWorkerService : LifecycleService() {
             withContext(Dispatchers.IO) {
                 resources.updateNativeGuards()
                 BoostManager.autoTick(applicationContext)
+                PeerBoostManager.autoTick(applicationContext)
+                LaptopBoostManager.autoTick(applicationContext)
             }
             updateNotification()
             delay(GUARD_INTERVAL_MS)
@@ -157,10 +165,13 @@ class TetraMeshWorkerService : LifecycleService() {
 
     private fun updateNotification() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val endpoint = WorkerRuntime.listenerAddress?.let { "${WorkerRuntime.localIp ?: "?"}:${WorkerRuntime.port}" } ?: "starting…"
-        val peer = WorkerRuntime.connectedPeerAlias ?: WorkerRuntime.connectedPeerName
-        val prefix = if (peer != null) "Connected to $peer · " else ""
-        manager.notify(NOTIFICATION_ID, buildNotification("${prefix}Listening $endpoint · TetraKernel boost active"))
+        val pc = WorkerRuntime.pcDeviceName
+        val text = when {
+            WorkerRuntime.wifiBoostEnabled && pc != null -> "Wi-Fi sharing with $pc · ${WorkerRuntime.wifiStatus}"
+            WorkerRuntime.usbBoostEnabled && WorkerRuntime.usbConnected -> "USB sharing · ${WorkerRuntime.usbStatus}"
+            else -> "Ready · ${WorkerRuntime.wifiStatus}"
+        }
+        manager.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     private fun buildNotification(text: String): Notification {
@@ -199,7 +210,6 @@ class TetraMeshWorkerService : LifecycleService() {
             unregisterReceiver(usbReceiver)
         } catch (_: Throwable) {
         }
-        BluetoothSetupManager.stop()
         PairingHttpServer.stop()
         UsbAutoConnector.stop()
         lifecycleScope.launch(Dispatchers.IO) {

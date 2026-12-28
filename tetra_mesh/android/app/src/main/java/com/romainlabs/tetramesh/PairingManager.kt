@@ -14,18 +14,28 @@ object PairingManager {
 
     fun localIpAddress(): String {
         try {
+            val preferred = mutableListOf<String>()
             val candidates = mutableListOf<String>()
             for (nif in Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name.lowercase()
+                // wlan0 is the normal Wi-Fi station interface; avoid soft-AP /
+                // p2p interfaces when a station address is available.
+                val isStation = name == "wlan0" || name.startsWith("wlan")
                 for (addr in Collections.list(nif.inetAddresses)) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val host = addr.hostAddress ?: continue
-                        if (!host.startsWith("169.254.")) candidates.add(host)
+                        if (!host.startsWith("169.254.")) {
+                            candidates.add(host)
+                            if (isStation) preferred.add(host)
+                        }
                     }
                 }
             }
+            (preferred + candidates).firstOrNull { it.startsWith("192.168.") }?.let { return it }
+            preferred.firstOrNull()?.let { return it }
             candidates.firstOrNull {
-                it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.")
+                it.startsWith("10.") || it.startsWith("172.")
             }?.let { return it }
             candidates.firstOrNull()?.let { return it }
         } catch (_: Throwable) {
@@ -118,13 +128,5 @@ object PairingManager {
 
     fun stopListener() {
         TetraMeshBridge.stopListener()
-    }
-
-    /** Accept USB prompt: ensure listener is live and set up Wi-Fi/Bluetooth advertising. */
-    fun acceptWifiBluetoothSetup(context: Context) {
-        WorkerRuntime.usbPromptAccepted = true
-        WorkerRuntime.wifiBluetoothSetup = true
-        startAutoListener(context)
-        BluetoothSetupManager.start(context)
     }
 }

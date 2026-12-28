@@ -191,6 +191,7 @@ async fn main() {
             device_name: Some("Loopback Android Worker".into()),
             shizuku_advanced_consent: false,
             api_level: 34,
+            ..Default::default()
         })
         .await
         .unwrap();

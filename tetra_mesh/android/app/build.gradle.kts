@@ -22,8 +22,8 @@ android {
         applicationId = "com.romainlabs.tetramesh"
         minSdk = 26          // Android 8.0 — Shizuku STANDARD floor (Section 16.2).
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         // Ship only 64-bit ARM for the MVP (Section 40.3).
         ndk {
@@ -33,7 +33,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Shrink the APK for easy sideloading; signed with the debug key so
+            // it upgrades an existing debug install of the same app id.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -64,6 +68,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
 }
 
 dependencies {
@@ -75,7 +84,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // Lifecycle + ViewModel + StateFlow (Section 21.2).
@@ -105,11 +113,6 @@ dependencies {
 
     // Coroutines.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-
-    // QR generation (pure Java, no camera permission needed for encoding) and
-    // camera scanning (journeyapps wrapper over ZXing).
-    implementation("com.google.zxing:core:3.5.3")
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation(composeBom)

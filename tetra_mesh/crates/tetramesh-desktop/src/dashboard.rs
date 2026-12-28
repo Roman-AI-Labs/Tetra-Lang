@@ -86,6 +86,18 @@ pub struct SimpleModeState {
     pub warmup_ratio: Option<f64>,
     /// Number of online workers contributing resources.
     pub online_workers: u32,
+    /// Most recent Boost Both summary (desktop warmup + phone job).
+    #[serde(default)]
+    pub last_boost_summary: Option<String>,
+    /// RFC 3339 timestamp of the most recent Boost Both.
+    #[serde(default)]
+    pub last_boost_at: Option<String>,
+    /// Whether the last PC -> phone boost job succeeded.
+    #[serde(default)]
+    pub last_phone_boost_ok: Option<bool>,
+    /// Round-trip time of the last successful PC -> phone boost job.
+    #[serde(default)]
+    pub last_phone_boost_ms: Option<f64>,
 }
 
 /// Phone Link card entry for Simple Mode.
@@ -841,6 +853,10 @@ mod tests {
                 warmup_summary: None,
                 warmup_ratio: None,
                 online_workers: 0,
+                last_boost_summary: None,
+                last_boost_at: None,
+                last_phone_boost_ok: None,
+                last_phone_boost_ms: None,
             },
             session: SessionStats::default(),
             phase: PhaseExplorerState {

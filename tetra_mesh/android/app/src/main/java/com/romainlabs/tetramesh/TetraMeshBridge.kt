@@ -59,6 +59,17 @@ object TetraMeshBridge {
     /** Pins a peer certificate from a scanned QR payload. */
     external fun pairPeerQr(qr: String): String
 
+    /** Phone -> PC fixed warmup/boost job over mutual-TLS TMP. Blocking. */
+    external fun peerBoost(address: String, peerDeviceId: String): String
+
+    /** Phone -> PC generic allowlisted job over mutual-TLS TMP. Blocking. */
+    external fun peerSubmitJob(
+        address: String,
+        peerDeviceId: String,
+        operation: String,
+        inputBase64: String,
+    ): String
+
     // --- Typed helpers over the JSON boundary -----------------------------
 
     /** Initialise the worker; returns the resulting [WorkerStatus]. */
@@ -167,6 +178,10 @@ data class NativeConfig(
     @SerialName("device_name") val deviceName: String? = null,
     @SerialName("shizuku_advanced_consent") val shizukuAdvancedConsent: Boolean = false,
     @SerialName("api_level") val apiLevel: Int = 0,
+    /** Persistent identity + pinned-peer directory so Wi-Fi pairing survives restarts. */
+    @SerialName("state_dir") val stateDir: String? = null,
+    @SerialName("platform") val platform: String? = null,
+    @SerialName("platform_version") val platformVersion: String? = null,
 )
 
 /** Mirrors the `submitJob` request shape (`app.rs::submit_job`). */

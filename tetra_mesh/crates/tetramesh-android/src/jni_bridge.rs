@@ -226,6 +226,45 @@ impl NativeBridge {
             }
         })
     }
+
+    /// Fixed warmup/boost job sent from this phone to a paired PC worker.
+    pub fn peer_boost(address: &str, peer_device_id: &str) -> String {
+        Self::block_on(async {
+            match crate::peer::boost_peer(Self::worker(), address, peer_device_id).await {
+                Ok(result) => serde_json::to_string(&result)
+                    .unwrap_or_else(|e| error_json(&e.to_string())),
+                Err(e) => error_json(&e),
+            }
+        })
+    }
+
+    /// Generic allowlisted job sent from this phone to a paired PC worker.
+    pub fn peer_submit_job(
+        address: &str,
+        peer_device_id: &str,
+        operation: &str,
+        input_base64: &str,
+    ) -> String {
+        let input = match crate::app::base64_decode(input_base64) {
+            Ok(bytes) => bytes,
+            Err(e) => return error_json(&format!("invalid input_base64: {e}")),
+        };
+        Self::block_on(async {
+            match crate::peer::submit_peer_job(
+                Self::worker(),
+                address,
+                peer_device_id,
+                operation,
+                &input,
+            )
+            .await
+            {
+                Ok(result) => serde_json::to_string(&result)
+                    .unwrap_or_else(|e| error_json(&e.to_string())),
+                Err(e) => error_json(&e),
+            }
+        })
+    }
 }
 
 fn error_json(reason: &str) -> String {
@@ -369,6 +408,37 @@ mod externs {
     ) -> jstring {
         let qr = jstring_to_string(&mut env, &qr);
         string_to_jstring(&mut env, NativeBridge::pair_peer_qr(&qr))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_romainlabs_tetramesh_TetraMeshBridge_peerBoost(
+        mut env: JNIEnv,
+        _class: JClass,
+        address: JString,
+        peer_device_id: JString,
+    ) -> jstring {
+        let addr = jstring_to_string(&mut env, &address);
+        let peer = jstring_to_string(&mut env, &peer_device_id);
+        string_to_jstring(&mut env, NativeBridge::peer_boost(&addr, &peer))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_romainlabs_tetramesh_TetraMeshBridge_peerSubmitJob(
+        mut env: JNIEnv,
+        _class: JClass,
+        address: JString,
+        peer_device_id: JString,
+        operation: JString,
+        input_base64: JString,
+    ) -> jstring {
+        let addr = jstring_to_string(&mut env, &address);
+        let peer = jstring_to_string(&mut env, &peer_device_id);
+        let op = jstring_to_string(&mut env, &operation);
+        let input = jstring_to_string(&mut env, &input_base64);
+        string_to_jstring(
+            &mut env,
+            NativeBridge::peer_submit_job(&addr, &peer, &op, &input),
+        )
     }
 }
 

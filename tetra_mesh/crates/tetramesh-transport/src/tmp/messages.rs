@@ -187,11 +187,48 @@ pub enum Platform {
     Android,
 }
 
+/// Serde adapter for large byte buffers: MessagePack `bin` instead of an
+/// array of integers (much smaller and faster for matrix/job payloads).
+mod bytes_vec {
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a byte string")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
 /// Job payload
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobPayload {
     pub job_id: JobId,
     pub operation: OperationId,
+    #[serde(with = "bytes_vec")]
     pub input_data: Vec<u8>,
     pub resource_budget: ResourceBudget,
     pub priority: u8,
@@ -202,6 +239,7 @@ pub struct JobPayload {
 /// Job result payload
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobResultPayload {
+    #[serde(with = "bytes_vec")]
     pub data: Vec<u8>,
     pub checksum: [u8; 32],
     pub execution_time_ms: u64,

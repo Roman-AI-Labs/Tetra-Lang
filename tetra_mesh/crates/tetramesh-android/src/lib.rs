@@ -23,6 +23,7 @@
 pub mod app;
 pub mod jni_bridge;
 pub mod network;
+pub mod peer;
 pub mod resources;
 pub mod shizuku;
 pub mod telemetry;
@@ -31,6 +32,7 @@ pub use app::{
     AndroidConfig, AndroidWorkerApp, JobExecutionResult, SubmitOutcome, WorkerStatus,
 };
 pub use jni_bridge::NativeBridge;
+pub use peer::{boost_peer, submit_peer_job, PeerJobResult};
 pub use network::{start_worker_server, WorkerServer};
 pub use resources::{AndroidResourceGuards, JobWeight, ResourceReading, ResourceVerdict};
 pub use shizuku::{

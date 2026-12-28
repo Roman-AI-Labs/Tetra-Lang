@@ -67,6 +67,7 @@ async fn setup() -> (
             device_name: Some("Pixel Test".into()),
             shizuku_advanced_consent: false,
             api_level: 34,
+                    ..Default::default()
         })
         .await
         .unwrap();
@@ -248,7 +249,8 @@ async fn desktop_distributes_jobs_across_two_android_workers() {
                 device_name: Some(name.into()),
                 shizuku_advanced_consent: false,
                 api_level: 34,
-            })
+                        ..Default::default()
+        })
             .await
             .unwrap();
         let pinned = worker.pair_peer_qr(&desktop_qr).await.unwrap();
@@ -835,6 +837,7 @@ async fn spawn_mock_worker(
             device_name: Some("Mock Worker".into()),
             shizuku_advanced_consent: false,
             api_level: 34,
+                    ..Default::default()
         })
         .await
         .unwrap();

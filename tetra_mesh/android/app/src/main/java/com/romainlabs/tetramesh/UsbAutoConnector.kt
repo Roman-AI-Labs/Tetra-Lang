@@ -83,6 +83,20 @@ object UsbAutoConnector {
         if (controlToken.isNotBlank()) {
             WorkerRuntime.laptopControlToken = controlToken
         }
+        // Remember PC LAN/VPN addresses so Wi-Fi boost can reach the helper
+        // even when local broadcast or phone -> PC LAN routing is blocked.
+        appContext?.let { ctx ->
+            val ips = envelope.optJSONArray("peer_ips")
+            val port = envelope.optInt("peer_http_port", 15557)
+            if (ips != null) {
+                val hosts = mutableListOf<String>()
+                for (i in 0 until ips.length()) {
+                    val host = ips.optString(i, "").trim()
+                    if (host.isNotBlank()) hosts.add(host)
+                }
+                PeerBoostManager.rememberHosts(ctx, hosts, port)
+            }
+        }
         val qr = envelope.optString("qr", "")
         if (qr.isBlank()) return
         val payload = JSONObject(qr)

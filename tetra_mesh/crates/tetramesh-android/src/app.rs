@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -54,6 +55,16 @@ pub struct AndroidConfig {
     /// Detected Android API level (Build.VERSION.SDK_INT).
     #[serde(default)]
     pub api_level: i32,
+    /// Directory for persistent identity + pinned-peer state. When present the
+    /// same certificate is reused across app restarts so Wi-Fi pairing survives.
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    /// Worker platform label (`android` default, `linux` for the PC helper).
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Human-readable platform version for capability advertisements.
+    #[serde(default)]
+    pub platform_version: Option<String>,
 }
 
 impl Default for AndroidConfig {
@@ -63,6 +74,9 @@ impl Default for AndroidConfig {
             device_name: None,
             shizuku_advanced_consent: false,
             api_level: 0,
+            state_dir: None,
+            platform: None,
+            platform_version: None,
         }
     }
 }
@@ -141,6 +155,11 @@ struct AndroidInner {
     api_level: i32,
     identity: DeviceIdentity,
     trust_store: TrustStore,
+    /// Persisted pairing payloads (same format as QR/key) for restart trust.
+    pinned_payloads: Vec<String>,
+    state_dir: Option<PathBuf>,
+    platform: Platform,
+    platform_version: String,
     executor: WorkloadExecutor,
     guards: AndroidResourceGuards,
     shizuku: PermissionBridge,
@@ -199,6 +218,10 @@ impl AndroidWorkerApp {
                 identity: DeviceIdentity::generate("uninitialized")
                     .expect("Ed25519 identity generation"),
                 trust_store: TrustStore::new(),
+                pinned_payloads: Vec::new(),
+                state_dir: None,
+                platform: Platform::Android,
+                platform_version: String::new(),
                 executor: WorkloadExecutor::with_auto_tetrakernel(),
                 guards: AndroidResourceGuards::default(),
                 shizuku: PermissionBridge::new(),
@@ -236,9 +259,40 @@ impl AndroidWorkerApp {
             .unwrap_or_else(|| config.device_id.clone());
         inner.api_level = config.api_level;
         inner.session_id = SessionId(uuid::Uuid::new_v4());
-        // Generate this device's self-signed identity (Section 36.4 step 1).
-        inner.identity = DeviceIdentity::generate(&config.device_id)
-            .map_err(|e| format!("identity generation failed: {e}"))?;
+        inner.platform = match config.platform.as_deref().unwrap_or("android") {
+            "linux" => Platform::Linux,
+            "windows" => Platform::Windows,
+            _ => Platform::Android,
+        };
+        inner.platform_version = config.platform_version.clone().unwrap_or_else(|| {
+            if config.api_level > 0 {
+                format!("Android API {}", config.api_level)
+            } else {
+                format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+            }
+        });
+        inner.state_dir = config
+            .state_dir
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        inner.pinned_payloads.clear();
+        inner.trust_store = TrustStore::new();
+        if let Some(dir) = inner.state_dir.clone() {
+            let _ = std::fs::create_dir_all(&dir);
+            // Reuse the persistent identity when present so existing Wi-Fi
+            // pairings remain valid after an app or helper restart.
+            inner.identity = DeviceIdentity::load_or_create(&dir.join("identity.json"), &config.device_id)
+                .map_err(|e| format!("identity load/create failed: {e}"))?;
+            let mut loaded_payloads = Vec::new();
+            load_trusted_payloads(&dir, &mut inner.trust_store, &mut loaded_payloads);
+            inner.pinned_payloads = loaded_payloads;
+        } else {
+            // Generate this device's self-signed identity (Section 36.4 step 1).
+            inner.identity = DeviceIdentity::generate(&config.device_id)
+                .map_err(|e| format!("identity generation failed: {e}"))?;
+        }
 
         // Initialise the Shizuku bridge (Section 18.2). The Kotlin side detects
         // availability; here we default to not-installed unless told otherwise.
@@ -276,11 +330,31 @@ impl AndroidWorkerApp {
     /// Pin a coordinator's certificate from its scanned QR payload.
     pub async fn pair_peer_qr(&self, qr: &str) -> Result<DeviceId, String> {
         let payload = PairingPayload::from_qr_string(qr).map_err(|e| e.to_string())?;
+        let canonical = payload.to_pairing_key().map_err(|e| e.to_string())?;
         let mut inner = self.inner.lock().await;
         payload
             .pin_into(&mut inner.trust_store)
             .map_err(|e| e.to_string())?;
+        if !inner.pinned_payloads.iter().any(|p| p == &canonical) {
+            inner.pinned_payloads.push(canonical);
+            if let Some(dir) = inner.state_dir.clone() {
+                save_trusted_payloads(&dir, &inner.pinned_payloads);
+            }
+        }
         Ok(payload.device_id)
+    }
+
+    /// Snapshot needed by the Android coordinator client when this device
+    /// initiates an outbound TMP job to a paired PC worker.
+    pub async fn coordinator_context(&self) -> (DeviceId, String, DeviceIdentity, TrustStore, SessionId) {
+        let inner = self.inner.lock().await;
+        (
+            inner.device_id.clone(),
+            inner.device_name.clone(),
+            inner.identity.clone(),
+            inner.trust_store.clone(),
+            inner.session_id.clone(),
+        )
     }
 
     /// Number of pinned peer certificates.
@@ -354,8 +428,8 @@ impl AndroidWorkerApp {
             network_interfaces: vec![],
             battery_pct: inner.last_battery_pct,
             thermal_state: inner.last_thermal_state.clone(),
-            platform: Platform::Android,
-            platform_version: format!("Android API {}", inner.api_level),
+            platform: inner.platform.clone(),
+            platform_version: inner.platform_version.clone(),
             session_capabilities: HashMap::new(),
         }
     }
@@ -851,6 +925,35 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|e| format!("{{\"status\":\"error\",\"reason\":\"{e}\"}}"))
 }
 
+fn load_trusted_payloads(dir: &Path, store: &mut TrustStore, payloads: &mut Vec<String>) {
+    let Ok(text) = std::fs::read_to_string(dir.join("trusted_peers.json")) else {
+        return;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return;
+    };
+    for raw in list {
+        if let Ok(payload) = PairingPayload::from_qr_string(&raw) {
+            let _ = payload.pin_into(store);
+            if let Ok(canonical) = payload.to_pairing_key() {
+                if !payloads.iter().any(|p| p == &canonical) {
+                    payloads.push(canonical);
+                }
+            }
+        }
+    }
+}
+
+fn save_trusted_payloads(dir: &Path, payloads: &[String]) {
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(json) = serde_json::to_string_pretty(payloads) {
+        let tmp = dir.join("trusted_peers.json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("trusted_peers.json"));
+        }
+    }
+}
+
 /// Lowercase-hex encode.
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -914,6 +1017,24 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Encode bytes as standard base64 (no external dependency).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// Convenience constructor of a [`ResourceReading`] for tests.
 #[cfg(test)]
 fn test_reading(battery: u8, memory: f32) -> ResourceReading {
@@ -942,6 +1063,7 @@ mod tests {
             device_name: Some("Pixel".into()),
             shizuku_advanced_consent: false,
             api_level: 34,
+                    ..Default::default()
         })
         .await
         .unwrap();

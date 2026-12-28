@@ -6,51 +6,24 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Phone-initiated boost of the connected laptop. The desktop launcher exposes
- * a loopback-only `/api/peer_boost` endpoint through the ADB reverse tunnel;
- * it requires the scoped control token fetched from `/api/pairing_public` and
- * only performs the fixed, allowlisted TetraKernel warmup + deterministic
- * benchmark (never arbitrary commands).
+ * Phone-initiated boost of the PC over the USB ADB reverse tunnel.
+ *
+ * The desktop launcher exposes `/api/pairing_public` and the fixed allowlisted
+ * `/api/peer_boost` on the phone's loopback through `adb reverse tcp:15557`.
+ * Only a TetraKernel warmup + deterministic timing job is performed.
  */
 object LaptopBoostManager {
     private const val HOST = "127.0.0.1"
     private const val PORT = 15557
     private const val PUBLIC_PATH = "/api/pairing_public"
     private const val BOOST_PATH = "/api/peer_boost"
-    private const val PREFS = "tetramesh_pc_boost"
-    private const val KEY_AUTO = "auto_enabled"
-    private const val AUTO_COOLDOWN_MS = 60_000L
+    private const val AUTO_COOLDOWN_MS = 12_000L
 
+    private val busy = AtomicBoolean(false)
     @Volatile private var lastAutoAttemptMs = 0L
-
-    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-
-    /** Auto-Boost PC preference (on by default, one-tap toggle in Simple Mode). */
-    fun isAutoEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTO, true)
-
-    fun setAutoEnabled(ctx: Context, enabled: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_AUTO, enabled).apply()
-    }
-
-    /**
-     * Auto-Boost PC tick: only runs when a USB desktop tunnel/control token is
-     * present, and is rate-limited so foregrounding does not spam the desktop.
-     * Returns null when disabled, not connected, or still in cooldown.
-     */
-    fun autoTick(ctx: Context): Result? {
-        if (!isAutoEnabled(ctx)) return null
-        if (!WorkerRuntime.usbConnected && WorkerRuntime.laptopControlToken.isNullOrBlank()) {
-            return Result(false, "Plug in USB to auto-boost PC")
-        }
-        val now = SystemClock.elapsedRealtime()
-        if (lastAutoAttemptMs != 0L && now - lastAutoAttemptMs < AUTO_COOLDOWN_MS) {
-            return null
-        }
-        lastAutoAttemptMs = now
-        return boostLaptop()
-    }
 
     data class Result(
         val ok: Boolean,
@@ -61,7 +34,42 @@ object LaptopBoostManager {
         val kernelVersion: String? = null,
     )
 
-    private fun rawExchange(method: String, path: String, headers: Map<String, String> = emptyMap()): Pair<Int, String>? {
+    /** USB auto-boost tick; gated by the Simple Mode USB switch. */
+    fun autoTick(ctx: Context): Result? {
+        if (!PeerBoostManager.isUsbEnabled(ctx)) {
+            WorkerRuntime.usbStatus = "USB boost off"
+            return null
+        }
+        if (!WorkerRuntime.usbConnected && WorkerRuntime.laptopControlToken.isNullOrBlank()) {
+            WorkerRuntime.usbStatus = "Plug in USB to boost PC"
+            return null
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastAutoAttemptMs != 0L && now - lastAutoAttemptMs < AUTO_COOLDOWN_MS) return null
+        if (!busy.compareAndSet(false, true)) return null
+        lastAutoAttemptMs = now
+        return try {
+            val result = boostLaptop()
+            if (result.ok) {
+                WorkerRuntime.phoneToPcOk = true
+                WorkerRuntime.phoneToPcSummary = result.summary
+                WorkerRuntime.phoneToPcAt = System.currentTimeMillis()
+                WorkerRuntime.usbStatus = "Connected via USB · ${result.summary}"
+                WorkerRuntime.usbConnected = true
+            } else {
+                WorkerRuntime.usbStatus = result.summary
+            }
+            result
+        } finally {
+            busy.set(false)
+        }
+    }
+
+    private fun rawExchange(
+        method: String,
+        path: String,
+        headers: Map<String, String> = emptyMap(),
+    ): Pair<Int, String>? {
         Socket().use { socket ->
             socket.connect(InetSocketAddress(HOST, PORT), 1500)
             socket.soTimeout = 20000
@@ -105,28 +113,26 @@ object LaptopBoostManager {
     }
 
     fun boostLaptop(): Result {
-        lastAutoAttemptMs = SystemClock.elapsedRealtime()
         return try {
             var token = fetchControlToken()
-                ?: return Result(false, "Laptop not reachable over USB — connect USB and accept pairing first")
+                ?: return Result(false, "PC not reachable over USB — connect USB and open TetraMesh on the PC")
             var resp = rawExchange(
                 "POST",
                 BOOST_PATH,
                 mapOf("X-Tetramesh-Peer-Token" to token),
-            ) ?: return Result(false, "Laptop boost failed: no response from desktop launcher")
+            ) ?: return Result(false, "PC boost failed: no response from desktop helper")
             if (resp.first == 403) {
-                // Desktop launcher restarted: refresh the scoped control token once.
                 WorkerRuntime.laptopControlToken = null
                 token = fetchControlToken()
-                    ?: return Result(false, "Laptop boost rejected: could not refresh control token")
+                    ?: return Result(false, "PC boost rejected: could not refresh control token")
                 resp = rawExchange(
                     "POST",
                     BOOST_PATH,
                     mapOf("X-Tetramesh-Peer-Token" to token),
-                ) ?: return Result(false, "Laptop boost failed: no response from desktop launcher")
+                ) ?: return Result(false, "PC boost failed: no response from desktop helper")
             }
             if (resp.first != 200) {
-                return Result(false, "Laptop boost rejected (HTTP ${resp.first})")
+                return Result(false, "PC boost rejected (HTTP ${resp.first})")
             }
             val obj = JSONObject(resp.second)
             val status = obj.optString("status", "error")
@@ -135,13 +141,13 @@ object LaptopBoostManager {
             val after = obj.optDouble("after_ms").takeIf { !it.isNaN() }
             val speedup = obj.optDouble("speedup").takeIf { !it.isNaN() }
             val version = obj.optString("kernel_version", "").takeIf { it.isNotBlank() }
-            if (status == "boosted" || status == "partial") {
-                Result(true, "Laptop boosted · $summary", before, after, speedup, version)
+            if (status == "warmed" || status == "boosted" || status == "partial") {
+                Result(true, "PC boosted over USB · $summary", before, after, speedup, version)
             } else {
                 Result(false, summary)
             }
         } catch (t: Throwable) {
-            Result(false, "Laptop boost failed: ${t.message ?: t.javaClass.simpleName}")
+            Result(false, "PC boost failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 }

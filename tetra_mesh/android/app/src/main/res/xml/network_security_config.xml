@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Cleartext is permitted ONLY for the loopback pairing endpoint bridged
-     over an authorized ADB USB connection. All other traffic uses TLS. -->
+<!--
+  Cleartext HTTP is used only for local discovery/pairing with the PC helper
+  (pairing_public / pair_phone) and the ADB-reverse loopback endpoints. All
+  compute traffic uses mutual-TLS TMP.
+-->
 <network-security-config>
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
 </network-security-config>
