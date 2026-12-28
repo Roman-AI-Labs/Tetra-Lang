@@ -54,6 +54,8 @@ struct LanPeer {
     /// so a phone that cannot reach one interface can try another.
     alt_ips: Vec<IpAddr>,
     pairing_window_until: AtomicU64,
+    /// Count of phone-initiated warmup tasks received over the USB tunnel.
+    peer_boost_count: AtomicU64,
 }
 
 impl LanPeer {
@@ -596,6 +598,11 @@ async fn handle_client(
                 .await
                 .unwrap_or_else(|e| serde_json::json!({ "status": "error", "summary": e.to_string() })),
         };
+        if result.get("status").and_then(|v| v.as_str()) != Some("error") {
+            if let Some(lan) = &lan_peer {
+                lan.peer_boost_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         json_response(&mut stream, 200, result).await;
         return Ok(());
     }
@@ -651,7 +658,26 @@ async fn handle_client(
         }
         ("GET", "/api/state") => match get_dashboard_state_impl(&state).await {
             Ok(json) => {
-                let body = json.into_bytes();
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(lan) = &lan_peer {
+                    let worker_status = lan.worker_app.status().await;
+                    let received = worker_status
+                        .jobs_completed
+                        .saturating_add(lan.peer_boost_count.load(Ordering::SeqCst));
+                    if let Some(simple) = value
+                        .get_mut("simple")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        simple.insert(
+                            "tasks_from_phone".to_string(),
+                            serde_json::json!(received),
+                        );
+                    }
+                }
+                let body = serde_json::to_string(&value)
+                    .unwrap_or(json)
+                    .into_bytes();
                 write_response(&mut stream, 200, "application/json; charset=utf-8", &body).await;
             }
             Err(e) => json_response(&mut stream, 500, json_error(e)).await,
@@ -1419,6 +1445,7 @@ async fn main() {
         lan_ip,
         alt_ips: all_ips,
         pairing_window_until: AtomicU64::new(now_unix() + 300),
+        peer_boost_count: AtomicU64::new(0),
     });
 
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
@@ -1450,7 +1477,7 @@ async fn main() {
     let peer_token = uuid::Uuid::new_v4().simple().to_string();
     let url = format!("http://{addr}/?token={token}");
 
-    println!("TetraMesh × TetraKernel — PhaseLink Dashboard");
+    println!("TetraMesh × TetraKernel — Dashboard");
     println!("  device: {device_name} ({device_id})");
     println!("  local dashboard: {url}");
     println!("  security: dashboard loopback-only, per-launch token required");
@@ -1496,6 +1523,7 @@ async fn main() {
     let launcher_port = addr.port();
     tokio::spawn(async move {
         let mut tick: u64 = 0;
+        let mut last_workers: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             tick += 1;
@@ -1508,13 +1536,17 @@ async fn main() {
                 // (skipped automatically while sharing is paused or a worker
                 // channel is busy with a job).
                 let _ = app.poll_remote_telemetry().await;
-                // Automatic PC -> phone boost every 30s while sharing is on.
-                if tick.is_multiple_of(15)
-                    && app.is_sharing_enabled().await
-                    && app.dashboard_state().await.session.workers_connected > 0
+                // Automatic two-way boost: run immediately when a phone first
+                // connects (USB or Wi-Fi), then every 30s while sharing is on.
+                let workers_connected = app.dashboard_state().await.session.workers_connected;
+                let new_worker = workers_connected > last_workers;
+                if app.is_sharing_enabled().await
+                    && workers_connected > 0
+                    && (new_worker || tick.is_multiple_of(15))
                 {
                     let _ = tokio::time::timeout(Duration::from_secs(20), app.boost_both()).await;
                 }
+                last_workers = workers_connected;
             }
         }
     });

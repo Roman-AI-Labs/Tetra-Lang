@@ -80,6 +80,16 @@ pub struct SimpleModeState {
     pub total_cores: Option<u32>,
     /// Combined measured memory across local + online workers (None if unknown).
     pub total_memory_bytes: Option<u64>,
+    /// Apps currently boosted by TetraKernel (from tkd telemetry), with their
+    /// gently reported speed-up percentage.
+    #[serde(default)]
+    pub boosted_apps: Vec<BoostedApp>,
+    /// Number of tasks sent from this PC to the connected phone.
+    #[serde(default)]
+    pub tasks_to_phone: u64,
+    /// Number of tasks received by this PC from the connected phone.
+    #[serde(default)]
+    pub tasks_from_phone: u64,
     /// Local desktop warmup result summary (honest warmup/transform timing).
     pub warmup_summary: Option<String>,
     /// Local desktop warmup ratio, when measured.
@@ -98,6 +108,14 @@ pub struct SimpleModeState {
     /// Round-trip time of the last successful PC -> phone boost job.
     #[serde(default)]
     pub last_phone_boost_ms: Option<f64>,
+}
+
+/// One boosted application shown in Simple Mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoostedApp {
+    pub name: String,
+    /// Average measured/estimated speed-up percentage for this app.
+    pub speed_pct: f32,
 }
 
 /// Phone Link card entry for Simple Mode.
@@ -850,6 +868,9 @@ mod tests {
                 phone: None,
                 total_cores: None,
                 total_memory_bytes: None,
+                boosted_apps: Vec::new(),
+                tasks_to_phone: 0,
+                tasks_from_phone: 0,
                 warmup_summary: None,
                 warmup_ratio: None,
                 online_workers: 0,

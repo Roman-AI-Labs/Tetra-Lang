@@ -54,7 +54,7 @@ use crate::dashboard::{
     FailoverEvent, InputSource, JobRow, JobStatusLabel, JobSubmissionForm, LocalResourceSnapshot,
     OperationSummary, PairingRecord, PeerView, PhaseDetail, PhaseExplorerState, PhaseTrailEntry,
     RecoveryHistoryEntry, RemoteResourceSnapshot, ResourceMonitorState, SessionStats,
-    SimpleModeState, SimplePhoneLink, SpeedupPoint, TetrakernelStatus, TopologyEdge, TopologyNode,
+    BoostedApp, SimpleModeState, SimplePhoneLink, SpeedupPoint, TetrakernelStatus, TopologyEdge, TopologyNode,
     TopologyState, TransportHealth, TransportPreferenceMode, TransportPreferences,
     TransportStatusView, TrustStatus, WorkloadControlState,
 };
@@ -130,6 +130,8 @@ struct DesktopInner {
     last_boost_at: Option<String>,
     last_phone_boost_ok: Option<bool>,
     last_phone_boost_ms: Option<f64>,
+    /// Successful tasks sent from this PC to the connected phone.
+    tasks_sent_to_phone: u64,
     /// Adaptive remote row share for combined execution, learned from measured
     /// local vs remote per-row execution times (0.5 = equal split initially).
     combined_remote_share: f64,
@@ -291,6 +293,7 @@ impl DesktopApp {
                 last_boost_at: None,
                 last_phone_boost_ok: None,
                 last_phone_boost_ms: None,
+                tasks_sent_to_phone: 0,
                 combined_remote_share: 0.5,
                 benchmark: BenchmarkReport::default(),
                 state_path,
@@ -2183,6 +2186,9 @@ impl DesktopApp {
             inner.last_boost_at = Some(Utc::now().to_rfc3339());
             inner.last_phone_boost_ok = Some(ok_count == workers.len());
             inner.last_phone_boost_ms = phone_boost_ms;
+            inner.tasks_sent_to_phone = inner
+                .tasks_sent_to_phone
+                .saturating_add(ok_count as u64);
         }
         serde_json::json!({
             "status": status,
@@ -2328,6 +2334,9 @@ impl DesktopApp {
             phone: simple_phone,
             total_cores: total_cluster_cores,
             total_memory_bytes: total_cluster_memory_bytes,
+            boosted_apps: read_boosted_apps(),
+            tasks_to_phone: inner.tasks_sent_to_phone,
+            tasks_from_phone: 0,
             warmup_summary: inner.warmup_summary.clone(),
             warmup_ratio: inner.warmup_ratio,
             online_workers: connected,
@@ -2781,6 +2790,9 @@ fn record_remote_job_finished(
     execution_time_ms: u64,
     throughput_bytes_s: Option<f64>,
 ) {
+    if success {
+        inner.tasks_sent_to_phone = inner.tasks_sent_to_phone.saturating_add(1);
+    }
     if let Some(snapshot) = inner
         .remote_resources
         .iter_mut()
@@ -3152,6 +3164,54 @@ fn build_transport(inner: &DesktopInner) -> AdaptiveTransportState {
         failover_history: inner.transport_failover_history.clone(),
         preferences: inner.transport_preferences.clone(),
     }
+}
+
+/// Read the boosted apps and their gentle speed-up percentages from the
+/// TetraKernel daemon (tkd). Missing or malformed telemetry simply means no
+/// boosted apps are known yet.
+fn read_boosted_apps() -> Vec<BoostedApp> {
+    let Ok(text) = std::fs::read_to_string("/tmp/tkd_telemetry.json") else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(procs) = value.get("processes").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut grouped: HashMap<String, (f32, usize)> = HashMap::new();
+    for p in procs {
+        let Some(comm) = p.get("comm").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let comm = comm.trim();
+        if comm.is_empty() || comm == "?" {
+            continue;
+        }
+        let speed = p
+            .get("speed_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0) as f32;
+        let entry = grouped.entry(comm.to_string()).or_insert((0.0, 0));
+        entry.0 += speed;
+        entry.1 += 1;
+    }
+    let mut apps: Vec<BoostedApp> = grouped
+        .into_iter()
+        .map(|(name, (sum, count))| BoostedApp {
+            name,
+            speed_pct: if count > 0 { sum / count as f32 } else { 0.0 },
+        })
+        .collect();
+    apps.sort_by(|a, b| {
+        b.speed_pct
+            .partial_cmp(&a.speed_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    apps.truncate(24);
+    apps
 }
 
 fn build_simple_phone(inner: &DesktopInner) -> Option<SimplePhoneLink> {
