@@ -41,6 +41,11 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 refreshTransportInternal()
                 refreshRuntimeInternal()
+                withContext(Dispatchers.IO) {
+                    PeerBoostManager.autoTick(app)
+                    LaptopBoostManager.autoTick(app)
+                }
+                refreshRuntimeInternal()
             }
         }
         refresh()
@@ -68,17 +73,26 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun refreshStatusInternal() {
+        val app = getApplication<Application>()
         val status = withContext(Dispatchers.IO) { TetraMeshBridge.getStatus() }
         when (status) {
             is Promise.Resolved -> {
                 val value = status.value
+                val raw = value.jobsCompleted
                 val previous = WorkerRuntime.lastWorkerJobsCompleted
-                if (value.jobsCompleted > previous) {
-                    WorkerRuntime.pcToPhoneOk = true
-                    WorkerRuntime.pcToPhoneSummary =
-                        "PC sent ${value.jobsCompleted} shared job${if (value.jobsCompleted == 1L) "" else "s"} to this phone · checksum verified"
-                    WorkerRuntime.pcToPhoneAt = System.currentTimeMillis()
-                    WorkerRuntime.lastWorkerJobsCompleted = value.jobsCompleted
+                if (raw != previous) {
+                    // Native worker restarts reset its counter; add only the new
+                    // jobs so the persisted total keeps growing across restarts.
+                    val delta = if (raw >= previous) raw - previous else raw
+                    if (delta > 0) {
+                        val summary = withContext(Dispatchers.IO) {
+                            PeerBoostManager.recordPcToPhoneJobs(app, delta)
+                        }
+                        WorkerRuntime.pcToPhoneOk = true
+                        WorkerRuntime.pcToPhoneSummary = summary
+                        WorkerRuntime.pcToPhoneAt = System.currentTimeMillis()
+                    }
+                    WorkerRuntime.lastWorkerJobsCompleted = raw
                 }
                 _state.update { it.copy(status = value, error = null) }
             }
@@ -197,10 +211,8 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
                     if (WorkerRuntime.usbConnected || !WorkerRuntime.laptopControlToken.isNullOrBlank()) {
                         val usb = LaptopBoostManager.boostLaptop()
                         if (usb.ok) {
-                            WorkerRuntime.phoneToPcOk = true
-                            WorkerRuntime.phoneToPcSummary = usb.summary
-                            WorkerRuntime.phoneToPcAt = System.currentTimeMillis()
-                            WorkerRuntime.usbStatus = "Connected via USB · ${usb.summary}"
+                            val summary = PeerBoostManager.recordPhoneToPcSuccess(app, usb.summary)
+                            WorkerRuntime.usbStatus = "Connected via USB · $summary"
                         } else {
                             WorkerRuntime.usbStatus = usb.summary
                         }

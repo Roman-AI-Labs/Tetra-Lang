@@ -60,10 +60,10 @@ fun DashboardScreen(viewModel: DashboardViewModel = viewModel()) {
             // Header: name + one calm status pill.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "TetraMesh",
                         style = MaterialTheme.typography.headlineMedium,
@@ -165,6 +165,8 @@ private fun StatusPill(text: String, active: Boolean) {
             color = fg,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }

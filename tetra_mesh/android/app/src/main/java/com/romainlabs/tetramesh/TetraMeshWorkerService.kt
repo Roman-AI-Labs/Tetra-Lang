@@ -11,6 +11,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.hardware.usb.UsbManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -37,6 +41,47 @@ class TetraMeshWorkerService : LifecycleService() {
 
     private lateinit var resources: ResourceProtectionManager
     private lateinit var permissionBridge: PermissionBridge
+
+    private val connectivityManager by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+    @Volatile private var wifiCallbackRegistered = false
+
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = triggerAutoBoost()
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) triggerAutoBoost()
+        }
+    }
+
+    private fun registerWifiCallback() {
+        if (wifiCallbackRegistered) return
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            connectivityManager?.registerNetworkCallback(request, wifiCallback)
+            wifiCallbackRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterWifiCallback() {
+        if (!wifiCallbackRegistered) return
+        wifiCallbackRegistered = false
+        try {
+            connectivityManager?.unregisterNetworkCallback(wifiCallback)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun triggerAutoBoost() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            PeerBoostManager.autoTick(applicationContext)
+            LaptopBoostManager.autoTick(applicationContext)
+        }
+    }
 
     /** The device id persisted by [TetraMeshApplication]. */
     private val deviceId: String
@@ -133,6 +178,7 @@ class TetraMeshWorkerService : LifecycleService() {
             BoostManager.autoTick(applicationContext)
             PeerBoostManager.autoTick(applicationContext)
             LaptopBoostManager.autoTick(applicationContext)
+            registerWifiCallback()
         }
     }
 
@@ -206,6 +252,7 @@ class TetraMeshWorkerService : LifecycleService() {
 
     override fun onDestroy() {
         permissionBridge.unregisterListeners()
+        unregisterWifiCallback()
         try {
             unregisterReceiver(usbReceiver)
         } catch (_: Throwable) {
@@ -222,6 +269,6 @@ class TetraMeshWorkerService : LifecycleService() {
     companion object {
         const val CHANNEL_ID = "tetramesh_worker"
         const val NOTIFICATION_ID = 0x7E7A
-        private const val GUARD_INTERVAL_MS = 15_000L
+        private const val GUARD_INTERVAL_MS = 10_000L
     }
 }

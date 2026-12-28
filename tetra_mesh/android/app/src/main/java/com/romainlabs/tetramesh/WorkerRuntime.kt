@@ -46,10 +46,12 @@ object WorkerRuntime {
     @Volatile var phoneToPcOk: Boolean? = null
     @Volatile var phoneToPcSummary: String? = null
     @Volatile var phoneToPcAt: Long = 0L
+    @Volatile var phoneToPcJobsCompleted: Long = 0L
 
     @Volatile var pcToPhoneOk: Boolean? = null
     @Volatile var pcToPhoneSummary: String? = null
     @Volatile var pcToPhoneAt: Long = 0L
+    @Volatile var pcToPhoneJobsCompleted: Long = 0L
     @Volatile var lastWorkerJobsCompleted: Long = 0L
 
     val port: Int

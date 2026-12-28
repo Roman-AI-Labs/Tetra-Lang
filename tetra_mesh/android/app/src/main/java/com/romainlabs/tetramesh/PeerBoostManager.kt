@@ -16,6 +16,9 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -36,16 +39,25 @@ object PeerBoostManager {
     private const val KEY_PC_ID = "pc_device_id"
     private const val KEY_PC_NAME = "pc_device_name"
     private const val KEY_PC_ADDRESS = "pc_worker_address"
+    private const val KEY_PC_KEY = "pc_pairing_key"
     private const val KEY_MANUAL_HOST = "manual_pc_host"
     private const val KEY_KNOWN_HOSTS = "known_pc_hosts"
+    private const val KEY_PHONE_TO_PC_JOBS = "phone_to_pc_jobs_completed"
+    private const val KEY_PC_TO_PHONE_JOBS = "pc_to_phone_jobs_completed"
+    private const val KEY_PHONE_TO_PC_SUMMARY = "phone_to_pc_summary"
+    private const val KEY_PC_TO_PHONE_SUMMARY = "pc_to_phone_summary"
 
     private const val DISCOVERY_PORT = 15560
     private const val DEFAULT_HTTP_PORT = 15557
-    private const val AUTO_COOLDOWN_MS = 12_000L
+    private const val AUTO_COOLDOWN_MS = 5_000L
+    private const val PROBE_TIMEOUT_MS = 700
+    private const val PAIR_PROBE_TIMEOUT_MS = 1400
+    private const val DISCOVERY_WAIT_MS = 1200
 
     private val busy = AtomicBoolean(false)
 
     @Volatile private var lastAutoMs = 0L
+    @Volatile private var lastWifiConnected = false
 
     data class PcEndpoint(
         val host: String,
@@ -81,11 +93,68 @@ object PeerBoostManager {
     }
 
     fun loadPrefs(ctx: Context) {
+        val p = prefs(ctx)
         WorkerRuntime.wifiBoostEnabled = isWifiEnabled(ctx)
         WorkerRuntime.usbBoostEnabled = isUsbEnabled(ctx)
-        WorkerRuntime.pcDeviceId = prefs(ctx).getString(KEY_PC_ID, null)
-        WorkerRuntime.pcDeviceName = prefs(ctx).getString(KEY_PC_NAME, null)
-        WorkerRuntime.pcAddress = prefs(ctx).getString(KEY_PC_ADDRESS, null)
+        WorkerRuntime.pcDeviceId = p.getString(KEY_PC_ID, null)
+        WorkerRuntime.pcDeviceName = p.getString(KEY_PC_NAME, null)
+        WorkerRuntime.pcAddress = p.getString(KEY_PC_ADDRESS, null)
+        WorkerRuntime.phoneToPcJobsCompleted = p.getLong(KEY_PHONE_TO_PC_JOBS, 0L)
+        WorkerRuntime.pcToPhoneJobsCompleted = p.getLong(KEY_PC_TO_PHONE_JOBS, 0L)
+        if (WorkerRuntime.phoneToPcSummary.isNullOrBlank()) {
+            val saved = p.getString(KEY_PHONE_TO_PC_SUMMARY, null)
+            if (!saved.isNullOrBlank()) {
+                WorkerRuntime.phoneToPcSummary = saved
+                WorkerRuntime.phoneToPcOk = true
+            } else if (WorkerRuntime.phoneToPcJobsCompleted > 0) {
+                val n = WorkerRuntime.phoneToPcJobsCompleted
+                WorkerRuntime.phoneToPcSummary =
+                    "Phone sent $n shared ${if (n == 1L) "job" else "jobs"} to PC · checksum verified"
+                WorkerRuntime.phoneToPcOk = true
+            }
+        }
+        if (WorkerRuntime.pcToPhoneSummary.isNullOrBlank()) {
+            val saved = p.getString(KEY_PC_TO_PHONE_SUMMARY, null)
+            if (!saved.isNullOrBlank()) {
+                WorkerRuntime.pcToPhoneSummary = saved
+                WorkerRuntime.pcToPhoneOk = true
+            } else if (WorkerRuntime.pcToPhoneJobsCompleted > 0) {
+                val n = WorkerRuntime.pcToPhoneJobsCompleted
+                WorkerRuntime.pcToPhoneSummary =
+                    "PC sent $n shared ${if (n == 1L) "job" else "jobs"} to this phone · checksum verified"
+                WorkerRuntime.pcToPhoneOk = true
+            }
+        }
+    }
+
+    /** Record one verified phone -> PC shared job and return the formatted summary. */
+    fun recordPhoneToPcSuccess(ctx: Context, baseSummary: String): String {
+        val p = prefs(ctx)
+        val jobs = p.getLong(KEY_PHONE_TO_PC_JOBS, 0L) + 1L
+        val summary = "Phone sent $jobs shared ${if (jobs == 1L) "job" else "jobs"} to PC · $baseSummary"
+        p.edit()
+            .putLong(KEY_PHONE_TO_PC_JOBS, jobs)
+            .putString(KEY_PHONE_TO_PC_SUMMARY, summary)
+            .apply()
+        WorkerRuntime.phoneToPcJobsCompleted = jobs
+        WorkerRuntime.phoneToPcOk = true
+        WorkerRuntime.phoneToPcSummary = summary
+        WorkerRuntime.phoneToPcAt = System.currentTimeMillis()
+        return summary
+    }
+
+    /** Record newly observed PC -> phone jobs and return the updated summary. */
+    fun recordPcToPhoneJobs(ctx: Context, delta: Long): String {
+        val p = prefs(ctx)
+        val total = p.getLong(KEY_PC_TO_PHONE_JOBS, 0L) + delta.coerceAtLeast(0L)
+        val summary =
+            "PC sent $total shared ${if (total == 1L) "job" else "jobs"} to this phone · checksum verified"
+        p.edit()
+            .putLong(KEY_PC_TO_PHONE_JOBS, total)
+            .putString(KEY_PC_TO_PHONE_SUMMARY, summary)
+            .apply()
+        WorkerRuntime.pcToPhoneJobsCompleted = total
+        return summary
     }
 
     fun getManualHost(ctx: Context): String = prefs(ctx).getString(KEY_MANUAL_HOST, "") ?: ""
@@ -168,18 +237,24 @@ object PeerBoostManager {
         refreshLocalResources(ctx)
         if (!isWifiEnabled(ctx)) {
             WorkerRuntime.wifiStatus = "Wi-Fi boost off"
+            lastWifiConnected = false
             return null
         }
-        if (!isWifiConnected(ctx)) {
+        val connected = isWifiConnected(ctx)
+        if (!connected) {
             WorkerRuntime.wifiStatus = "Connect to Wi-Fi to boost"
+            lastWifiConnected = false
             return null
         }
+        val reconnected = !lastWifiConnected
+        lastWifiConnected = true
         val now = SystemClock.elapsedRealtime()
+        if (reconnected) lastAutoMs = 0L
         if (lastAutoMs != 0L && now - lastAutoMs < AUTO_COOLDOWN_MS) return null
         if (!busy.compareAndSet(false, true)) return null
         lastAutoMs = now
         return try {
-            boostOverWifi(ctx, forceDiscovery = false)
+            boostOverWifi(ctx)
         } finally {
             busy.set(false)
         }
@@ -200,44 +275,57 @@ object PeerBoostManager {
             return Result(false, "Boost already running")
         }
         lastAutoMs = SystemClock.elapsedRealtime()
+        lastWifiConnected = true
         return try {
-            boostOverWifi(ctx, forceDiscovery = true)
+            boostOverWifi(ctx)
         } finally {
             busy.set(false)
         }
     }
 
-    private fun boostOverWifi(ctx: Context, forceDiscovery: Boolean): Result {
-        WorkerRuntime.wifiStatus = "Finding PC on Wi-Fi…"
-        val candidates = discoverPc(ctx, forceDiscovery)
+    private fun boostOverWifi(ctx: Context): Result {
+        val p = prefs(ctx)
+        val cachedHost = p.getString(KEY_LAST_HOST, null)
+        val cachedPort = p.getInt(KEY_LAST_HTTP_PORT, DEFAULT_HTTP_PORT)
+        val cachedPcId = p.getString(KEY_PC_ID, null)
+        val cachedPcName = p.getString(KEY_PC_NAME, null) ?: "PC"
+        val cachedWorkerAddress = p.getString(KEY_PC_ADDRESS, null)
+
+        // Fast path: already paired and the last working host answers health.
+        // This avoids re-running discovery/pairing every auto-boost tick and
+        // prevents stale known-host probes from showing "Finding PC…" for
+        // several seconds when the app opens.
+        if (!cachedHost.isNullOrBlank() && !cachedPcId.isNullOrBlank() && !cachedWorkerAddress.isNullOrBlank()) {
+            if (pingHelper(cachedHost, cachedPort, PROBE_TIMEOUT_MS)) {
+                val direct = tryDirectBoost(
+                    ctx,
+                    cachedHost,
+                    cachedPort,
+                    cachedPcId,
+                    cachedPcName,
+                    cachedWorkerAddress,
+                )
+                if (direct != null) return direct
+            }
+        }
+
+        val hadConnection = WorkerRuntime.phoneToPcOk == true && !WorkerRuntime.pcAddress.isNullOrBlank()
+        if (!hadConnection) WorkerRuntime.wifiStatus = "Finding PC on Wi-Fi…"
+        val candidates = discoverPc(ctx)
         if (candidates.isEmpty()) {
             val msg = "PC helper not found — open TetraMesh on your PC"
             WorkerRuntime.wifiStatus = msg
             return Result(false, msg)
         }
-        var endpoint: PcEndpoint? = null
-        var publicBody: String? = null
-        for (candidate in candidates) {
-            val body = httpText(
-                "http://${candidate.host}:${candidate.httpPort}/api/pairing_public",
-                "GET",
-                null,
-                1600,
-            )
-            if (body != null) {
-                endpoint = candidate
-                publicBody = body
-                break
-            }
-        }
-        if (endpoint == null || publicBody == null) {
+        val found = fetchPairingPublic(candidates)
+        if (found == null) {
             val msg = "PC helper did not answer pairing request"
             WorkerRuntime.wifiStatus = msg
             return Result(false, msg)
         }
-        val active = endpoint
-        val bodyText = publicBody
-        WorkerRuntime.wifiStatus = "Pairing with ${active.deviceName ?: active.host}…"
+        val active = found.first
+        val bodyText = found.second
+        if (!hadConnection) WorkerRuntime.wifiStatus = "Pairing with ${active.deviceName ?: active.host}…"
         return try {
             val pub = JSONObject(bodyText)
             val pcKey = pub.optString("key", "")
@@ -275,21 +363,32 @@ object PeerBoostManager {
                     "http://${active.host}:${active.httpPort}/api/pair_phone",
                     "POST",
                     JSONObject().put("key", phoneKey).toString(),
+                    8000,
                 )
                 if (pairResp != null) {
                     Log.i(TAG, "PC pairing response: $pairResp")
                 }
             }
 
+            // Remember every reachable PC address advertised by the helper
+            // (LAN + Tailscale) so future auto-boosts reconnect fast.
+            val advertised = mutableListOf(active.host)
+            pub.optJSONArray("peer_ips")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i, "").takeIf { it.isNotBlank() }?.let { advertised.add(it) }
+                }
+            }
+            rememberHosts(ctx, advertised, active.httpPort)
             prefs(ctx).edit()
                 .putString(KEY_LAST_HOST, active.host)
                 .putInt(KEY_LAST_HTTP_PORT, active.httpPort)
                 .putString(KEY_PC_ID, pcId)
                 .putString(KEY_PC_NAME, pcName)
                 .putString(KEY_PC_ADDRESS, workerAddress)
+                .putString(KEY_PC_KEY, pcKey)
                 .apply()
 
-            WorkerRuntime.wifiStatus = "Boosting PC over Wi-Fi…"
+            if (!hadConnection) WorkerRuntime.wifiStatus = "Boosting PC over Wi-Fi…"
             val raw = TetraMeshBridge.peerBoost(workerAddress, pcId)
             val obj = JSONObject(raw)
             if (obj.optString("status") != "completed") {
@@ -299,23 +398,7 @@ object PeerBoostManager {
                 WorkerRuntime.wifiStatus = reason
                 return Result(false, reason)
             }
-            val summary = obj.optString("summary", "PC boosted")
-            WorkerRuntime.pcCores = obj.optInt("peer_cpu_cores", WorkerRuntime.pcCores)
-            WorkerRuntime.pcMemoryTotal = obj.optLong("peer_memory_total_bytes", WorkerRuntime.pcMemoryTotal)
-            WorkerRuntime.pcMemoryAvailable = obj.optLong("peer_memory_available_bytes", WorkerRuntime.pcMemoryAvailable)
-            WorkerRuntime.pcPlatform = obj.optString("peer_platform", "linux")
-            WorkerRuntime.phoneToPcOk = true
-            WorkerRuntime.phoneToPcSummary = summary
-            WorkerRuntime.phoneToPcAt = System.currentTimeMillis()
-            WorkerRuntime.wifiStatus = "Connected to $pcName · $summary"
-            Log.i(TAG, "Wi-Fi peer boost OK: $summary")
-            Result(
-                true,
-                summary,
-                obj.optLong("execution_time_ms", 0L),
-                obj.optDouble("wall_ms", 0.0),
-                obj.optBoolean("verified", false),
-            )
+            handleBoostSuccess(ctx, active.host, active.httpPort, pcId, pcName, workerAddress, obj, pcKey)
         } catch (t: Throwable) {
             val reason = "Wi-Fi boost failed: ${t.message ?: t.javaClass.simpleName}"
             WorkerRuntime.phoneToPcOk = false
@@ -326,7 +409,72 @@ object PeerBoostManager {
         }
     }
 
-    private fun discoverPc(ctx: Context, forceDiscovery: Boolean): List<PcEndpoint> {
+    private fun tryDirectBoost(
+        ctx: Context,
+        host: String,
+        httpPort: Int,
+        pcId: String,
+        pcName: String,
+        workerAddress: String,
+    ): Result? {
+        return try {
+            val raw = TetraMeshBridge.peerBoost(workerAddress, pcId)
+            val obj = JSONObject(raw)
+            if (obj.optString("status") != "completed") {
+                Log.d(TAG, "Direct Wi-Fi boost not completed: ${obj.optString("reason", obj.optString("summary", raw))}")
+                null
+            } else {
+                handleBoostSuccess(ctx, host, httpPort, pcId, pcName, workerAddress, obj)
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "Direct Wi-Fi boost failed: ${t.message ?: t.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun handleBoostSuccess(
+        ctx: Context,
+        host: String,
+        httpPort: Int,
+        pcId: String,
+        pcName: String,
+        workerAddress: String,
+        obj: JSONObject,
+        pcKey: String? = null,
+    ): Result {
+        val baseSummary = obj.optString("summary", "PC boosted")
+        WorkerRuntime.connectedPeerId = pcId
+        WorkerRuntime.connectedPeerName = pcName
+        WorkerRuntime.connectedPeerTransport = "Wi-Fi"
+        WorkerRuntime.pcDeviceId = pcId
+        WorkerRuntime.pcDeviceName = pcName
+        WorkerRuntime.pcAddress = workerAddress
+        WorkerRuntime.pcCores = obj.optInt("peer_cpu_cores", WorkerRuntime.pcCores)
+        WorkerRuntime.pcMemoryTotal = obj.optLong("peer_memory_total_bytes", WorkerRuntime.pcMemoryTotal)
+        WorkerRuntime.pcMemoryAvailable = obj.optLong("peer_memory_available_bytes", WorkerRuntime.pcMemoryAvailable)
+        WorkerRuntime.pcPlatform = obj.optString("peer_platform", WorkerRuntime.pcPlatform ?: "linux")
+        val summary = recordPhoneToPcSuccess(ctx, baseSummary)
+        WorkerRuntime.wifiStatus = "Connected to $pcName · $summary"
+        val editor = prefs(ctx).edit()
+            .putString(KEY_LAST_HOST, host)
+            .putInt(KEY_LAST_HTTP_PORT, httpPort)
+            .putString(KEY_PC_ID, pcId)
+            .putString(KEY_PC_NAME, pcName)
+            .putString(KEY_PC_ADDRESS, workerAddress)
+        if (!pcKey.isNullOrBlank()) editor.putString(KEY_PC_KEY, pcKey)
+        editor.apply()
+        rememberHosts(ctx, listOf(host), httpPort)
+        Log.i(TAG, "Wi-Fi peer boost OK: $summary")
+        return Result(
+            true,
+            summary,
+            obj.optLong("execution_time_ms", 0L),
+            obj.optDouble("wall_ms", 0.0),
+            obj.optBoolean("verified", false),
+        )
+    }
+
+    private fun discoverPc(ctx: Context): List<PcEndpoint> {
         val p = prefs(ctx)
         val out = mutableListOf<PcEndpoint>()
         fun add(ep: PcEndpoint) {
@@ -338,37 +486,99 @@ object PeerBoostManager {
         val manual = getManualHost(ctx)
         if (manual.isNotBlank()) {
             val (host, port) = splitHostPort(manual, DEFAULT_HTTP_PORT)
-            if (host.isNotBlank() && pingHelper(host, port)) {
+            if (host.isNotBlank() && pingHelper(host, port, PROBE_TIMEOUT_MS)) {
                 add(PcEndpoint(host, port))
                 return out
             }
         }
+        // Probe last/known hosts concurrently with a short timeout so stale
+        // addresses never block for several seconds each.
+        val probes = mutableListOf<Pair<String, Int>>()
         val lastHost = p.getString(KEY_LAST_HOST, null)
         val lastPort = p.getInt(KEY_LAST_HTTP_PORT, DEFAULT_HTTP_PORT)
-        if (!forceDiscovery && !lastHost.isNullOrBlank() && pingHelper(lastHost, lastPort)) {
-            add(PcEndpoint(lastHost, lastPort))
-        }
-        // Addresses learned during USB pairing (LAN + Tailscale/VPN) are tried
-        // before broadcast so Wi-Fi works even when phone -> PC LAN is blocked.
+        if (!lastHost.isNullOrBlank()) probes.add(lastHost to lastPort)
         for (entry in p.getStringSet(KEY_KNOWN_HOSTS, emptySet()).orEmpty()) {
             val (host, port) = splitHostPort(entry, DEFAULT_HTTP_PORT)
-            if (host.isNotBlank() && pingHelper(host, port)) {
-                add(PcEndpoint(host, port))
-            }
+            if (host.isNotBlank()) probes.add(host to port)
+        }
+        val healthy = probeHealthy(probes.distinctBy { it.first to it.second })
+        if (healthy != null) {
+            add(healthy)
+            return out
         }
         // UDP broadcast discovery on the local network; the reply includes all
         // global IPv4 addresses (LAN + Tailscale) so a blocked LAN path can
         // fall back to a routed/VPN address automatically.
         for (ep in udpDiscover(ctx)) add(ep)
-        if (!lastHost.isNullOrBlank() && out.none { it.host == lastHost }) {
-            add(PcEndpoint(lastHost, lastPort))
-        }
+        if (!lastHost.isNullOrBlank()) add(PcEndpoint(lastHost, lastPort))
         return out
     }
 
-    private fun pingHelper(host: String, port: Int): Boolean {
+    private fun probeHealthy(probes: List<Pair<String, Int>>): PcEndpoint? {
+        if (probes.isEmpty()) return null
+        if (probes.size == 1) {
+            val (host, port) = probes[0]
+            return if (pingHelper(host, port, PROBE_TIMEOUT_MS)) PcEndpoint(host, port) else null
+        }
+        val executor = Executors.newFixedThreadPool(minOf(probes.size, 4)) { r ->
+            Thread(r, "tetramesh-probe").apply { isDaemon = true }
+        }
+        val results = LinkedBlockingQueue<PcEndpoint>()
         return try {
-            val body = httpText("http://$host:$port/api/health", "GET", null, 1200)
+            for ((host, port) in probes) {
+                executor.execute {
+                    if (pingHelper(host, port, PROBE_TIMEOUT_MS)) {
+                        results.offer(PcEndpoint(host, port))
+                    }
+                }
+            }
+            results.poll(PROBE_TIMEOUT_MS.toLong() + 150L, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private fun fetchPairingPublic(candidates: List<PcEndpoint>): Pair<PcEndpoint, String>? {
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) {
+            val ep = candidates[0]
+            val body = httpText(
+                "http://${ep.host}:${ep.httpPort}/api/pairing_public",
+                "GET",
+                null,
+                PAIR_PROBE_TIMEOUT_MS,
+            )
+            return if (body != null) ep to body else null
+        }
+        val executor = Executors.newFixedThreadPool(minOf(candidates.size, 4)) { r ->
+            Thread(r, "tetramesh-pair").apply { isDaemon = true }
+        }
+        val results = LinkedBlockingQueue<Pair<PcEndpoint, String>>()
+        return try {
+            for (ep in candidates) {
+                executor.execute {
+                    val body = httpText(
+                        "http://${ep.host}:${ep.httpPort}/api/pairing_public",
+                        "GET",
+                        null,
+                        PAIR_PROBE_TIMEOUT_MS,
+                    )
+                    if (body != null) results.offer(ep to body)
+                }
+            }
+            results.poll(PAIR_PROBE_TIMEOUT_MS.toLong() + 150L, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private fun pingHelper(host: String, port: Int, timeoutMs: Int = PROBE_TIMEOUT_MS): Boolean {
+        return try {
+            val body = httpText("http://$host:$port/api/health", "GET", null, timeoutMs)
             body != null && body.contains("\"ok\":true")
         } catch (_: Throwable) {
             false
@@ -407,10 +617,12 @@ object PeerBoostManager {
                 } catch (_: Throwable) {
                 }
             }
-            val deadline = SystemClock.elapsedRealtime() + 1800
+            val deadline = SystemClock.elapsedRealtime() + DISCOVERY_WAIT_MS
             val buf = ByteArray(4096)
             while (SystemClock.elapsedRealtime() < deadline) {
+                val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
                 try {
+                    socket.soTimeout = remaining.coerceAtMost(700L).toInt()
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
                     val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
@@ -420,16 +632,18 @@ object PeerBoostManager {
                     val deviceId = obj.optString("device_id", "").ifBlank { null }
                     val deviceName = obj.optString("device_name", "").ifBlank { null }
                     val hosts = linkedSetOf<String>()
-                    obj.optString("lan_ip", "").takeIf { it.isNotBlank() }?.let { hosts.add(it) }
+                    packet.address?.hostAddress?.takeIf { it.isNotBlank() }?.let { hosts.add(it) }
                     obj.optJSONArray("ips")?.let { arr ->
                         for (i in 0 until arr.length()) {
                             arr.optString(i, "").takeIf { it.isNotBlank() }?.let { hosts.add(it) }
                         }
                     }
-                    packet.address?.hostAddress?.takeIf { it.isNotBlank() }?.let { hosts.add(it) }
+                    obj.optString("lan_ip", "").takeIf { it.isNotBlank() }?.let { hosts.add(it) }
                     for (host in hosts) {
                         found.add(PcEndpoint(host, port, deviceId, deviceName))
                     }
+                    // One valid reply already carries all advertised addresses.
+                    if (found.isNotEmpty()) break
                 } catch (_: java.net.SocketTimeoutException) {
                     continue
                 } catch (_: Throwable) {

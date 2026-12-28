@@ -51,10 +51,8 @@ object LaptopBoostManager {
         return try {
             val result = boostLaptop()
             if (result.ok) {
-                WorkerRuntime.phoneToPcOk = true
-                WorkerRuntime.phoneToPcSummary = result.summary
-                WorkerRuntime.phoneToPcAt = System.currentTimeMillis()
-                WorkerRuntime.usbStatus = "Connected via USB · ${result.summary}"
+                val summary = PeerBoostManager.recordPhoneToPcSuccess(ctx, result.summary)
+                WorkerRuntime.usbStatus = "Connected via USB · $summary"
                 WorkerRuntime.usbConnected = true
             } else {
                 WorkerRuntime.usbStatus = result.summary
