@@ -8,23 +8,29 @@ code, UI, or permission in the Android app.
 
 ## What it does
 
-- **Boost over Wi-Fi** — the phone discovers the PC helper on the LAN (UDP
-  broadcast on port `15560`, or an optional manual PC address), exchanges
-  pairing certificates, then:
-  - sends a verified warmup/compute job **phone → PC** over mutual-TLS TMP
-    (PC worker on TCP `15558`), and
-  - the PC coordinator connects back to the phone worker (TCP `15555`) and
-    sends a verified warmup job **PC → phone** automatically every 30 seconds.
-- **Boost over USB** — the PC helper bridges both devices over ADB
-  (`adb forward` / `adb reverse`), auto-pairs, connects the phone worker, and
-  runs the same two-way boost jobs. The phone can also call the PC's
-  allowlisted `/api/peer_boost` over the reverse tunnel.
+- **Pair without USB (QR code)** — the desktop dashboard shows its pairing QR
+  code. In TetraMesh on the phone tap **Scan PC QR code** and scan it to pin
+  the desktop certificate and connect over Wi-Fi without plugging in USB.
+  The phone can also still discover the PC helper via UDP broadcast on port
+  `15560`, or use an optional manual PC address.
+- **Boost over Wi-Fi** — after pairing, the phone sends a verified
+  warmup/compute job **phone → PC** over mutual-TLS TMP (PC worker on TCP
+  `15558`), and the PC coordinator connects back to the phone worker (TCP
+  `15555`) and sends a verified warmup job **PC → phone** automatically every
+  30 seconds.
+- **Boost over USB** — plugging in USB with USB debugging on makes the PC
+  helper bridge both devices over ADB (`adb forward` / `adb reverse`),
+  auto-launch/auto-pair the phone app, connect the phone worker, and run the
+  two-way boost automatically. The phone also learns the PC's LAN/VPN addresses
+  over USB and syncs over Wi-Fi automatically; the desktop remembers the
+  phone's Wi-Fi endpoint so it can reconnect over Wi-Fi after USB is unplugged.
 - **Shared resources** — both UIs show measured phone/PC CPU cores, memory,
   total cluster resources, and the last verified job in both directions.
 - **Persistent pairing** — each side keeps its Ed25519 identity and pinned peer
   certificates on disk, so a paired phone and PC reconnect over Wi-Fi after
   restarts without re-pairing.
-- **No Bluetooth, camera, location, contacts, or storage permissions.**
+- **No Bluetooth, location, contacts, or storage permissions.** The camera is
+  used only to scan the desktop pairing QR code (optional, no USB).
 
 ## Project layout
 
@@ -95,13 +101,19 @@ re-pair with a new certificate at any time.
 
 ## Using the app
 
-1. Start the PC helper (`tetramesh-launcher`).
+1. Start the PC helper (`tetramesh-launcher`) and open its dashboard (browser
+   or the tkd desktop window). The **Pair without USB** card shows the PC QR
+   code; press **Open Pairing (5 min)** if the pairing window has expired.
 2. Open **TetraMesh** on the phone (same Wi-Fi, or enter the PC address in the
    optional **PC address** field for routed/Tailscale networks).
-3. Leave **Boost over Wi-Fi** ON. The phone finds the PC, pairs, and runs the
-   first two-way boost automatically.
+3. Tap **Scan PC QR code** in the app and scan the desktop QR. The phone pins
+   the PC, posts its own key back, and runs the first two-way boost
+   automatically without USB. Leaving **Boost over Wi-Fi** ON also lets the
+   phone discover the PC automatically.
 4. Plug in USB and enable USB debugging to use **Boost over USB**; the PC helper
-   automatically sets up ADB forwarding/reverse and pairs the phone.
+   automatically sets up ADB forwarding/reverse, launches/pairs the phone, and
+   runs the two-way boost. Both sides remember each other's Wi-Fi endpoints so
+   syncing continues over Wi-Fi when USB is unplugged.
 
 ## Tests
 

@@ -175,6 +175,8 @@ object PeerBoostManager {
         // Keep the list bounded.
         val bounded = existing.toList().takeLast(12).toSet()
         p.edit().putStringSet(KEY_KNOWN_HOSTS, bounded).apply()
+        // Newly learned PC addresses should be tried on the next auto tick.
+        lastAutoMs = 0L
     }
 
     private fun splitHostPort(input: String, defaultPort: Int): Pair<String, Int> {
@@ -278,6 +280,102 @@ object PeerBoostManager {
         lastWifiConnected = true
         return try {
             boostOverWifi(ctx)
+        } finally {
+            busy.set(false)
+        }
+    }
+
+    /**
+     * Pair by scanning the QR code shown on TetraMesh Desktop (no USB cable).
+     *
+     * The desktop QR carries its worker address (LAN/VPN IP:15558) and pinned
+     * certificate. We pin it locally, post this phone's pairing key to the
+     * desktop helper's LAN pairing endpoint so the PC pins us back and connects
+     * to our worker, then run the normal two-way Wi-Fi boost.
+     */
+    fun pairFromDesktopQr(ctx: Context, qr: String): Result {
+        refreshLocalResources(ctx)
+        val trimmed = qr.trim()
+        if (trimmed.isEmpty()) return Result(false, "QR code is empty")
+        val payload = try {
+            JSONObject(trimmed)
+        } catch (_: Throwable) {
+            return Result(false, "Desktop QR is not a valid TetraMesh pairing code")
+        }
+        val workerAddress = payload.optString("address", "").trim()
+        if (workerAddress.isBlank()) {
+            return Result(false, "Desktop QR is missing its worker address")
+        }
+        val (host, _workerPort) = splitHostPort(workerAddress, DEFAULT_HTTP_PORT)
+        if (host.isBlank()) {
+            return Result(false, "Desktop QR has an invalid worker address")
+        }
+        val httpPort = DEFAULT_HTTP_PORT
+        val pcId = payload.optString("device_id", "")
+        val pcName = payload.optString("device_name", "PC")
+        if (pcId.isBlank()) {
+            return Result(false, "Desktop QR is missing its device id")
+        }
+        if (!busy.compareAndSet(false, true)) {
+            return Result(false, "Boost already running")
+        }
+        lastAutoMs = SystemClock.elapsedRealtime()
+        lastWifiConnected = true
+        return try {
+            WorkerRuntime.wifiStatus = "Pairing with $pcName from QR…"
+            // Pin the desktop certificate (native trust store persists it).
+            when (val pinned = TetraMeshBridge.pairWithQr(trimmed)) {
+                is Promise.Rejected -> return Result(false, "Could not trust PC: ${pinned.error.message}").also {
+                    WorkerRuntime.wifiStatus = it.summary
+                }
+                is Promise.Resolved -> Unit
+            }
+            WorkerRuntime.connectedPeerId = pcId
+            WorkerRuntime.connectedPeerName = pcName
+            WorkerRuntime.connectedPeerTransport = "QR / Wi-Fi"
+            WorkerRuntime.pcDeviceId = pcId
+            WorkerRuntime.pcDeviceName = pcName
+            WorkerRuntime.pcAddress = workerAddress
+
+            prefs(ctx).edit()
+                .putString(KEY_LAST_HOST, host)
+                .putInt(KEY_LAST_HTTP_PORT, httpPort)
+                .putString(KEY_PC_ID, pcId)
+                .putString(KEY_PC_NAME, pcName)
+                .putString(KEY_PC_ADDRESS, workerAddress)
+                .apply()
+            rememberHosts(ctx, listOf(host), httpPort)
+
+            // Send this phone's pairing key to the PC helper so both sides trust
+            // each other (PC coordinator + PC worker). The helper now replies
+            // immediately and connects back asynchronously.
+            if (WorkerRuntime.pairingKey.isNullOrBlank()) {
+                PairingManager.refreshPairingPayload()
+            }
+            val phoneKey = WorkerRuntime.pairingKey
+            if (phoneKey.isNullOrBlank()) {
+                val msg = "Phone pairing key is not ready yet — try again"
+                WorkerRuntime.wifiStatus = msg
+                return Result(false, msg)
+            }
+            val pairResp = httpText(
+                "http://$host:$httpPort/api/pair_phone",
+                "POST",
+                JSONObject().put("key", phoneKey).toString(),
+                10_000,
+            )
+            if (pairResp == null) {
+                val msg = "PC did not accept pairing — press Open Pairing on desktop and scan again"
+                WorkerRuntime.wifiStatus = msg
+                return Result(false, msg)
+            }
+            Log.i(TAG, "QR pairing response: $pairResp")
+            boostOverWifi(ctx)
+        } catch (t: Throwable) {
+            val reason = "QR pairing failed: ${t.message ?: t.javaClass.simpleName}"
+            WorkerRuntime.wifiStatus = reason
+            Log.w(TAG, reason)
+            Result(false, reason)
         } finally {
             busy.set(false)
         }

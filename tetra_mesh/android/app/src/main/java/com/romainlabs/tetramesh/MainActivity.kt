@@ -11,8 +11,8 @@ import com.romainlabs.tetramesh.ui.dashboard.DashboardScreen
 import com.romainlabs.tetramesh.ui.theme.TetraMeshTheme
 
 /**
- * Single Simple Mode activity: Boost over Wi-Fi, Boost over USB, and shared
- * phone + PC resources. No Bluetooth, no camera, no QR scanner.
+ * Single Simple Mode activity: Boost over Wi-Fi, Boost over USB, shared
+ * phone + PC resources, and optional QR pairing with the desktop (no USB).
  */
 class MainActivity : AppCompatActivity() {
 

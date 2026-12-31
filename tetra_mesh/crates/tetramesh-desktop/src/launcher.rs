@@ -682,10 +682,21 @@ async fn handle_client(
             }
             Err(e) => json_response(&mut stream, 500, json_error(e)).await,
         },
-        ("GET", "/api/pairing") => match get_pairing_bundle_impl(&state, None).await {
-            Ok(bundle) => json_response(&mut stream, 200, bundle).await,
-            Err(e) => json_response(&mut stream, 500, json_error(e)).await,
-        },
+        ("GET", "/api/pairing") => {
+            // Prefer the LAN peer payload because it carries the worker
+            // endpoint the phone needs to connect back after scanning the QR.
+            if let Some(lan) = &lan_peer {
+                match lan.public_payload().await {
+                    Ok(payload) => json_response(&mut stream, 200, payload).await,
+                    Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+                }
+            } else {
+                match get_pairing_bundle_impl(&state, None).await {
+                    Ok(bundle) => json_response(&mut stream, 200, bundle).await,
+                    Err(e) => json_response(&mut stream, 500, json_error(e)).await,
+                }
+            }
+        }
         ("POST", "/api/boost") => {
             let result = match state.app().await {
                 Ok(app) => app.run_desktop_warmup().await,
@@ -1256,20 +1267,23 @@ async fn handle_lan_client(
                 .await;
                 return Ok(());
             }
-            let mut connected = app.is_worker_connected(&phone_id).await;
-            let mut connect_error: Option<String> = None;
+            let connected = app.is_worker_connected(&phone_id).await;
+            let mut connect_scheduled = false;
             if !connected {
                 if let Ok(Some(addr)) = payload.socket_addr() {
-                    match tokio::time::timeout(
-                        Duration::from_secs(6),
-                        app.connect_remote_worker(addr, &phone_id),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => connected = true,
-                        Ok(Err(e)) => connect_error = Some(e.to_string()),
-                        Err(_) => connect_error = Some("connect timed out".to_string()),
-                    }
+                    // Connect back asynchronously so the phone's pairing HTTP
+                    // request returns immediately instead of timing out while
+                    // the PC performs the mutual-TLS/TMP handshake.
+                    let app_connect = app.clone();
+                    let connect_id = phone_id.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            app_connect.connect_remote_worker(addr, &connect_id),
+                        )
+                        .await;
+                    });
+                    connect_scheduled = true;
                 }
             }
             json_response(
@@ -1280,7 +1294,7 @@ async fn handle_lan_client(
                     "device_id": payload.device_id.0,
                     "device_name": payload.device_name,
                     "connected": connected,
-                    "error": connect_error,
+                    "connect_scheduled": connect_scheduled,
                     "worker_address": peer.worker_addr.to_string(),
                 }),
             )

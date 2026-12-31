@@ -128,6 +128,16 @@
   .step span { color: var(--muted); font-size: 13px; line-height: 1.45; }
   .status-line { margin: 10px 0 0; min-height: 18px; font-size: 13px; color: #8ff0bd; }
   .status-line.error { color: #fca5a5; }
+  .qr-layout { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+  .qr-box {
+    width: 260px; height: 260px; flex: 0 0 auto;
+    background: #ffffff; border-radius: 12px; padding: 8px;
+    display: grid; place-items: center;
+  }
+  .qr-box svg { width: 100%; height: 100%; shape-rendering: crispEdges; display: block; }
+  .qr-meta { flex: 1 1 280px; min-width: 240px; }
+  .qr-meta p { margin: 0 0 8px; font-size: 13px; line-height: 1.5; }
+  .qr-address { word-break: break-all; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -179,6 +189,24 @@
     <p class="muted" id="lastBoostLine" style="margin:8px 0 0;font-size:13px"></p>
   </section>
 
+  <section class="card" id="pairCard" aria-label="Pair with QR code">
+    <div class="card-head">
+      <h2>Pair without USB</h2>
+      <span class="pill" id="pairingPill">Pairing open</span>
+    </div>
+    <div class="qr-layout">
+      <div class="qr-box" id="qrBox"><span class="empty">Generating QR…</span></div>
+      <div class="qr-meta">
+        <p><strong>Scan this QR code</strong> with the <strong>TetraMesh</strong> app on your phone (same Wi-Fi). No USB cable needed.</p>
+        <p class="muted" id="qrHint">Loading pairing QR…</p>
+        <div class="actions" style="margin-top:10px">
+          <button type="button" class="secondary" id="refreshQrBtn">Open Pairing (5 min)</button>
+        </div>
+        <p class="muted mono qr-address" id="qrAddress"></p>
+      </div>
+    </div>
+  </section>
+
   <section class="card" aria-label="Boosted apps">
     <div class="card-head">
       <h2>Boosted apps</h2>
@@ -199,13 +227,14 @@
         <span>Plug your phone in with USB debugging on. It connects and boosts both devices automatically.</span>
       </div>
       <div class="step">
-        <strong>Wi-Fi — pair once</strong>
-        <span>Keep this PC and your phone on the same Wi-Fi. Open TetraMesh on your phone and turn on Boost over Wi-Fi.</span>
+        <strong>Wi-Fi — scan QR to pair</strong>
+        <span>Keep this PC and your phone on the same Wi-Fi. In TetraMesh on your phone tap Scan PC QR and scan the code above — no USB needed.</span>
       </div>
     </div>
   </section>
 </main>
 
+<script src="/qrcode.js"></script>
 <script>
 (() => {
   "use strict";
@@ -337,6 +366,47 @@
     $("howTo").style.display = connected ? "none" : "";
   }
 
+  let lastQrText = "";
+  function renderQr(text) {
+    if (!text || typeof qrcode !== "function") return false;
+    const qr = qrcode(0, "L");
+    qr.addData(text);
+    qr.make();
+    const box = $("qrBox");
+    box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+    const svg = box.querySelector("svg");
+    if (svg) svg.setAttribute("aria-label", "TetraMesh pairing QR code");
+    return true;
+  }
+
+  async function refreshPairing() {
+    try {
+      const payload = await api("/api/peer_worker");
+      const qrText = payload.qr || "";
+      if (qrText && qrText !== lastQrText) {
+        if (renderQr(qrText)) lastQrText = qrText;
+      }
+      const armed = payload.pairing_armed === true;
+      const secs = Number(payload.pairing_armed_seconds || 0);
+      const pill = $("pairingPill");
+      if (armed) {
+        pill.textContent = "Pairing open · " + Math.max(1, Math.ceil(secs / 60)) + " min";
+        pill.className = "pill ok";
+      } else {
+        pill.textContent = "Pairing closed";
+        pill.className = "pill warn";
+      }
+      $("qrHint").textContent = armed
+        ? "Pairing is open. In TetraMesh on your phone, tap Scan PC QR and scan this code."
+        : "Pairing window is closed. Press Open Pairing (or Pair Phone) to allow a new phone to pair.";
+      const address = payload.worker_address || "";
+      $("qrAddress").textContent = address ? "PC address: " + address : "";
+      if (!lastQrText) $("qrBox").innerHTML = '<span class="empty">QR unavailable</span>';
+    } catch (e) {
+      $("qrHint").textContent = "Pairing QR unavailable: " + e.message;
+    }
+  }
+
   async function refresh() {
     try {
       const state = await api("/api/state");
@@ -344,18 +414,22 @@
     } catch (e) {
       setStatus("Dashboard refresh failed: " + e.message, true);
     }
+    await refreshPairing();
   }
 
-  $("pairPhoneBtn").addEventListener("click", async () => {
+  async function armPairing() {
     try {
       const res = await api("/api/arm_pairing", { method: "POST", body: "{}" });
       const secs = res.seconds || 300;
-      setStatus("Pairing open for " + Math.round(secs / 60) + " min — open TetraMesh on your phone.");
+      setStatus("Pairing open for " + Math.round(secs / 60) + " min — scan the QR code with TetraMesh on your phone.");
       await refresh();
     } catch (e) {
       setStatus("Could not open pairing: " + e.message, true);
     }
-  });
+  }
+
+  $("pairPhoneBtn").addEventListener("click", armPairing);
+  $("refreshQrBtn").addEventListener("click", armPairing);
 
   $("boostBothBtn").addEventListener("click", async () => {
     const btn = $("boostBothBtn");

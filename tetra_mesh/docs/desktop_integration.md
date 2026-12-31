@@ -126,6 +126,22 @@ nohup ~/.local/bin/tkd >/dev/null 2>&1 &
   is present; benchmark numbers are measured deterministic workloads (arena
   ops on phone, 1 MiB transform on laptop), not third-party app FPS.
 
+## Simple Mode QR pairing and automatic USB sync
+
+- The pure-Rust launcher dashboard (`launcher_ui.html`) and the `tkd` Simple
+  Mode window both render the desktop's pairing QR code directly, with an
+  **Open Pairing (5 min)** / **Pair Phone** control to arm the pairing window.
+- The Android app includes **Scan PC QR code (pair without USB)**: scanning the
+  desktop QR pins the PC certificate, posts the phone pairing key to the PC
+  helper over LAN HTTP, and runs the two-way Wi-Fi boost without a USB cable.
+- `POST /api/pair_phone` now returns immediately after pinning and connects
+  back to the phone worker asynchronously, avoiding the old 3-second phone
+  HTTP timeout.
+- USB auto-sync still launches/bridges/pairs/connects the phone automatically.
+  Both sides retain Wi-Fi endpoints learned during USB pairing: the phone
+  immediately kicks a Wi-Fi auto-boost tick, and the desktop preserves the
+  phone's Wi-Fi endpoint so it reconnects over Wi-Fi after USB is unplugged.
+
 ## Notes and limits
 
 - The Tauri shell remains the primary packaging path when WebKit/npm are

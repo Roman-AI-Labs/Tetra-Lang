@@ -121,6 +121,25 @@ object UsbAutoConnector {
             WorkerRuntime.pairingMessage =
                 "Connected to ${WorkerRuntime.connectedPeerAlias ?: peerName}"
             Log.i(TAG, "USB paired with desktop $peerName ($peerId)")
+            // Sync immediately over Wi-Fi too: the desktop public payload just
+            // taught us its LAN/VPN addresses, so kick the Wi-Fi boost tick now
+            // instead of waiting for the 15 s guard loop.
+            appContext?.let { ctx ->
+                Thread {
+                    try {
+                        PeerBoostManager.autoTick(ctx)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        LaptopBoostManager.autoTick(ctx)
+                    } catch (_: Throwable) {
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "TetraMeshUsbSync"
+                    start()
+                }
+            }
         } else {
             Log.w(TAG, "USB pair failed: ${result.exceptionOrNull()?.message}")
         }

@@ -248,6 +248,29 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         boostNow()
     }
 
+    /** Pair with TetraMesh Desktop by scanning its QR code (no USB cable). */
+    fun pairFromQr(contents: String) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _state.update { it.copy(boostBusy = true, message = "Pairing with PC via QR…", error = null) }
+            PeerBoostManager.setWifiEnabled(app, true)
+            syncListener(app)
+            refreshRuntimeInternal()
+            val result = withContext(Dispatchers.IO) {
+                PeerBoostManager.pairFromDesktopQr(app, contents)
+            }
+            refreshRuntimeInternal()
+            refreshStatusInternal()
+            _state.update {
+                it.copy(
+                    boostBusy = false,
+                    message = result.summary,
+                    error = null,
+                )
+            }
+        }
+    }
+
     fun openWifiSettings() {
         val result = transportController.openWifiPanel()
         _state.update { it.copy(message = result.message) }

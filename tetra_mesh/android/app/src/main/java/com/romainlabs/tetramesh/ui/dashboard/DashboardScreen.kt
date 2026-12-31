@@ -29,10 +29,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.romainlabs.tetramesh.ui.theme.StatusDegraded
 import com.romainlabs.tetramesh.ui.theme.StatusHealthy
 import com.romainlabs.tetramesh.ui.theme.StatusUnknown
@@ -44,6 +47,12 @@ import com.romainlabs.tetramesh.ui.theme.StatusUnknown
 @Composable
 fun DashboardScreen(viewModel: DashboardViewModel = viewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank()) {
+            viewModel.pairFromQr(contents)
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onAppForeground()
@@ -113,6 +122,22 @@ fun DashboardScreen(viewModel: DashboardViewModel = viewModel()) {
                         Text("Connect")
                     }
                 }
+            }
+
+            TextButton(
+                onClick = {
+                    val options = ScanOptions()
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt("Scan the QR code on TetraMesh Desktop")
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(true)
+                        .setBarcodeImageEnabled(false)
+                    scanLauncher.launch(options)
+                },
+                enabled = !state.boostBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Scan PC QR code (pair without USB)")
             }
 
             BoostCard(

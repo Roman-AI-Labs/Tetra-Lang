@@ -149,6 +149,11 @@ struct PairedDeviceInfo {
     trust_status: TrustStatus,
     last_endpoint: Option<String>,
     last_transport: Option<String>,
+    /// Wi-Fi/LAN worker endpoint learned from the phone's pairing payload.
+    /// Kept separately from `last_endpoint` so a USB ADB-forward connection
+    /// (loopback 127.0.0.1:15555) does not erase the address needed to
+    /// reconnect over Wi-Fi after USB is unplugged.
+    wifi_endpoint: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -170,6 +175,8 @@ struct PersistedPairing {
     last_endpoint: Option<String>,
     #[serde(default)]
     last_transport: Option<String>,
+    #[serde(default)]
+    wifi_endpoint: Option<String>,
 }
 
 struct RemoteWorker {
@@ -340,6 +347,7 @@ impl DesktopApp {
                 info.trust_status = TrustStatus::Trusted;
                 if let Some(addr) = advertised {
                     info.last_endpoint = Some(addr.to_string());
+                    info.wifi_endpoint = Some(addr.to_string());
                     if info.last_transport.is_none() {
                         info.last_transport = Some("wifi".to_string());
                     }
@@ -355,6 +363,7 @@ impl DesktopApp {
                 trust_status: TrustStatus::Trusted,
                 last_endpoint: advertised.map(|a| a.to_string()),
                 last_transport: advertised.map(|_| "wifi".to_string()),
+                wifi_endpoint: advertised.map(|a| a.to_string()),
             });
         save_persisted_pairings(&inner);
         Ok(device_id)
@@ -629,6 +638,9 @@ impl DesktopApp {
             info.last_connected_at = Some(Utc::now());
             info.last_endpoint = Some(addr.to_string());
             info.last_transport = Some(transport_kind(transport.clone()).to_string());
+            if matches!(transport, TransportType::WiFi) {
+                info.wifi_endpoint = Some(addr.to_string());
+            }
         }
         save_persisted_pairings(&inner);
         let previous = inner
@@ -2208,24 +2220,39 @@ impl DesktopApp {
             if !inner.sharing_enabled {
                 return 0;
             }
-            inner
-                .paired_devices
-                .values()
-                .filter(|p| {
-                    p.trust_status == TrustStatus::Trusted
-                        && !inner.remote_workers.contains_key(&p.device_id)
-                })
-                .filter_map(|p| {
-                    let endpoint = p.last_endpoint.as_ref()?;
-                    let addr = endpoint.parse::<SocketAddr>().ok()?;
-                    let transport = match p.last_transport.as_deref() {
-                        Some("usb") => TransportType::UsbAdb,
-                        Some("usb-consumer") => TransportType::UsbConsumer,
-                        _ => TransportType::WiFi,
-                    };
-                    Some((p.device_id.clone(), addr, transport))
-                })
-                .collect::<Vec<_>>()
+            let mut candidates = Vec::new();
+            for p in inner.paired_devices.values() {
+                if p.trust_status != TrustStatus::Trusted
+                    || inner.remote_workers.contains_key(&p.device_id)
+                {
+                    continue;
+                }
+                // Prefer the phone's Wi-Fi/LAN endpoint even when the last
+                // session was over USB. This lets a USB-paired phone reconnect
+                // automatically over Wi-Fi after the cable is unplugged.
+                if let Some(addr) = p
+                    .wifi_endpoint
+                    .as_deref()
+                    .and_then(|e| e.parse::<SocketAddr>().ok())
+                {
+                    candidates.push((p.device_id.clone(), addr, TransportType::WiFi));
+                    continue;
+                }
+                let Some(endpoint) = p.last_endpoint.as_ref() else {
+                    continue;
+                };
+                let Ok(addr) = endpoint.parse::<SocketAddr>() else {
+                    continue;
+                };
+                let transport = match p.last_transport.as_deref() {
+                    // Loopback USB forwarding is managed by the ADB auto-sync loop.
+                    Some("usb") => continue,
+                    Some("usb-consumer") => TransportType::UsbConsumer,
+                    _ => TransportType::WiFi,
+                };
+                candidates.push((p.device_id.clone(), addr, transport));
+            }
+            candidates
         };
         let mut reconnected = 0;
         for (device_id, addr, transport) in candidates {
@@ -3308,6 +3335,7 @@ fn load_persisted_pairings(inner: &mut DesktopInner) {
                 trust_status,
                 last_endpoint: p.last_endpoint,
                 last_transport: p.last_transport,
+                wifi_endpoint: p.wifi_endpoint,
             },
         );
     }
@@ -3333,6 +3361,7 @@ fn save_persisted_pairings(inner: &DesktopInner) {
             },
             last_endpoint: p.last_endpoint.clone(),
             last_transport: p.last_transport.clone(),
+            wifi_endpoint: p.wifi_endpoint.clone(),
         })
         .collect();
     let state = PersistedDesktopState { pairings };

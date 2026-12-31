@@ -107,6 +107,10 @@ dependencies {
     // worker (Section 21.3).
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.2")
 
+    // QR scanning for desktop pairing without USB (camera is optional).
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
+
     // Shizuku — optional enhanced telemetry (Section 15.1).
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

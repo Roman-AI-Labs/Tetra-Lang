@@ -529,7 +529,7 @@ def main() -> int:
     if "def pairing_payload(self)" not in text:
         extra_client = r'''
     def pairing_payload(self) -> str:
-        res = self._request("/api/pairing")
+        res = self._request("/api/peer_worker")
         return str(res.get("qr", ""))
 
     def pair_connect(self, qr: str, address: str = "") -> dict:
